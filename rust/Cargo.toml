@@ -1,7 +1,9 @@
 [workspace]
 members = [
     "crates/spektrafilm",
+    "crates/spektrafilm-cli",
     "crates/spektrafilm-gpu",
+    "crates/spektrafilm-gui",
 ]
 resolver = "2"
 

@@ -190,3 +190,5 @@ uv.lock
 
 # claude
 .claude
+# Local working notes; never committed
+.scratch/

@@ -1,0 +1,13 @@
+[package]
+name = "spektrafilm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spektrafilm"
+path = "src/main.rs"
+
+[dependencies]
+spektrafilm = { path = "../spektrafilm" }
+serde_json = "1"

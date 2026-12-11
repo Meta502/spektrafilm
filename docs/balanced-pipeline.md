@@ -1,0 +1,188 @@
+# MobileBalanced pipeline
+
+Visual map of the current MobileBalanced saved-frame stage graph and its
+execution model. The graph reflects the `agent/gpu-mobile-rearchitecture`
+pipeline, including the DIR coupler and layered-grain stages.
+
+## Main stage graph
+
+```mermaid
+flowchart TD
+    IN["Decoded Negative<br/>scene-linear RGB"] --> ADMIT["BalancedRecipe::new<br/>digest + structural validation"]
+    ADMIT --> PLAN["ExecutionPlanner<br/>closed stage registry + resource certificate"]
+    PLAN -->|"fits"| RUN["Strict Vulkan 1.1 GPU executor"]
+    PLAN -->|"unsupported / over budget"| STOP["Explicit failure<br/>no submission, no output<br/>no CPU or Reference fallback"]
+
+    subgraph CAM["Film exposure and development"]
+        direction TB
+        QSPLIT{"camera spatial effect, DIR,<br/>or highlight boost?"}
+        QSPLIT -->|"no"| BASE["base<br/>spectral<br/>scene-linear → film density"]
+        QSPLIT -->|"yes"| EXPOSE["expose<br/>spectral<br/>scene-linear → film exposure"]
+        EXPOSE --> QB{"boost_ev != 0?"}
+        QB -->|"yes"| BOOST["boost<br/>pointwise + serial max reduction"]
+        QB -->|"no"| QCD
+        BOOST --> QCD{"camera diffusion?"}
+        QCD -->|"yes"| CD["camera_diffusion<br/>finite support"]
+        QCD -->|"no"| QCL
+        CD --> QCL{"camera lens blur?"}
+        QCL -->|"yes"| CL["camera_lens_blur<br/>finite support"]
+        QCL -->|"no"| QHAL
+        CL --> QHAL{"halation?"}
+        QHAL -->|"yes"| HAL["halation<br/>finite support"]
+        QHAL -->|"no"| DEV
+        HAL --> DEV["develop<br/>pointwise<br/>film exposure → film density"]
+    end
+
+    BASE --> QGRAIN
+    DEV --> QDIR{"DIR couplers active?"}
+    QDIR -->|"no"| QGRAIN
+    QDIR -->|"yes"| DC["dir_correction<br/>pointwise<br/>initial density → donor-major correction"]
+
+    subgraph DIRS["DIR couplers"]
+        direction TB
+        DC --> QDIFF{"diffusion_size_um > 0?"}
+        QDIFF -->|"no"| DF
+        QDIFF -->|"yes"| DG["dir_gaussian<br/>finite support<br/>FIR below sigma 3, IIR at or above 3"]
+        DG --> QTAIL{"diffusion_tail_um > 0?"}
+        QTAIL -->|"yes"| DT["dir_tail<br/>finite support<br/>three fitted Gaussians, accumulated"]
+        QTAIL -->|"no"| DF
+        DT --> DF["develop_final<br/>pointwise<br/>pre-DIR curve at log10(exposure) minus correction"]
+    end
+
+    DF --> QGRAIN{"grain.active?"}
+    QGRAIN -->|"no"| QPRINT
+    QGRAIN -->|"yes"| GRAIN["grain<br/>absolute stochastic"]
+    GRAIN --> QGB{"grain blur filter?"}
+    QGB -->|"yes"| GBL["grain_blur<br/>finite support"]
+    QGB -->|"no"| QPRINT
+    GBL --> QPRINT
+
+    subgraph PRINT["Print or direct film scan"]
+        direction TB
+        QPRINT{"scan_film?<br/>positive stock"}
+        QPRINT -->|"yes"| SCAN
+        QPRINT -->|"no"| QENL{"enlarger diffusion?"}
+        QENL -->|"no"| PRINTF["print<br/>pointwise<br/>film density → print density"]
+        QENL -->|"yes"| PE["print_expose<br/>pointwise<br/>film density → print exposure"]
+        PE --> ED["enlarger_diffusion<br/>finite support"]
+        ED --> PD["print_develop<br/>pointwise<br/>print exposure → print density"]
+        PRINTF --> SCAN["scan<br/>spectral tables<br/>density → linear XYZ"]
+        PD --> SCAN
+    end
+
+    SCAN --> QGLARE{"negative AND glare.active<br/>AND percent > 0?"}
+    QGLARE -->|"yes"| GLARE["print_glare<br/>absolute stochastic<br/>linear XYZ"]
+    QGLARE -->|"no"| TR
+    GLARE --> TR["transform<br/>pointwise<br/>linear XYZ → encoded RGB"]
+
+    TR --> QSLENS{"scanner lens blur?"}
+    QSLENS -->|"yes"| SLENS["scanner_lens_blur<br/>finite support"]
+    QSLENS -->|"no"| QSUN
+    SLENS --> QSUN{"scanner unsharp?"}
+    QSUN -->|"yes"| SUN["scanner_unsharp<br/>finite support"]
+    QSUN -->|"no"| OUT
+    SUN --> OUT["output<br/>pack + coverage/status validation<br/>single final readback"]
+    OUT --> FILE["Staged JPEG or DNG"]
+
+    classDef decision fill:#fff8e1,stroke:#b7791f,stroke-width:2px,color:#1a202c
+    classDef pointwise fill:#e6f2ff,stroke:#2b6cb0,color:#1a202c
+    classDef spatial fill:#fff0e6,stroke:#c05621,color:#1a202c
+    classDef stochastic fill:#e9f7ef,stroke:#2f855a,color:#1a202c
+    classDef spectral fill:#f3e8ff,stroke:#6b46c1,color:#1a202c
+    classDef terminal fill:#edf2f7,stroke:#4a5568,color:#1a202c
+    classDef failure fill:#fff5f5,stroke:#c53030,color:#1a202c
+
+    class QSPLIT,QB,QCD,QCL,QHAL,QDIR,QDIFF,QTAIL,QGRAIN,QGB,QPRINT,QENL,QGLARE,QSLENS,QSUN decision
+    class DEV,DC,DF,PRINTF,PE,PD,TR,OUT,BOOST pointwise
+    class CD,CL,HAL,DG,DT,GBL,ED,SLENS,SUN spatial
+    class GRAIN,GLARE stochastic
+    class BASE,EXPOSE,SCAN spectral
+    class IN,ADMIT,PLAN,RUN,FILE terminal
+    class STOP failure
+```
+
+### Conditional rules
+
+- `sensor_chroma_denoise` is the first stage when
+  `camera.sensor_chroma_denoise > 0`: one luma-guided chroma bilateral pass
+  over the uploaded scene-linear frame after metering and before `base`/`expose`.
+  It uses the two-canvas spatial path, adds no persistent frame plane, and is
+  absent at strength zero.
+- `base` is used only when there is no camera spatial effect, DIR or highlight
+  boost. `expose` then `develop` is forced when any of camera diffusion, camera
+  lens blur, halation, DIR or highlight boost is active.
+- `boost` runs after `expose` and before camera diffusion/lens/halation when
+  `boost_ev != 0`: one serial global-max/setup reduction and one pointwise
+  apply in one stage. The 32-byte state is device-local and never read back;
+  no extra frame plane is allocated.
+- DIR adds `dir_correction`, optionally `dir_gaussian`, optionally `dir_tail`,
+  then `develop_final`. The Gaussian/tail pair is skipped when
+  `diffusion_size_um == 0`; `dir_tail` is skipped when `diffusion_tail_um == 0`.
+- `grain_blur` uses the layered threshold (`blur > 0`) or the non-layered
+  threshold (`blur > 0.4`).
+- Positive stocks (`scan_film = true`) skip the entire print family and scan
+  film density directly.
+- `print_glare` is printing-only: negatives with `glare.active` and
+  `percent > 0`.
+- Scanner lens blur and unsharp run after `transform`, in encoded RGB, before
+  `output`.
+- `output` is always the final stage.
+
+## Grain internals
+
+```mermaid
+flowchart TD
+    D["Post-DIR film density"] --> LOOP["For each channel 0..3 and layer 0..2"]
+    LOOP --> GEN["Generate<br/>layer curve plus min/max<br/>Poisson-thinning particle density"]
+    GEN --> DYE{"blur_dye_clouds_um > 0?"}
+    DYE -->|"yes"| DFILT["FIR/IIR Gaussian<br/>sigma = blur_dye_clouds_um times sqrt(max / particles)"]
+    DYE -->|"no"| ACC
+    DFILT --> ACC["Accumulate into the upload-buffer plane"]
+    ACC --> MORE{"more layers?"}
+    MORE -->|"yes"| LOOP
+    MORE -->|"no"| MICRO{"micro sigma > 0.05?"}
+    MICRO -->|"yes"| MFIELD["Lognormal clumping field<br/>optional blur"]
+    MICRO -->|"no"| FIN
+    MFIELD --> FIN["Finish<br/>multiply if micro, subtract density_min"]
+    FIN --> BLUR{"grain.blur > 0?"}
+    BLUR -->|"yes"| GBLUR["grain_blur stage"]
+    BLUR -->|"no"| OUT["Film density"]
+    GBLUR --> OUT
+```
+
+The non-layered path is a single pointwise kernel with `n_sub_layers`
+repetitions. The layered path always uses exactly three layers and ignores
+`n_sub_layers`.
+
+## Execution and buffer model
+
+```mermaid
+flowchart LR
+    HOST["Decoded Negative<br/>host f64"] --> CTRL["f32 conversion<br/>release f64"]
+    CTRL --> UP["Upload buffer<br/>full-frame f32"]
+    UP --> MODE{"pointwise-only plan?"}
+    MODE -->|"yes"| SINGLE["Single in-place canvas<br/>upload reused by every pointwise stage"]
+    MODE -->|"no"| A["Canvas A<br/>full-frame RGB f32"]
+    A <--> B["Canvas B<br/>full-frame RGB f32"]
+    A --> P["Persistent plane(s)<br/>max over stages<br/>1 for DIR or layered grain"]
+    P --> B
+    SINGLE --> RB
+    B --> RB["Final readback<br/>packed RGB32F + status"]
+    RB --> ENC["JPEG/DNG staging<br/>validated and closed"]
+    ENC --> PUB["NegativeStore publishes<br/>only the completed artifact"]
+```
+
+The planner certifies the ingestion peak (`decoded + upload`) separately from
+the execution peak, because the decoded host image is released after upload and
+the two lifetimes are disjoint. The execution ledger counts the upload once. A
+pointwise-only plan reports `frame_local_device = 0` and reuses the upload as
+the single in-place canvas; otherwise the ledger counts both canvases plus the
+maximum persistent-plane count, finite-support scratch, prepared recipe, final
+readback, runtime reserve and schedule metadata.
+
+Production uses a 256 MiB planner budget. The default pointwise recipe admits
+3072×2304 under that budget; 3072 full-spatial is rejected by the fitted
+diffusion envelope and full sensor by the ledger. The 2048 DIR/layered-grain
+plans are admitted by the decoder/GPU split but exceed the 4 s warm target. A
+test APK can raise only the budget without changing arithmetic or the stage
+graph.

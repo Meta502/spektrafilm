@@ -214,6 +214,11 @@ Dependency direction:
 2. `spektrafilm_lut_creator` depends on `spektrafilm`.
 3. `spektrafilm` (runtime) does not depend on any of the higher-level packages.
 
+A native Rust port of the core runtime lives in [rust/](rust). It exposes the
+same profile JSON data packs and simulation stages as a library and CLI, plus a
+GPUI desktop application (`spektrafilm-gui`); see [rust/README.md](rust/README.md)
+for build, usage, state-file compatibility, and parity notes.
+
 ## Installation
 
 > [!NOTE] 
