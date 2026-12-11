@@ -53,7 +53,6 @@ pub mod execution;
 mod graph;
 pub mod pipeline;
 mod pipeline_cache;
-pub mod preview;
 
 pub use backend::{
     configure_pipeline_cache_dir, gpu_available, gpu_info, is_pointwise,

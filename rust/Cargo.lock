@@ -6437,10 +6437,8 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
- "libc",
  "log",
  "naga",
- "ndk-sys",
  "serde_json",
  "sha2 0.10.9",
  "spektrafilm",
