@@ -60,7 +60,8 @@ pub use backend::{
     prewarm_gpu, simulate_gpu, simulate_gpu_effects, simulate_gpu_owned,
     simulate_gpu_owned_with_adapter, simulate_mobile_balanced_gpu_owned,
     simulate_mobile_balanced_gpu_owned_f32, simulate_with_backend, simulate_with_backend_owned,
-    Backend, BackendUsed, BalancedGeometryPlan, GpuOptions, GpuPrewarmReport,
+    Backend, BackendUsed, BalancedGeometryAdmissionError, BalancedGeometryPlan, GpuOptions,
+    GpuPrewarmReport,
 };
 pub use bake::{
     bake_pointwise, bake_pointwise_with, bake_segment, bake_segment_with, BakeOptions, BakedLut,

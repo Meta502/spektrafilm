@@ -389,6 +389,32 @@ pub struct BalancedGeometryPlan {
     pub budget_bytes: u64,
 }
 
+/// Why an exact MobileBalanced geometry could not be admitted.
+///
+/// The distinction is deliberate: callers must not present a temporary
+/// inability to establish device facts as a proven unsupported geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BalancedGeometryAdmissionError {
+    /// The requested dimensions are not a valid frame geometry.
+    Invalid(String),
+    /// Device facts or an admissible GPU context could not be established.
+    Unavailable(String),
+    /// The exact geometry was evaluated and does not fit the accepted plan.
+    Rejected(String),
+}
+
+impl std::fmt::Display for BalancedGeometryAdmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::Unavailable(message) | Self::Rejected(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for BalancedGeometryAdmissionError {}
+
 /// Plan one exact MobileBalanced geometry without rendering it.
 ///
 /// Unlike [`max_mobile_balanced_dimension`], this checks the supplied width and
@@ -402,22 +428,26 @@ pub fn plan_mobile_balanced_geometry(
     width: usize,
     height: usize,
     options: &GpuOptions,
-) -> Result<BalancedGeometryPlan> {
+) -> std::result::Result<BalancedGeometryPlan, BalancedGeometryAdmissionError> {
     if options.backend == Backend::Cpu || options.fallback_to_cpu {
-        return Err(Error::Unsupported(
+        return Err(BalancedGeometryAdmissionError::Unavailable(
             "MobileBalanced requires a strict non-fallback GPU request".to_string(),
         ));
     }
-    let context = balanced_context(options)?;
-    let recipe = crate::execution::balanced::BalancedRecipe::new(params)?;
+    let context = balanced_context(options)
+        .map_err(|error| BalancedGeometryAdmissionError::Unavailable(error.to_string()))?;
+    let recipe = crate::execution::balanced::BalancedRecipe::new(params)
+        .map_err(|error| BalancedGeometryAdmissionError::Rejected(error.to_string()))?;
     let facts = crate::execution::DeviceFacts::from_context(&context);
     let budget = crate::execution::balanced::adaptive_budget(&context);
     let geometry = crate::execution::FrameGeometry::new(width, height).map_err(|error| {
-        Error::InvalidParameter(format!(
+        BalancedGeometryAdmissionError::Invalid(format!(
             "MobileBalanced exact geometry {width}x{height} is invalid: {error:?}"
         ))
     })?;
-    let plan = recipe.plan_with_budget(geometry, facts, budget, 0)?;
+    let plan = recipe
+        .plan_with_budget(geometry, facts, budget, 0)
+        .map_err(|error| BalancedGeometryAdmissionError::Rejected(error.to_string()))?;
     Ok(BalancedGeometryPlan {
         width: geometry.width(),
         height: geometry.height(),
