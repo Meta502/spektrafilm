@@ -1,4 +1,18 @@
 {
+    "kodak_2302": {
+        "TH-KG3": {
+            "kodak_doublex": [
+                0.0,
+                32.9645,
+                43.719
+            ],
+            "kodak_trix": [
+                0.0,
+                50.0,
+                50.0
+            ]
+        }
+    },
     "kodak_ultra_endura": {
         "TH-KG3": {
             "kodak_ektar_100": [

@@ -65,6 +65,7 @@ class SimulationPipeline:
             self._resize_service,
             self._enlarger_service,
             self._color_reference_service,
+            self._params.input_adjust,
         )
         self._printing_stage = PrintingStage(
             self.film,

@@ -58,6 +58,23 @@ class CameraParams:
 
 
 @dataclass
+class InputAdjustParams:
+    """Per-pixel grade of the incoming scene image.
+
+    Applied after metering and before the negative is exposed, in the
+    input colour space's linear light. All defaults are identity and the
+    pipeline short-circuits them, so existing recipes remain bit-exact.
+    """
+
+    # Linear-light exposure multiplier: 2 ** brightness_ev.
+    brightness_ev: float = 0.0
+    # Power contrast around 18% mid-grey (0.184 in linear light).
+    contrast: float = 1.0
+    # Luma-preserving chroma mix: 0 = monochrome, 1 = neutral, 2 = doubled.
+    saturation: float = 1.0
+
+
+@dataclass
 class EnlargerParams:
     illuminant: str = "TH-KG3"
     print_exposure: float = 1.0
@@ -245,6 +262,7 @@ class RuntimePhotoParams:
     debug: DebugParams = field(default_factory=DebugParams)
     settings: SettingsParams = field(default_factory=SettingsParams)
     taps: TapsParams = field(default_factory=TapsParams)
+    input_adjust: InputAdjustParams = field(default_factory=InputAdjustParams)
 
     def __post_init__(self):
         if not isinstance(self.film, Profile):

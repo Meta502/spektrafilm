@@ -39,6 +39,10 @@ class TestInitParamsDefaults:
         assert params.camera.lens_blur_um == 0.0
         assert params.camera.film_format_mm == 35.0
 
+        assert params.input_adjust.brightness_ev == 0.0
+        assert params.input_adjust.contrast == 1.0
+        assert params.input_adjust.saturation == 1.0
+
         assert params.enlarger.illuminant == 'TH-KG3'
         assert params.enlarger.print_exposure == 1.0
         assert params.enlarger.print_exposure_compensation is True

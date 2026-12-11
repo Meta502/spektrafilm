@@ -1,0 +1,32 @@
+[workspace]
+members = [
+    "crates/spektrafilm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# GPUI and its GPU stack are very large in debug builds.  Keeping dependency
+# debug info out of dev/test binaries cuts link time, memory, and disk use
+# dramatically; the workspace crates keep their own debug info.
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
+
+# Optimized GUI profile: fast runtime without the long, memory-hungry thin-LTO
+# release link.  Use: cargo build -p spektrafilm-gui --profile gui
+[profile.gui]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false
+incremental = false

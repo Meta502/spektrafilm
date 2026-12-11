@@ -6,18 +6,26 @@ from spektrafilm.model.illuminants import standard_illuminant
 from spektrafilm.model.color_filters import compute_band_pass_filter
 from spektrafilm.model.diffusion import apply_diffusion_filter_um, apply_gaussian_blur_um, apply_halation_um, boost_highlights
 from spektrafilm.model.develop import compute_density_spectral, develop, develop_simple
+from spektrafilm.model.input_adjust import apply_input_adjust, is_identity
+from spektrafilm.runtime.params_schema import InputAdjustParams
 from spektrafilm.utils.autoexposure import measure_autoexposure_ev
 from spektrafilm.utils.spectral_upsampling import rgb_to_raw_hanatos2025, rgb_to_raw_mallett2019
 
 
 class FilmingStage:
     def __init__(self, film, film_render_params, camera_params, io_params, settings_params,
-                 lut_service, resize_service, enlarger_service, color_reference_service):
+                 lut_service, resize_service, enlarger_service, color_reference_service,
+                 input_adjust_params=None):
         self._film = film
         self._film_render = film_render_params
         self._camera = camera_params
         self._io = io_params
         self._settings = settings_params
+        self._input_adjust = (
+            input_adjust_params
+            if input_adjust_params is not None
+            else InputAdjustParams()
+        )
         self._lut_service = lut_service
         self._resize_service = resize_service
         self._enlarger_service = enlarger_service
@@ -50,11 +58,26 @@ class FilmingStage:
         return image
 
     def expose(self, image: np.ndarray) -> np.ndarray:
-        raw = self._rgb_to_film_raw(
-            image,
-            color_space=self._io.input_color_space,
-            apply_cctf_decoding=self._io.input_cctf_decoding,
-        )
+        if is_identity(self._input_adjust):
+            raw = self._rgb_to_film_raw(
+                image,
+                color_space=self._io.input_color_space,
+                apply_cctf_decoding=self._io.input_cctf_decoding,
+            )
+        else:
+            # The grade needs linear light, so decode once here and tell the
+            # spectral upsampler the values are already linear.
+            graded = apply_input_adjust(
+                image,
+                self._input_adjust,
+                color_space=self._io.input_color_space,
+                apply_cctf_decoding=self._io.input_cctf_decoding,
+            )
+            raw = self._rgb_to_film_raw(
+                graded,
+                color_space=self._io.input_color_space,
+                apply_cctf_decoding=False,
+            )
         raw *= 2 ** self._camera.exposure_compensation_ev
         boost_highlights(raw, self._film_render.halation.boost_ev,
                          self._film_render.halation.boost_range,
