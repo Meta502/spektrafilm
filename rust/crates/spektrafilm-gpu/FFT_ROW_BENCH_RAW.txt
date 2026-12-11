@@ -1,0 +1,82 @@
+method=record+copy+2D_forward+2D_inverse+normalize+submit+fence_wait; cold=first_pair_per_fresh_workspace; table_setup_measured_separately; warmups=4 repetitions=24; allocation/upload/oracle/readback/pipeline_creation_excluded_from_pair_timers
+cases are all non-square; direct=2*(log2(width)+log2(height)) global FFT dispatches/pair; fused=4 workgroup-line FFT dispatches/pair; no CPU measured transform
+CASE 512x256 complex=131072 forward_butterflies=1114112 pair_global_dispatches=34 cpu_oracle_ms=18.723 (excluded)
+adapter=NVIDIA GeForce RTX 3060 driver_version=2435908032 api=Vulkan_1.1 shader=SPIR-V_1.3 memory=HOST_VISIBLE|HOST_COHERENT maxComputeSharedMemorySize=49152 maxComputeWorkGroupInvocations=1024 maxComputeWorkGroupSize=[1024, 1024, 64]
+direct 512x256 one_time_setup_ms=215.824 context_ms=212.367 naga_spirv_pipeline_ms=1.015 table_setup_ms=0.000000 cold_pair_ms=12.104356 cold_including_table_ms=12.104356 cold_full_including_setup_ms=227.928462
+direct 512x256 repeat_ms min=11.537910 median=11.769382 mean=11.790884 p95=12.079216 max=12.101965
+direct 512x256 buffers requested_bytes=3149056 allocated_bytes=3149056 requested_mib=3.0032 allocated_mib=3.0032 twiddle_bytes=0 fft_dispatches=34 shared_bytes_per_workgroup=0
+direct 512x256 correctness forward_max_abs=1.043528e-5 roundtrip_max_abs=1.513399e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 512x256 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+fused 512x256 one_time_setup_ms=147.017 context_ms=142.788 naga_spirv_pipeline_ms=1.819 table_setup_ms=0.000000 cold_pair_ms=1.906099 cold_including_table_ms=1.906099 cold_full_including_setup_ms=148.923190
+fused 512x256 repeat_ms min=1.440705 median=1.456441 mean=1.457066 p95=1.479705 max=1.484616
+fused 512x256 buffers requested_bytes=3146176 allocated_bytes=3146176 requested_mib=3.0004 allocated_mib=3.0004 twiddle_bytes=0 fft_dispatches=4 shared_bytes_per_workgroup=32768
+fused 512x256 correctness forward_max_abs=1.043528e-5 roundtrip_max_abs=1.513399e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+COMPARE 512x256 median_direct_over_fused=8.0809 cold_pair_direct_over_fused=6.3503 cold_full_direct_over_fused=1.5305 direct_vs_fused_forward_max_abs=0.000000e0 fused_dispatch_reduction=30 shared_bytes_per_workgroup=32768
+CASE 256x512 complex=131072 forward_butterflies=1114112 pair_global_dispatches=34 cpu_oracle_ms=17.664 (excluded)
+adapter=NVIDIA GeForce RTX 3060 driver_version=2435908032 api=Vulkan_1.1 shader=SPIR-V_1.3 memory=HOST_VISIBLE|HOST_COHERENT maxComputeSharedMemorySize=49152 maxComputeWorkGroupInvocations=1024 maxComputeWorkGroupSize=[1024, 1024, 64]
+direct 256x512 one_time_setup_ms=143.471 context_ms=140.340 naga_spirv_pipeline_ms=0.861 table_setup_ms=0.000000 cold_pair_ms=12.010125 cold_including_table_ms=12.010125 cold_full_including_setup_ms=155.481288
+direct 256x512 repeat_ms min=11.534340 median=11.762467 mean=11.798929 p95=12.148517 max=12.603771
+direct 256x512 buffers requested_bytes=3149056 allocated_bytes=3149056 requested_mib=3.0032 allocated_mib=3.0032 twiddle_bytes=0 fft_dispatches=34 shared_bytes_per_workgroup=0
+direct 256x512 correctness forward_max_abs=9.310490e-6 roundtrip_max_abs=1.455192e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 256x512 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+fused 256x512 one_time_setup_ms=140.986 context_ms=136.987 naga_spirv_pipeline_ms=1.744 table_setup_ms=0.000000 cold_pair_ms=1.880909 cold_including_table_ms=1.880909 cold_full_including_setup_ms=142.866997
+fused 256x512 repeat_ms min=1.423165 median=1.432449 mean=1.438582 p95=1.479365 max=1.492535
+fused 256x512 buffers requested_bytes=3146176 allocated_bytes=3146176 requested_mib=3.0004 allocated_mib=3.0004 twiddle_bytes=0 fft_dispatches=4 shared_bytes_per_workgroup=32768
+fused 256x512 correctness forward_max_abs=9.310490e-6 roundtrip_max_abs=1.455192e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+COMPARE 256x512 median_direct_over_fused=8.2114 cold_pair_direct_over_fused=6.3853 cold_full_direct_over_fused=1.0883 direct_vs_fused_forward_max_abs=0.000000e0 fused_dispatch_reduction=30 shared_bytes_per_workgroup=32768
+CASE 1024x256 complex=262144 forward_butterflies=2359296 pair_global_dispatches=36 cpu_oracle_ms=38.929 (excluded)
+adapter=NVIDIA GeForce RTX 3060 driver_version=2435908032 api=Vulkan_1.1 shader=SPIR-V_1.3 memory=HOST_VISIBLE|HOST_COHERENT maxComputeSharedMemorySize=49152 maxComputeWorkGroupInvocations=1024 maxComputeWorkGroupSize=[1024, 1024, 64]
+direct 1024x256 one_time_setup_ms=143.426 context_ms=138.909 naga_spirv_pipeline_ms=0.884 table_setup_ms=0.000000 cold_pair_ms=29.538037 cold_including_table_ms=29.538037 cold_full_including_setup_ms=172.963650
+direct 1024x256 repeat_ms min=28.723888 median=29.086678 mean=29.098290 p95=29.354045 max=29.522117
+direct 1024x256 buffers requested_bytes=6294976 allocated_bytes=6294976 requested_mib=6.0034 allocated_mib=6.0034 twiddle_bytes=0 fft_dispatches=36 shared_bytes_per_workgroup=0
+direct 1024x256 correctness forward_max_abs=1.888543e-5 roundtrip_max_abs=1.746230e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 1024x256 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+fused 1024x256 one_time_setup_ms=144.541 context_ms=139.102 naga_spirv_pipeline_ms=1.739 table_setup_ms=0.000000 cold_pair_ms=3.351895 cold_including_table_ms=3.351895 cold_full_including_setup_ms=147.893260
+fused 1024x256 repeat_ms min=2.889040 median=2.973671 mean=2.959420 p95=3.007431 max=3.015432
+fused 1024x256 buffers requested_bytes=6291904 allocated_bytes=6291904 requested_mib=6.0004 allocated_mib=6.0004 twiddle_bytes=0 fft_dispatches=4 shared_bytes_per_workgroup=32768
+fused 1024x256 correctness forward_max_abs=1.888543e-5 roundtrip_max_abs=1.746230e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+COMPARE 1024x256 median_direct_over_fused=9.7814 cold_pair_direct_over_fused=8.8123 cold_full_direct_over_fused=1.1695 direct_vs_fused_forward_max_abs=0.000000e0 fused_dispatch_reduction=32 shared_bytes_per_workgroup=32768
+CASE 256x1024 complex=262144 forward_butterflies=2359296 pair_global_dispatches=36 cpu_oracle_ms=39.328 (excluded)
+adapter=NVIDIA GeForce RTX 3060 driver_version=2435908032 api=Vulkan_1.1 shader=SPIR-V_1.3 memory=HOST_VISIBLE|HOST_COHERENT maxComputeSharedMemorySize=49152 maxComputeWorkGroupInvocations=1024 maxComputeWorkGroupSize=[1024, 1024, 64]
+direct 256x1024 one_time_setup_ms=145.944 context_ms=141.485 naga_spirv_pipeline_ms=0.869 table_setup_ms=0.000000 cold_pair_ms=29.498547 cold_including_table_ms=29.498547 cold_full_including_setup_ms=175.442596
+direct 256x1024 repeat_ms min=28.852370 median=29.100548 mean=29.094333 p95=29.264585 max=29.404266
+direct 256x1024 buffers requested_bytes=6294976 allocated_bytes=6294976 requested_mib=6.0034 allocated_mib=6.0034 twiddle_bytes=0 fft_dispatches=36 shared_bytes_per_workgroup=0
+direct 256x1024 correctness forward_max_abs=2.092739e-5 roundtrip_max_abs=1.746230e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 256x1024 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+fused 256x1024 one_time_setup_ms=143.947 context_ms=138.760 naga_spirv_pipeline_ms=1.735 table_setup_ms=0.000000 cold_pair_ms=3.211894 cold_including_table_ms=3.211894 cold_full_including_setup_ms=147.158922
+fused 256x1024 repeat_ms min=2.771239 median=2.785534 mean=2.787695 p95=2.804230 max=2.810289
+fused 256x1024 buffers requested_bytes=6291904 allocated_bytes=6291904 requested_mib=6.0004 allocated_mib=6.0004 twiddle_bytes=0 fft_dispatches=4 shared_bytes_per_workgroup=32768
+fused 256x1024 correctness forward_max_abs=2.092739e-5 roundtrip_max_abs=1.746230e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+COMPARE 256x1024 median_direct_over_fused=10.4470 cold_pair_direct_over_fused=9.1842 cold_full_direct_over_fused=1.1922 direct_vs_fused_forward_max_abs=0.000000e0 fused_dispatch_reduction=32 shared_bytes_per_workgroup=32768
+CASE 2048x512 complex=1048576 forward_butterflies=10485760 pair_global_dispatches=40 cpu_oracle_ms=165.341 (excluded)
+adapter=NVIDIA GeForce RTX 3060 driver_version=2435908032 api=Vulkan_1.1 shader=SPIR-V_1.3 memory=HOST_VISIBLE|HOST_COHERENT maxComputeSharedMemorySize=49152 maxComputeWorkGroupInvocations=1024 maxComputeWorkGroupSize=[1024, 1024, 64]
+direct 2048x512 one_time_setup_ms=149.842 context_ms=137.841 naga_spirv_pipeline_ms=0.876 table_setup_ms=0.000000 cold_pair_ms=127.667139 cold_including_table_ms=127.667139 cold_full_including_setup_ms=277.509608
+direct 2048x512 repeat_ms min=127.007902 median=127.156338 mean=127.199707 p95=127.561828 max=127.787160
+direct 2048x512 buffers requested_bytes=25169728 allocated_bytes=25169728 requested_mib=24.0037 allocated_mib=24.0037 twiddle_bytes=0 fft_dispatches=40 shared_bytes_per_workgroup=0
+direct 2048x512 correctness forward_max_abs=9.769557e-5 roundtrip_max_abs=2.037268e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 2048x512 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+fused 2048x512 one_time_setup_ms=152.701 context_ms=139.828 naga_spirv_pipeline_ms=1.750 table_setup_ms=0.000000 cold_pair_ms=15.133488 cold_including_table_ms=15.133488 cold_full_including_setup_ms=167.834477
+fused 2048x512 repeat_ms min=14.607132 median=14.665832 mean=14.703840 p95=15.096557 max=15.169038
+fused 2048x512 buffers requested_bytes=25166272 allocated_bytes=25166272 requested_mib=24.0004 allocated_mib=24.0004 twiddle_bytes=0 fft_dispatches=4 shared_bytes_per_workgroup=32768
+fused 2048x512 correctness forward_max_abs=9.769557e-5 roundtrip_max_abs=2.037268e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+COMPARE 2048x512 median_direct_over_fused=8.6702 cold_pair_direct_over_fused=8.4361 cold_full_direct_over_fused=1.6535 direct_vs_fused_forward_max_abs=0.000000e0 fused_dispatch_reduction=36 shared_bytes_per_workgroup=32768
+CASE 512x2048 complex=1048576 forward_butterflies=10485760 pair_global_dispatches=40 cpu_oracle_ms=176.234 (excluded)
+adapter=NVIDIA GeForce RTX 3060 driver_version=2435908032 api=Vulkan_1.1 shader=SPIR-V_1.3 memory=HOST_VISIBLE|HOST_COHERENT maxComputeSharedMemorySize=49152 maxComputeWorkGroupInvocations=1024 maxComputeWorkGroupSize=[1024, 1024, 64]
+direct 512x2048 one_time_setup_ms=153.881 context_ms=141.918 naga_spirv_pipeline_ms=0.871 table_setup_ms=0.000000 cold_pair_ms=132.807492 cold_including_table_ms=132.807492 cold_full_including_setup_ms=286.688364
+direct 512x2048 repeat_ms min=131.969584 median=132.321732 mean=132.333803 p95=132.712322 max=132.730792
+direct 512x2048 buffers requested_bytes=25169728 allocated_bytes=25169728 requested_mib=24.0037 allocated_mib=24.0037 twiddle_bytes=0 fft_dispatches=40 shared_bytes_per_workgroup=0
+direct 512x2048 correctness forward_max_abs=8.809740e-5 roundtrip_max_abs=2.095476e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 512x2048 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+fused 512x2048 one_time_setup_ms=156.034 context_ms=142.096 naga_spirv_pipeline_ms=1.766 table_setup_ms=0.000000 cold_pair_ms=15.742363 cold_including_table_ms=15.742363 cold_full_including_setup_ms=171.776007
+fused 512x2048 repeat_ms min=15.221269 median=15.491957 mean=15.478901 p95=15.641543 max=15.659173
+fused 512x2048 buffers requested_bytes=25166272 allocated_bytes=25166272 requested_mib=24.0004 allocated_mib=24.0004 twiddle_bytes=0 fft_dispatches=4 shared_bytes_per_workgroup=32768
+fused 512x2048 correctness forward_max_abs=8.809740e-5 roundtrip_max_abs=2.095476e-9 gpu_table_max_abs=0.000000e0 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+COMPARE 512x2048 median_direct_over_fused=8.5413 cold_pair_direct_over_fused=8.4363 cold_full_direct_over_fused=1.6690 direct_vs_fused_forward_max_abs=0.000000e0 fused_dispatch_reduction=36 shared_bytes_per_workgroup=32768
+fused_preflight 512x256 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+SPECIAL heterogeneous_RGB_rows 512x256 forward_max_abs=3.695415e-6 roundtrip_max_abs=1.047738e-9 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 512x256 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+SPECIAL off_center_complex_impulse 512x256 forward_max_abs=1.073502e-9 roundtrip_max_abs=5.820766e-10 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+fused_preflight 512x256 legal maxLine=2048 threads=256 shared_bytes_per_workgroup=32768 maxComputeWorkGroupCount=[2147483647, 65535, 65535]
+SPECIAL alternating_reversed_rows 512x256 forward_max_abs=7.665905e-6 roundtrip_max_abs=8.731149e-10 forward_tolerance=2.0e-4 roundtrip_tolerance=1.0e-6
+PREFLIGHT_REJECT 4096x1 fused row unsupported: line length 4096 exceeds fixed capacity 2048 and requires 65536 shared bytes; actual maxComputeSharedMemorySize=49152 also supplies a hard limit
+all bounded cases passed; no large-image or 27MP dispatch was attempted

@@ -1,0 +1,105 @@
+struct SpectrumParams {
+    width: u32,
+    height: u32,
+    bands: u32,
+    log_output: u32,
+    normalization: f32,
+    correction_m: f32,
+    correction_q: f32,
+    correction_flags: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+};
+@group(0) @binding(0) var<uniform> params: SpectrumParams;
+@group(0) @binding(1) var<storage, read> input_rgb: array<f32>;
+@group(0) @binding(2) var<storage, read> channel_density: array<f32>;
+@group(0) @binding(3) var<storage, read> base_density: array<f32>;
+@group(0) @binding(4) var<storage, read> illuminant: array<f32>;
+@group(0) @binding(5) var<storage, read> response_weights: array<f32>;
+@group(0) @binding(6) var<storage, read_write> output_xyz: array<f32>;
+@group(0) @binding(7) var<storage, read> tile_origin: array<u32>;
+
+const LOG10: f32 = 2.302585092994046;
+
+fn is_nan(value: f32) -> bool {
+    let bits = bitcast<u32>(value);
+    return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u;
+}
+fn finite(value: f32) -> bool { return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u; }
+fn reject_pixel(base: u32) {
+    for (var channel = 0u; channel < 3u; channel += 1u) {
+        output_xyz[base + channel] = bitcast<f32>(0x7fc00000u);
+    }
+}
+
+fn kahan_add(sum: f32, value: f32, compensation: f32) -> vec2<f32> {
+    let corrected = value - compensation;
+    let next = sum + corrected;
+    return vec2<f32>(next, (next - sum) - corrected);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
+    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
+    let base = (absolute.y * params.width + absolute.x) * 3u;
+    let cmy = vec3<f32>(input_rgb[base], input_rgb[base + 1u], input_rgb[base + 2u]);
+    if (!finite(cmy.x) || !finite(cmy.y) || !finite(cmy.z)) {
+        reject_pixel(base);
+        return;
+    }
+    var integrated = vec3<f32>(0.0);
+    var compensation = vec3<f32>(0.0);
+    for (var band = 0u; band < params.bands; band += 1u) {
+        var density = base_density[band];
+        var density_compensation = 0.0;
+        for (var channel = 0u; channel < 3u; channel += 1u) {
+            let contribution = kahan_add(density, cmy[channel] * channel_density[band * 3u + channel], density_compensation);
+            density = contribution.x;
+            density_compensation = contribution.y;
+        }
+        let raw_transmitted = exp(-density * LOG10) * illuminant[band];
+        let transmitted = select(raw_transmitted, 0.0, is_nan(raw_transmitted));
+        for (var channel = 0u; channel < 3u; channel += 1u) {
+            let contribution = kahan_add(integrated[channel], transmitted * response_weights[band * 3u + channel], compensation[channel]);
+            integrated[channel] = contribution.x;
+            compensation[channel] = contribution.y;
+        }
+    }
+    var output_linear = vec3<f32>(0.0);
+    for (var channel = 0u; channel < 3u; channel += 1u) {
+        let response = integrated[channel] * params.normalization;
+        if (!finite(response)) {
+            reject_pixel(base);
+            return;
+        }
+        // The scalar scan exponentiates log XYZ with a +1e-10 floor before
+        // applying the black/white Y correction. Keep that same linear value.
+        output_linear[channel] = max(response, 0.0) + 1e-10;
+    }
+    if (params.correction_flags != 0u) {
+        let y = output_linear[1];
+        let corrected = clamp(params.correction_m * y + params.correction_q, 0.0, 1.0);
+        let scale = corrected / (y + 1e-10);
+        output_linear[0] *= scale;
+        output_linear[1] = corrected;
+        output_linear[2] *= scale;
+    }
+    for (var channel = 0u; channel < 3u; channel += 1u) {
+        let linear = output_linear[channel];
+        if (!finite(linear)) {
+            reject_pixel(base);
+            return;
+        }
+        if (params.log_output == 1u) {
+            output_xyz[base + channel] = log(max(linear, 0.0) + 1e-10) / LOG10;
+        } else {
+            output_xyz[base + channel] = linear;
+        }
+    }
+}

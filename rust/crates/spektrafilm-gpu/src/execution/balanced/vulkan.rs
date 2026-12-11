@@ -1,0 +1,4977 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use ash::vk;
+use spektrafilm::error::{Error, Result};
+use spektrafilm::RgbImage;
+
+use crate::context::{GpuBuffer, GpuContext, Kernel};
+use crate::graph::ComputeGraph;
+
+use super::diffusion::DiffusionFit;
+use super::dir::DirPlan;
+use super::halation::{AxisFit, HalationFit};
+use super::layout::{
+    base_params, grain_params, layered_grain, output_params, HostTables, LayeredGrain,
+    MidgrayParams, OutputParams,
+};
+use super::spatial::SpatialPreparation;
+use super::{BalancedRecipe, MODEL_REVISION};
+use crate::execution::{
+    DeviceFacts, DeviceGeneration, EpochImageResult, ExecutionAdapter, ExecutionPlan,
+    ExecutionReport, FrameGeometry, PlannedStage, ResultConsumer, ShellError, StageContract, Tile,
+    HOST_CONVERSION_SCRATCH_BYTES,
+};
+
+const BASE_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("../../reference/transfer.wgsl"),
+    "\n",
+    include_str!("base.wgsl")
+);
+const MIDGRAY_SHADER: &str = include_str!("midgray.wgsl");
+const HALATION_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("halation.wgsl")
+);
+const BOOST_SHADER: &str = include_str!("../../reference/halation_boost.wgsl");
+const DIFFUSION_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("diffusion.wgsl")
+);
+const CHROMA_DENOISE_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("../../reference/transfer.wgsl"),
+    "\n",
+    include_str!("chroma_denoise.wgsl")
+);
+const GRAIN_SHADER: &str = concat!(include_str!("tile.wgsl"), "\n", include_str!("grain.wgsl"));
+const GRAIN_LAYERS_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("grain_layers.wgsl")
+);
+const PRINT_GLARE_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("print_glare.wgsl")
+);
+const OUTPUT_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("../../reference/numeric.wgsl"),
+    "\n",
+    include_str!("../../reference/transfer.wgsl"),
+    "\n",
+    include_str!("output.wgsl")
+);
+const SPECTRUM_SHADER: &str = concat!(include_str!("tile.wgsl"), "\n", include_str!("scan.wgsl"));
+const TRANSFORM_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("../../reference/transfer.wgsl"),
+    "\n",
+    include_str!("transform.wgsl")
+);
+const PACK_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("../../reference/transfer.wgsl"),
+    "\n",
+    include_str!("pack.wgsl")
+);
+const SPATIAL_FILTER_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("spatial_filter.wgsl")
+);
+const DIR_SHADER: &str = concat!(include_str!("tile.wgsl"), "\n", include_str!("dir.wgsl"));
+
+/// Layout of `reference/halation_boost.wgsl`. `operation` selects the serial
+/// max/setup reduction (0) or the pointwise apply (1).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BoostParams {
+    width: u32,
+    height: u32,
+    operation: u32,
+    _padding: u32,
+    controls: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<BoostParams>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ChromaDenoiseParams {
+    width: u32,
+    height: u32,
+    strength: f32,
+    radius: u32,
+    sigma_spatial: f32,
+    sigma_luma: f32,
+    decode_input: u32,
+    transfer_id: u32,
+    luma_weights: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<ChromaDenoiseParams>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct SpectrumParams {
+    width: u32,
+    height: u32,
+    bands: u32,
+    log_output: u32,
+    normalization: f32,
+    /// Scanner black/white affine Y correction, identity when inactive.
+    correction_m: f32,
+    correction_q: f32,
+    correction_flags: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct HalationPassParams {
+    width: u32,
+    height: u32,
+    axis: u32,
+    bounce: u32,
+    compose: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    scatter_radii: [u32; 4],
+    weights: [f32; 4],
+    amount: [f32; 4],
+    divisor: [f32; 4],
+    identity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct DiffusionPassParams {
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+    operation: u32,
+    factor: u32,
+    radius: u32,
+    kernel_offset: u32,
+    chunk_origin: [u32; 2],
+    pad: [u32; 2],
+    scatter: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct TransformParams {
+    width: u32,
+    height: u32,
+    flags: u32,
+    pad: u32,
+    output_matrix: [[f32; 4]; 3],
+    cat_matrix: [[f32; 4]; 3],
+    knee: [f32; 4],
+    cctf: [f32; 4],
+    rgb_to_xyz: [[f32; 4]; 3],
+    oklab_m2_inverse: [[f32; 4]; 3],
+    oklab_m1_inverse: [[f32; 4]; 3],
+    lightness: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct PackParams {
+    width: u32,
+    height: u32,
+    pad0: u32,
+    pad1: u32,
+    cctf: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct SpatialFilterParams {
+    width: u32,
+    height: u32,
+    radius: u32,
+    operation: u32,
+    sigma: f32,
+    amount: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct DirParams {
+    width: u32,
+    height: u32,
+    point_count: u32,
+    operation: u32,
+    flags: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    // Donor rows, receiver columns, already multiplied by p.amount.
+    matrix_donor: [[f32; 4]; 3],
+    // Normalized density maxima (r, g, b) and the exponential tail weight.
+    constants: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct PrintGlareParams {
+    width: u32,
+    height: u32,
+    radius: u32,
+    operation: u32,
+    seed_lo: u32,
+    seed_hi: u32,
+    percent: f32,
+    roughness: f32,
+    illuminant_xyz: [f32; 4],
+}
+
+/// Bounded separable reflect-blur kernel for the print-glare field.
+///
+/// The Reference branch is exactly this FIR for `0 <= sigma < 3` and switches
+/// to a Young-van Vliet recurrence at 3, so revision 1 admits only the former.
+/// Coefficients are accumulated in `f32` in tap order to stay bit-comparable
+/// with the Reference setup pass.
+fn print_glare_kernel(sigma: f32) -> ([f32; 20], u32) {
+    let mut taps = [0.0f32; 20];
+    // Reference treats a zero sigma as an exact identity and never builds a
+    // kernel; dividing by it here would poison every tap with NaN.
+    if sigma <= 0.0 {
+        taps[0] = 1.0;
+        return (taps, 0);
+    }
+    let radius = (3.0f64 * f64::from(sigma) + 0.5) as u32;
+    let mut total = 0.0f32;
+    for tap in 0..=2 * radius {
+        let x = tap as f32 - radius as f32;
+        let scaled = x / sigma;
+        let weight = (-0.5 * scaled * scaled).exp();
+        taps[tap as usize] = weight;
+        total += weight;
+    }
+    for tap in 0..=2 * radius {
+        taps[tap as usize] /= total;
+    }
+    (taps, radius)
+}
+
+fn print_shader() -> String {
+    OUTPUT_SHADER.replacen(
+        "    var integrated = array<Ds, 3>",
+        "    for (var channel = 0u; channel < 3u; channel += 1u) {\n        output_bytes[base + channel] = bitcast<u32>(print_cmy[channel]);\n    }\n    return;\n    var integrated = array<Ds, 3>",
+        1,
+    )
+}
+
+fn print_exposure_shader() -> String {
+    OUTPUT_SHADER.replacen(
+        "    var print_cmy = vec3<f32>(0.0);",
+        "    for (var channel = 0u; channel < 3u; channel += 1u) {\n        let log_enlarger = log(max(raw[channel], 0.0) + 1e-10) / LN10;\n        let linear_enlarger = exp(log_enlarger * LN10) * params.print_exposure.x;\n        output_bytes[base + channel] = bitcast<u32>(linear_enlarger);\n    }\n    return;\n    var print_cmy = vec3<f32>(0.0);",
+        1,
+    )
+}
+
+fn print_development_shader() -> String {
+    OUTPUT_SHADER.replacen(
+        "    var raw = vec3<f32>(0.0);",
+        "    for (var channel = 0u; channel < 3u; channel += 1u) {\n        let log_print = log(max(cmy[channel], 0.0) + 1e-10) / LN10;\n        output_bytes[base + channel] = bitcast<u32>(print_curve(log_print, channel));\n    }\n    return;\n    var raw = vec3<f32>(0.0);",
+        1,
+    )
+}
+
+fn transform_params(
+    parameters: &spektrafilm::RuntimePhotoParams,
+    coefficients: &OutputParams,
+) -> Result<TransformParams> {
+    let space = spektrafilm::color::find_rgb_space(&parameters.io.output_color_space)?;
+    Ok(TransformParams {
+        width: coefficients.width,
+        height: coefficients.height,
+        flags: 2 | coefficients.controls[1] as u32,
+        pad: 0,
+        output_matrix: coefficients.output_matrix,
+        cat_matrix: coefficients.cat_matrix,
+        knee: [0.0; 4],
+        cctf: [coefficients.print_exposure[3], 0.0, 0.0, 0.0],
+        rgb_to_xyz: crate::reference::shader_matrix(space.matrix_rgb_to_xyz),
+        oklab_m2_inverse: crate::reference::shader_matrix(spektrafilm::color::mat_inv(
+            &spektrafilm::color::oklab::M2,
+        )),
+        oklab_m1_inverse: crate::reference::shader_matrix(spektrafilm::color::mat_inv(
+            &spektrafilm::color::oklab::M1,
+        )),
+        lightness: [0.0; 4],
+    })
+}
+
+fn halation_pass_params(
+    fit: &HalationFit,
+    component: &AxisFit,
+    component_index: u32,
+    geometry: FrameGeometry,
+    axis: u32,
+    compose: u32,
+    weighted: bool,
+) -> HalationPassParams {
+    HalationPassParams {
+        width: geometry.width() as u32,
+        height: geometry.height() as u32,
+        axis,
+        bounce: component_index,
+        compose,
+        pad0: u32::from(weighted),
+        scatter_radii: [
+            component.radii[0],
+            component.radii[1],
+            component.radii[2],
+            0,
+        ],
+        weights: component.weights,
+        amount: fit.amount,
+        divisor: fit.divisor,
+        identity: fit.scatter_identity,
+        ..HalationPassParams::default()
+    }
+}
+
+fn shell_error(error: Error) -> ShellError {
+    ShellError::Adapter(error.to_string())
+}
+
+fn required<T>(value: Option<T>, name: &str) -> std::result::Result<T, ShellError> {
+    value.ok_or_else(|| ShellError::Adapter(format!("missing Balanced {name} reservation")))
+}
+
+fn dispatch_planned_tiles(
+    graph: &mut ComputeGraph<'_>,
+    kernel: &Kernel,
+    resources: &[&Arc<GpuBuffer>],
+    stage: &PlannedStage,
+    schedule_tiles: &[Tile],
+    origins: &[Arc<GpuBuffer>],
+) -> std::result::Result<(), ShellError> {
+    if stage.tiles.is_empty() || stage.tiles != schedule_tiles || origins.len() != stage.tiles.len()
+    {
+        return Err(ShellError::Adapter(format!(
+            "Balanced stage {} does not match its planned tile/origin schedule",
+            stage.contract.name
+        )));
+    }
+    for (index, tile) in stage.tiles.iter().enumerate() {
+        let mut bindings = resources.to_vec();
+        bindings.push(&origins[index]);
+        graph
+            .dispatch_tile(
+                kernel,
+                &bindings,
+                tile.x1 - tile.x0,
+                tile.y1 - tile.y0,
+                index + 1 == stage.tiles.len(),
+            )
+            .map_err(shell_error)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct BalancedOutput {
+    pub rgb8: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub report: ExecutionReport,
+    pub adapter_name: String,
+    pub model_revision: u32,
+}
+
+#[derive(Clone)]
+struct PreparedDiffusionPass {
+    parameters: Arc<GpuBuffer>,
+    operation: u32,
+    level_index: Option<usize>,
+}
+
+#[derive(Clone)]
+struct PreparedDiffusion {
+    fit: Arc<DiffusionFit>,
+    weights: Option<Arc<GpuBuffer>>,
+    passes: Vec<PreparedDiffusionPass>,
+}
+
+#[derive(Clone)]
+struct PreparedSpatialFilter {
+    passes: Vec<Arc<GpuBuffer>>,
+    combine: Option<Arc<GpuBuffer>>,
+    taps: Arc<GpuBuffer>,
+    iir: bool,
+}
+
+/// Static host preparation for the three-layer grain model. `work_a` is the
+/// single persistent full-frame plane; the stage destination canvas is reused as
+/// the spatial-filter scratch until the finish pass overwrites it.
+#[derive(Clone)]
+struct PreparedLayeredGrain {
+    layer_curves: Arc<GpuBuffer>,
+    axes: Arc<GpuBuffer>,
+    generate: Vec<Arc<GpuBuffer>>,
+    accumulate: Vec<Arc<GpuBuffer>>,
+    micro: Arc<GpuBuffer>,
+    finish: Arc<GpuBuffer>,
+    dye_filters: Vec<Option<PreparedSpatialFilter>>,
+    micro_filter: Option<PreparedSpatialFilter>,
+    micro_active: bool,
+}
+
+#[derive(Clone)]
+struct DiffusionScratchLevel {
+    factor: u32,
+    source: Arc<GpuBuffer>,
+    destination: Arc<GpuBuffer>,
+}
+
+pub(crate) fn simulate(
+    context: Arc<GpuContext>,
+    image: RgbImage,
+    parameters: &spektrafilm::RuntimePhotoParams,
+    seed: u64,
+) -> Result<BalancedOutput> {
+    let width = image.width;
+    let height = image.height;
+    let data = image.data.iter().map(|value| *value as f32).collect();
+    drop(image);
+    simulate_f32(context, width, height, data, parameters, seed)
+}
+
+/// Balanced entry point for a caller that has already converted the decoded
+/// image to f32 and released the f64 buffer. The upload never retains the host
+/// image, so this is the production mobile path for a shared input canvas.
+pub(crate) fn simulate_f32(
+    context: Arc<GpuContext>,
+    width: usize,
+    height: usize,
+    image: Vec<f32>,
+    parameters: &spektrafilm::RuntimePhotoParams,
+    seed: u64,
+) -> Result<BalancedOutput> {
+    let recipe = BalancedRecipe::new(parameters)?;
+    let geometry =
+        FrameGeometry::new(width, height).map_err(|error| unsupported_geometry(&error))?;
+    let facts = DeviceFacts::from_context(&context);
+    let budget = super::adaptive_budget(&context);
+    let plan = recipe.plan_with_budget(geometry, facts, budget, seed)?;
+    let adapter = VulkanAdapter::new_f32(context, recipe, image, &plan, seed)?;
+    let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan)
+        .map_err(|error| Error::Unsupported(format!("MobileBalanced binding failed: {error:?}")))?;
+    shell.prepare_stages().map_err(|error| {
+        Error::Internal(format!("MobileBalanced preparation failed: {error:?}"))
+    })?;
+    let report = shell
+        .execute_stages()
+        .map_err(|error| Error::Internal(format!("MobileBalanced execution failed: {error:?}")))?;
+    let adapter_name = shell.adapter().context.info().name.clone();
+    let rgb8 = shell.adapter_mut().read_output()?;
+    Ok(BalancedOutput {
+        rgb8,
+        width: geometry.width(),
+        height: geometry.height(),
+        report,
+        adapter_name,
+        model_revision: MODEL_REVISION,
+    })
+}
+
+fn unsupported_geometry(error: &crate::execution::PlanError) -> Error {
+    Error::Unsupported(format!("MobileBalanced geometry is invalid: {error:?}"))
+}
+
+struct VulkanAdapter {
+    // Pipelines, views and buffers are retired before the retained context.
+    kernels: BTreeMap<&'static str, Kernel>,
+    buffers: Vec<Arc<GpuBuffer>>,
+    actual_bytes: BTreeMap<&'static str, u64>,
+    recipe: BalancedRecipe,
+    spatial: Arc<SpatialPreparation>,
+    calibration: Option<super::calibration::ScannerCalibration>,
+    host_tables: HostTables,
+    image: Vec<f32>,
+    geometry: FrameGeometry,
+    tiles: Vec<Tile>,
+    tile_origin_buffer: Option<Arc<GpuBuffer>>,
+    tile_origin_views: Vec<Arc<GpuBuffer>>,
+    seed: u64,
+    base_frame: Option<Arc<GpuBuffer>>,
+    base_develop: Option<Arc<GpuBuffer>>,
+    base_setup: Option<Arc<GpuBuffer>>,
+    chroma_denoise: Option<Arc<GpuBuffer>>,
+    halation_fit: Option<Arc<HalationFit>>,
+    halation_taps: Option<Arc<GpuBuffer>>,
+    halation_passes: Vec<Arc<GpuBuffer>>,
+    boost_reduce_params: Option<Arc<GpuBuffer>>,
+    boost_apply_params: Option<Arc<GpuBuffer>>,
+    boost_state: Option<Arc<GpuBuffer>>,
+    camera_diffusion: Option<PreparedDiffusion>,
+    enlarger_diffusion: Option<PreparedDiffusion>,
+    diffusion_scratch: Vec<DiffusionScratchLevel>,
+    dir: Option<DirPlan>,
+    dir_correction_params: Option<Arc<GpuBuffer>>,
+    dir_final_params: Option<Arc<GpuBuffer>>,
+    dir_pre_curves: Option<Arc<GpuBuffer>>,
+    dir_gaussian_filter: Option<PreparedSpatialFilter>,
+    dir_tail_filters: Vec<PreparedSpatialFilter>,
+    persistent_planes: usize,
+    persistent_frames: Vec<Arc<GpuBuffer>>,
+    shared_input_canvas: bool,
+    develop_epoch: Option<usize>,
+    midgrain: Option<Arc<GpuBuffer>>,
+    grain: Option<Arc<GpuBuffer>>,
+    layered_grain: Option<PreparedLayeredGrain>,
+    camera_lens_blur: Option<PreparedSpatialFilter>,
+    grain_blur: Option<PreparedSpatialFilter>,
+    scanner_lens_blur: Option<PreparedSpatialFilter>,
+    scanner_unsharp: Option<PreparedSpatialFilter>,
+    print_glare_filter: Option<PreparedSpatialFilter>,
+    scanner_spatial: bool,
+    print_glare_passes: Vec<Arc<GpuBuffer>>,
+    print_glare_taps: Option<Arc<GpuBuffer>>,
+    output: Option<Arc<GpuBuffer>>,
+    scan: Option<Arc<GpuBuffer>>,
+    transform: Option<Arc<GpuBuffer>>,
+    pack: Option<Arc<GpuBuffer>>,
+    scan_densities: Option<Arc<GpuBuffer>>,
+    scan_base: Option<Arc<GpuBuffer>>,
+    scan_illuminant: Option<Arc<GpuBuffer>>,
+    scan_response: Option<Arc<GpuBuffer>>,
+    cmax: Option<Arc<GpuBuffer>>,
+    table: Option<Arc<GpuBuffer>>,
+    mid_input: Option<Arc<GpuBuffer>>,
+    mid_raw: Option<Arc<GpuBuffer>>,
+    mid_density: Option<Arc<GpuBuffer>>,
+    input: Option<Arc<GpuBuffer>>,
+    canvases: [Option<Arc<GpuBuffer>>; 2],
+    readback: Option<Arc<GpuBuffer>>,
+    readback_rgb: Option<Arc<GpuBuffer>>,
+    readback_status: Option<Arc<GpuBuffer>>,
+    host_output: Vec<u8>,
+    status_offset: u64,
+    base_prepared: bool,
+    context: Arc<GpuContext>,
+}
+
+impl VulkanAdapter {
+    #[cfg(test)]
+    fn new(
+        context: Arc<GpuContext>,
+        recipe: BalancedRecipe,
+        image: RgbImage,
+        plan: &ExecutionPlan,
+        seed: u64,
+    ) -> Result<Self> {
+        let image = image.data.iter().map(|value| *value as f32).collect();
+        Self::new_f32(context, recipe, image, plan, seed)
+    }
+
+    fn new_f32(
+        context: Arc<GpuContext>,
+        recipe: BalancedRecipe,
+        image: Vec<f32>,
+        plan: &ExecutionPlan,
+        seed: u64,
+    ) -> Result<Self> {
+        let tiles = plan
+            .stages()
+            .first()
+            .map(|stage| stage.tiles.clone())
+            .ok_or_else(|| Error::Internal("Balanced plan contains no stages".to_string()))?;
+        if plan.stages().iter().any(|stage| stage.tiles != tiles) {
+            return Err(Error::Internal(
+                "Balanced stages do not share one deterministic tile schedule".to_string(),
+            ));
+        }
+        let geometry = plan.geometry();
+        let host_tables = super::layout::tables(&recipe.parameters)?;
+        let calibration = super::calibration::compute(&recipe.parameters)?;
+        let scanner_spatial = super::filters::scanner_lens(&recipe.parameters)?.is_some()
+            || super::filters::scanner_unsharp(&recipe.parameters)?.is_some();
+        let spatial = super::spatial::get(
+            &recipe.parameters,
+            &recipe.sha256,
+            geometry.width(),
+            geometry.height(),
+        )?;
+        let camera_diffusion = spatial
+            .camera_diffusion
+            .as_ref()
+            .map(|fit| PreparedDiffusion {
+                fit: fit.clone(),
+                weights: None,
+                passes: Vec::new(),
+            });
+        let enlarger_diffusion = spatial
+            .enlarger_diffusion
+            .as_ref()
+            .map(|fit| PreparedDiffusion {
+                fit: fit.clone(),
+                weights: None,
+                passes: Vec::new(),
+            });
+        let halation_fit = spatial.halation.clone();
+        let persistent_planes = plan
+            .stages()
+            .iter()
+            .map(|stage| stage.contract.frame_planes as usize)
+            .max()
+            .unwrap_or(0);
+        let develop_epoch = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "develop")
+            .map(|stage| stage.epoch);
+        let dir = super::dir::plan(&recipe.parameters, geometry.width(), geometry.height())?;
+        Ok(Self {
+            kernels: BTreeMap::new(),
+            buffers: Vec::new(),
+            actual_bytes: BTreeMap::new(),
+            context,
+            recipe,
+            spatial,
+            calibration,
+            host_tables,
+            image,
+            geometry,
+            tiles,
+            tile_origin_buffer: None,
+            tile_origin_views: Vec::new(),
+            seed,
+            base_frame: None,
+            base_develop: None,
+            base_setup: None,
+            chroma_denoise: None,
+            halation_fit,
+            halation_taps: None,
+            halation_passes: Vec::new(),
+            boost_reduce_params: None,
+            boost_apply_params: None,
+            boost_state: None,
+            camera_diffusion,
+            enlarger_diffusion,
+            diffusion_scratch: Vec::new(),
+            dir,
+            dir_correction_params: None,
+            dir_final_params: None,
+            dir_pre_curves: None,
+            dir_gaussian_filter: None,
+            dir_tail_filters: Vec::new(),
+            persistent_planes,
+            persistent_frames: Vec::new(),
+            shared_input_canvas: plan.shared_input_canvas(),
+            develop_epoch,
+            midgrain: None,
+            grain: None,
+            layered_grain: None,
+            camera_lens_blur: None,
+            grain_blur: None,
+            scanner_lens_blur: None,
+            scanner_unsharp: None,
+            print_glare_filter: None,
+            scanner_spatial,
+            print_glare_passes: Vec::new(),
+            print_glare_taps: None,
+            output: None,
+            scan: None,
+            transform: None,
+            pack: None,
+            scan_densities: None,
+            scan_base: None,
+            scan_illuminant: None,
+            scan_response: None,
+            cmax: None,
+            table: None,
+            mid_input: None,
+            mid_raw: None,
+            mid_density: None,
+            input: None,
+            canvases: [None, None],
+            readback: None,
+            readback_rgb: None,
+            readback_status: None,
+            host_output: Vec::new(),
+            status_offset: 0,
+            base_prepared: false,
+        })
+    }
+
+    fn own(&mut self, buffer: GpuBuffer) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
+        let actual = buffer.allocated_bytes().map_err(shell_error)?;
+        let buffer = Arc::new(buffer);
+        self.buffers.push(buffer.clone());
+        Ok((buffer, actual))
+    }
+
+    fn host_buffer<T: Copy>(
+        &mut self,
+        values: &[T],
+        usage: vk::BufferUsageFlags,
+    ) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
+        let buffer = self
+            .context
+            .buffer(std::mem::size_of_val(values) as u64, usage)
+            .map_err(shell_error)?;
+        buffer.write_raw(values).map_err(shell_error)?;
+        self.own(buffer)
+    }
+
+    fn host_buffer_f64(
+        &mut self,
+        values: &[f64],
+    ) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
+        let buffer = self
+            .context
+            .buffer(
+                (values.len() * std::mem::size_of::<f32>()) as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
+            .map_err(shell_error)?;
+        buffer.write_f32_from_f64(values).map_err(shell_error)?;
+        self.own(buffer)
+    }
+
+    fn uniform<T: Copy>(
+        &mut self,
+        value: &T,
+    ) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
+        self.host_buffer(
+            std::slice::from_ref(value),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )
+    }
+
+    fn reserve_diffusion(&mut self, enlarger: bool) -> std::result::Result<u64, ShellError> {
+        let Some(fit) = (if enlarger {
+            &self.enlarger_diffusion
+        } else {
+            &self.camera_diffusion
+        })
+        .as_ref()
+        .map(|prepared| prepared.fit.clone()) else {
+            return Ok(0);
+        };
+        let width = self.geometry.width() as u32;
+        let height = self.geometry.height() as u32;
+        let scatter = [fit.scatter; 4];
+        let mut weights = fit.residual.clone();
+        let mut actual = 0u64;
+        let mut passes = Vec::new();
+        let mut kernel_offset = fit.residual.len() as u32;
+        let residual = DiffusionPassParams {
+            width,
+            height,
+            source_width: width,
+            source_height: height,
+            operation: 0,
+            factor: 1,
+            radius: 2,
+            kernel_offset: 0,
+            chunk_origin: [0, 0],
+            pad: [0, 0],
+            scatter,
+        };
+        let (params, bytes) = self.uniform(&residual)?;
+        actual += bytes;
+        passes.push(PreparedDiffusionPass {
+            parameters: params,
+            operation: 0,
+            level_index: None,
+        });
+        for (level_index, level) in fit.levels.iter().enumerate() {
+            weights.extend_from_slice(&level.weights);
+            let chunks = level.factor.div_ceil(64);
+            for chunk_y in 0..chunks {
+                for chunk_x in 0..chunks {
+                    let operation = if chunk_x + 1 == chunks && chunk_y + 1 == chunks {
+                        5
+                    } else {
+                        1
+                    };
+                    let params = DiffusionPassParams {
+                        width: level.width,
+                        height: level.height,
+                        source_width: width,
+                        source_height: height,
+                        operation,
+                        factor: level.factor,
+                        radius: level.radius,
+                        kernel_offset,
+                        chunk_origin: [chunk_x * 64, chunk_y * 64],
+                        pad: [0, 0],
+                        scatter,
+                    };
+                    let (params, bytes) = self.uniform(&params)?;
+                    actual += bytes;
+                    passes.push(PreparedDiffusionPass {
+                        parameters: params,
+                        operation,
+                        level_index: Some(level_index),
+                    });
+                }
+            }
+            for operation in [2, 3] {
+                let (output_width, output_height, source_width, source_height) = if operation == 2 {
+                    (level.width, level.height, level.width, level.height)
+                } else {
+                    (width, height, level.width, level.height)
+                };
+                let params = DiffusionPassParams {
+                    width: output_width,
+                    height: output_height,
+                    source_width,
+                    source_height,
+                    operation,
+                    factor: level.factor,
+                    radius: level.radius,
+                    kernel_offset,
+                    chunk_origin: [0, 0],
+                    pad: [0, 0],
+                    scatter,
+                };
+                let (params, bytes) = self.uniform(&params)?;
+                actual += bytes;
+                passes.push(PreparedDiffusionPass {
+                    parameters: params,
+                    operation,
+                    level_index: Some(level_index),
+                });
+            }
+            kernel_offset += level.weights.len() as u32;
+        }
+        let mix = DiffusionPassParams {
+            width,
+            height,
+            source_width: width,
+            source_height: height,
+            operation: 4,
+            factor: 1,
+            radius: 0,
+            kernel_offset: 0,
+            chunk_origin: [0, 0],
+            pad: [0, 0],
+            scatter,
+        };
+        let (params, bytes) = self.uniform(&mix)?;
+        actual += bytes;
+        passes.push(PreparedDiffusionPass {
+            parameters: params,
+            operation: 4,
+            level_index: None,
+        });
+        let (weights, bytes) = self.host_buffer(&weights, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        actual += bytes;
+        let prepared = if enlarger {
+            self.enlarger_diffusion.as_mut()
+        } else {
+            self.camera_diffusion.as_mut()
+        }
+        .expect("fitted diffusion prepared owner");
+        prepared.weights = Some(weights);
+        prepared.passes = passes;
+        Ok(actual)
+    }
+
+    fn reserve_spatial_scratch(&mut self) -> std::result::Result<u64, ShellError> {
+        let factors = self
+            .camera_diffusion
+            .iter()
+            .chain(&self.enlarger_diffusion)
+            .flat_map(|prepared| &prepared.fit.levels)
+            .map(|level| level.factor)
+            .collect::<BTreeSet<_>>();
+        let mut actual = 0u64;
+        for factor in factors {
+            let width = self.geometry.width().div_ceil(factor as usize);
+            let height = self.geometry.height().div_ceil(factor as usize);
+            let bytes = (width * height * 12) as u64;
+            let source = self
+                .context
+                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (source, source_bytes) = self.own(source)?;
+            actual += source_bytes;
+            let destination = self
+                .context
+                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (destination, destination_bytes) = self.own(destination)?;
+            actual += destination_bytes;
+            self.diffusion_scratch.push(DiffusionScratchLevel {
+                factor,
+                source,
+                destination,
+            });
+        }
+        Ok(actual)
+    }
+
+    fn build_filter(
+        &mut self,
+        spec: &super::filters::FilterSpec,
+        amount: Option<f32>,
+    ) -> std::result::Result<(PreparedSpatialFilter, u64), ShellError> {
+        let width = self.geometry.width() as u32;
+        let height = self.geometry.height() as u32;
+        let mut taps_values = if spec.iir {
+            Vec::new()
+        } else {
+            spec.taps.clone()
+        };
+        while taps_values.len() < 20 {
+            taps_values.push(0.0);
+        }
+        let (taps, bytes) = self.host_buffer(&taps_values, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let mut actual = bytes;
+        // One mapped allocation holds every uniform record for this filter.
+        // Offset views keep descriptor ranges independent without one tiny
+        // allocation and mapping per pass.
+        let alignment = self.context.uniform_buffer_offset_alignment();
+        let slot_bytes = (std::mem::size_of::<SpatialFilterParams>() as u64)
+            .div_ceil(alignment)
+            .max(1)
+            * alignment;
+        let (arena, bytes) = self.own(
+            self.context
+                .buffer(slot_bytes * 3, vk::BufferUsageFlags::UNIFORM_BUFFER)
+                .map_err(shell_error)?,
+        )?;
+        actual += bytes;
+        let mut slot = 0u64;
+        let operations = if spec.iir {
+            [super::filters::IIR_HORIZONTAL, super::filters::IIR_VERTICAL]
+        } else {
+            [super::filters::FIR_VERTICAL, super::filters::FIR_HORIZONTAL]
+        };
+        let mut passes = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let view = arena
+                .subview(slot * slot_bytes, slot_bytes)
+                .map_err(shell_error)?;
+            view.write_raw(std::slice::from_ref(&SpatialFilterParams {
+                width,
+                height,
+                radius: spec.radius,
+                operation,
+                sigma: spec.sigma,
+                amount: 0.0,
+                pad0: 0,
+                pad1: 0,
+            }))
+            .map_err(shell_error)?;
+            passes.push(view);
+            slot += 1;
+        }
+        let combine = match amount {
+            Some(amount) => {
+                let view = arena
+                    .subview(slot * slot_bytes, slot_bytes)
+                    .map_err(shell_error)?;
+                view.write_raw(std::slice::from_ref(&SpatialFilterParams {
+                    width,
+                    height,
+                    radius: 0,
+                    operation: 4,
+                    sigma: spec.sigma,
+                    amount,
+                    pad0: 0,
+                    pad1: 0,
+                }))
+                .map_err(shell_error)?;
+                Some(view)
+            }
+            None => None,
+        };
+        Ok((
+            PreparedSpatialFilter {
+                passes,
+                combine,
+                taps,
+                iir: spec.iir,
+            },
+            actual,
+        ))
+    }
+
+    /// Prepared accumulate variant of the shared filter used by the DIR
+    /// exponential tail. The destination keeps its prior mixture value unless
+    /// this is the first fitted component (`initial`).
+    fn build_accumulate_filter(
+        &mut self,
+        spec: &super::filters::FilterSpec,
+        amount: f32,
+        initial: bool,
+    ) -> std::result::Result<(PreparedSpatialFilter, u64), ShellError> {
+        let width = self.geometry.width() as u32;
+        let height = self.geometry.height() as u32;
+        let mut taps_values = if spec.iir {
+            Vec::new()
+        } else {
+            spec.taps.clone()
+        };
+        // A radius of nine still needs nineteen taps; keep one spare.
+        while taps_values.len() < 20 {
+            taps_values.push(0.0);
+        }
+        let (taps, bytes) = self.host_buffer(&taps_values, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let mut actual = bytes;
+        let alignment = self.context.uniform_buffer_offset_alignment();
+        let slot_bytes = (std::mem::size_of::<SpatialFilterParams>() as u64)
+            .div_ceil(alignment)
+            .max(1)
+            * alignment;
+        let (arena, bytes) = self.own(
+            self.context
+                .buffer(slot_bytes * 2, vk::BufferUsageFlags::UNIFORM_BUFFER)
+                .map_err(shell_error)?,
+        )?;
+        actual += bytes;
+        let operations = if spec.iir {
+            [
+                super::filters::IIR_HORIZONTAL,
+                super::filters::IIR_VERTICAL_ACCUMULATE,
+            ]
+        } else {
+            [
+                super::filters::FIR_VERTICAL,
+                super::filters::FIR_HORIZONTAL_ACCUMULATE,
+            ]
+        };
+        let mut passes = Vec::with_capacity(operations.len());
+        for (slot, operation) in operations.into_iter().enumerate() {
+            let view = arena
+                .subview(slot as u64 * slot_bytes, slot_bytes)
+                .map_err(shell_error)?;
+            view.write_raw(std::slice::from_ref(&SpatialFilterParams {
+                width,
+                height,
+                radius: spec.radius,
+                operation,
+                sigma: spec.sigma,
+                amount,
+                pad0: u32::from(initial),
+                pad1: 0,
+            }))
+            .map_err(shell_error)?;
+            passes.push(view);
+        }
+        Ok((
+            PreparedSpatialFilter {
+                passes,
+                combine: None,
+                taps,
+                iir: spec.iir,
+            },
+            actual,
+        ))
+    }
+
+    fn reserve_layered_grain(&mut self) -> std::result::Result<u64, ShellError> {
+        let Some(plan) = layered_grain(
+            &self.recipe.parameters,
+            self.geometry.width(),
+            self.geometry.height(),
+            self.seed,
+        )
+        .map_err(shell_error)?
+        else {
+            return Ok(0);
+        };
+        self.prepare_layered_grain(&plan)
+    }
+
+    fn prepare_layered_grain(
+        &mut self,
+        plan: &LayeredGrain,
+    ) -> std::result::Result<u64, ShellError> {
+        let mut actual = 0u64;
+        let (layer_curves, bytes) =
+            self.host_buffer(&plan.layer_curves, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        actual += bytes;
+        let (axes, bytes) = self.host_buffer(&plan.axes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        actual += bytes;
+        let mut generate = Vec::with_capacity(plan.generate.len());
+        for params in &plan.generate {
+            let (buffer, bytes) = self.uniform(params)?;
+            actual += bytes;
+            generate.push(buffer);
+        }
+        let mut accumulate = Vec::with_capacity(plan.accumulate.len());
+        for params in &plan.accumulate {
+            let (buffer, bytes) = self.uniform(params)?;
+            actual += bytes;
+            accumulate.push(buffer);
+        }
+        let (micro, bytes) = self.uniform(&plan.micro)?;
+        actual += bytes;
+        let (finish, bytes) = self.uniform(&plan.finish)?;
+        actual += bytes;
+        let mut dye_filters = Vec::with_capacity(plan.dye_sigmas.len());
+        for sigma in &plan.dye_sigmas {
+            let filter = match sigma {
+                Some(sigma) => {
+                    match super::filters::FilterSpec::new(*sigma).map_err(shell_error)? {
+                        Some(spec) => {
+                            let (filter, bytes) = self.build_filter(&spec, None)?;
+                            actual += bytes;
+                            Some(filter)
+                        }
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            dye_filters.push(filter);
+        }
+        let micro_filter = match plan.micro_blur_px {
+            Some(sigma) => match super::filters::FilterSpec::new(sigma).map_err(shell_error)? {
+                Some(spec) => {
+                    let (filter, bytes) = self.build_filter(&spec, None)?;
+                    actual += bytes;
+                    Some(filter)
+                }
+                None => None,
+            },
+            None => None,
+        };
+        self.layered_grain = Some(PreparedLayeredGrain {
+            layer_curves,
+            axes,
+            generate,
+            accumulate,
+            micro,
+            finish,
+            dye_filters,
+            micro_filter,
+            micro_active: plan.micro_active,
+        });
+        Ok(actual)
+    }
+
+    fn reserve_prepared(&mut self) -> std::result::Result<u64, ShellError> {
+        let mut actual = self.host_tables.frame_bytes() + self.spatial.construction_reserve_bytes();
+        let table = self
+            .context
+            .buffer(
+                self.host_tables.frame_bytes(),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )
+            .map_err(shell_error)?;
+        table
+            .write_raw(self.host_tables.values.as_slice())
+            .map_err(shell_error)?;
+        let (table, bytes) = self.own(table)?;
+        actual += bytes;
+        self.table = Some(table);
+        let camera_spatial = self.spatial.halation.is_some()
+            || self.spatial.camera_diffusion.is_some()
+            || super::filters::camera_lens(
+                &self.recipe.parameters,
+                self.geometry.width(),
+                self.geometry.height(),
+            )
+            .map_err(shell_error)?
+            .is_some();
+        // DIR couplers and highlight boost both need the split
+        // expose/develop path even without a camera spatial effect, so `expose`
+        // must produce film exposure and `develop` must own its operation-3
+        // uniform.
+        let split_camera_develop = super::split_camera_develop(
+            &self.recipe.parameters,
+            camera_spatial,
+            self.dir.is_some(),
+        );
+        let (base_frame, bytes) = self.uniform(
+            &base_params(
+                &self.recipe.parameters,
+                self.geometry.width(),
+                self.geometry.height(),
+                if split_camera_develop { 2 } else { 0 },
+                self.host_tables.layout,
+                self.calibration.as_ref(),
+            )
+            .map_err(shell_error)?,
+        )?;
+        actual += bytes;
+        self.base_frame = Some(base_frame);
+        if split_camera_develop {
+            let (develop, bytes) = self.uniform(
+                &base_params(
+                    &self.recipe.parameters,
+                    self.geometry.width(),
+                    self.geometry.height(),
+                    3,
+                    self.host_tables.layout,
+                    self.calibration.as_ref(),
+                )
+                .map_err(shell_error)?,
+            )?;
+            actual += bytes;
+            self.base_develop = Some(develop);
+        }
+        let halation = &self.recipe.parameters.film_render.halation;
+        if halation.boost_ev != 0.0 {
+            let controls = [
+                halation.boost_ev as f32,
+                halation.boost_range as f32,
+                halation.protect_ev as f32,
+                0.184,
+            ];
+            let common = BoostParams {
+                width: self.geometry.width() as u32,
+                height: self.geometry.height() as u32,
+                operation: 0,
+                _padding: 0,
+                controls,
+            };
+            let (reduce, bytes) = self.uniform(&common)?;
+            actual += bytes;
+            self.boost_reduce_params = Some(reduce);
+            let (apply, bytes) = self.uniform(&BoostParams {
+                operation: 1,
+                ..common
+            })?;
+            actual += bytes;
+            self.boost_apply_params = Some(apply);
+            let state = self
+                .context
+                .device_buffer(8 * 4, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (state, bytes) = self.own(state)?;
+            actual += bytes;
+            self.boost_state = Some(state);
+        }
+        if let Some(fit) = self.halation_fit.clone() {
+            let all_components = fit
+                .scatter_components
+                .iter()
+                .chain(&fit.bounce_components)
+                .collect::<Vec<_>>();
+            let mut taps = Vec::new();
+            for component in &all_components {
+                taps.extend_from_slice(&component.taps);
+            }
+            if !taps.is_empty() {
+                let (taps, bytes) =
+                    self.host_buffer(&taps, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+                actual += bytes;
+                self.halation_taps = Some(taps);
+            }
+            let mut passes = Vec::new();
+            for (bounce, components) in [
+                (false, &fit.scatter_components),
+                (true, &fit.bounce_components),
+            ] {
+                for (index, component) in components.iter().enumerate() {
+                    let axes = if bounce { [0, 1] } else { [1, 0] };
+                    for axis in axes {
+                        let second = if bounce { axis == 1 } else { axis == 0 };
+                        let compose = if !second {
+                            0
+                        } else if !bounce {
+                            if index == 0 {
+                                2
+                            } else {
+                                1
+                            }
+                        } else if index + 1 == components.len() {
+                            if index == 0 {
+                                3
+                            } else {
+                                4
+                            }
+                        } else if index == 0 {
+                            0
+                        } else {
+                            1
+                        };
+                        let component_index = passes.len() / 2;
+                        let (pass, bytes) = self.uniform(&halation_pass_params(
+                            &fit,
+                            component,
+                            component_index as u32,
+                            self.geometry,
+                            axis,
+                            compose,
+                            second,
+                        ))?;
+                        actual += bytes;
+                        passes.push(pass);
+                    }
+                }
+            }
+            self.halation_passes = passes;
+        }
+        let compensation = 2.0f64.powf(self.recipe.parameters.camera.exposure_compensation_ev);
+        let mut setup_params = base_params(
+            &self.recipe.parameters,
+            2,
+            1,
+            1,
+            self.host_tables.layout,
+            None,
+        )
+        .map_err(shell_error)?;
+        // The two profile references are linear sRGB samples, not camera JPEGs.
+        // Applying the frame's EOTF here would inflate print-exposure correction.
+        setup_params.grade = [1.0, 1.0, 1.0, 0.0];
+        setup_params.exposure[1] = 0.0;
+        setup_params.exposure[2] = 0.0;
+        let (base_setup, bytes) = self.uniform(&setup_params)?;
+        actual += bytes;
+        self.base_setup = Some(base_setup);
+        let (midgrain, bytes) = self.uniform(&MidgrayParams {
+            width: 2,
+            height: 1,
+            point_count: self.recipe.parameters.film.data.log_exposure.len() as u32,
+            flags: 0,
+            layout: self.host_tables.layout,
+        })?;
+        actual += bytes;
+        self.midgrain = Some(midgrain);
+        let (grain, bytes) = self.uniform(
+            &grain_params(
+                &self.recipe.parameters,
+                self.geometry.width(),
+                self.geometry.height(),
+                self.seed,
+            )
+            .map_err(shell_error)?,
+        )?;
+        actual += bytes;
+        self.grain = Some(grain);
+        actual += self.reserve_layered_grain()?;
+        if let Some(spec) = super::filters::camera_lens(
+            &self.recipe.parameters,
+            self.geometry.width(),
+            self.geometry.height(),
+        )
+        .map_err(shell_error)?
+        {
+            let (filter, bytes) = self.build_filter(&spec, None)?;
+            actual += bytes;
+            self.camera_lens_blur = Some(filter);
+        }
+        if let Some(spec) =
+            super::filters::grain_blur(&self.recipe.parameters).map_err(shell_error)?
+        {
+            let (filter, bytes) = self.build_filter(&spec, None)?;
+            actual += bytes;
+            self.grain_blur = Some(filter);
+        }
+        if let Some(spec) =
+            super::filters::scanner_lens(&self.recipe.parameters).map_err(shell_error)?
+        {
+            let (filter, bytes) = self.build_filter(&spec, None)?;
+            actual += bytes;
+            self.scanner_lens_blur = Some(filter);
+        }
+        if let Some((spec, amount)) =
+            super::filters::scanner_unsharp(&self.recipe.parameters).map_err(shell_error)?
+        {
+            let (filter, bytes) = self.build_filter(&spec, Some(amount as f32))?;
+            actual += bytes;
+            self.scanner_unsharp = Some(filter);
+        }
+        let glare_active = self.recipe.parameters.print_render.glare.active
+            && !self.recipe.parameters.io.scan_film
+            && self.recipe.parameters.print_render.glare.percent > 0.0;
+        if glare_active {
+            let (percent, roughness, blur) = {
+                let glare = &self.recipe.parameters.print_render.glare;
+                (glare.percent, glare.roughness, glare.blur)
+            };
+            let iir =
+                super::filters::print_glare_iir(&self.recipe.parameters).map_err(shell_error)?;
+            let mut glare_filter = None;
+            if let Some(spec) = &iir {
+                let (filter, bytes) = self.build_filter(spec, None)?;
+                actual += bytes;
+                glare_filter = Some(filter);
+            } else {
+                let (taps, _) = print_glare_kernel(blur as f32);
+                let (taps, bytes) =
+                    self.host_buffer(&taps, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+                actual += bytes;
+                self.print_glare_taps = Some(taps);
+            }
+            self.print_glare_filter = glare_filter;
+            let (_, illuminant) =
+                super::layout::scan_illuminant_xyz(&self.recipe.parameters).map_err(shell_error)?;
+            let radius = if iir.is_some() {
+                0
+            } else {
+                (3.0 * blur + 0.5) as u32
+            };
+            let operations: &[u32] = if iir.is_some() { &[0, 3] } else { &[0, 1, 2] };
+            for operation in operations {
+                let params = PrintGlareParams {
+                    width: self.geometry.width() as u32,
+                    height: self.geometry.height() as u32,
+                    radius,
+                    operation: *operation,
+                    seed_lo: self.seed as u32,
+                    seed_hi: (self.seed >> 32) as u32,
+                    percent: percent as f32,
+                    roughness: roughness as f32,
+                    illuminant_xyz: [
+                        illuminant[0] as f32,
+                        illuminant[1] as f32,
+                        illuminant[2] as f32,
+                        0.0,
+                    ],
+                };
+                let (params, bytes) = self.uniform(&params)?;
+                actual += bytes;
+                self.print_glare_passes.push(params);
+            }
+        }
+        let (output, bytes) = self.uniform(
+            &output_params(
+                &self.recipe.parameters,
+                self.geometry.width(),
+                self.geometry.height(),
+                self.host_tables.layout,
+                self.calibration.as_ref(),
+            )
+            .map_err(shell_error)?,
+        )?;
+        actual += bytes;
+        self.output = Some(output);
+        let scan_coefficients = output_params(
+            &self.recipe.parameters,
+            self.geometry.width(),
+            self.geometry.height(),
+            self.host_tables.layout,
+            self.calibration.as_ref(),
+        )
+        .map_err(shell_error)?;
+        let (scan, bytes) = self.uniform(&SpectrumParams {
+            width: self.geometry.width() as u32,
+            height: self.geometry.height() as u32,
+            bands: 81,
+            log_output: 1,
+            normalization: scan_coefficients.controls[0],
+            correction_m: self
+                .calibration
+                .as_ref()
+                .map(|calibration| calibration.m)
+                .unwrap_or(1.0),
+            correction_q: self
+                .calibration
+                .as_ref()
+                .map(|calibration| calibration.q)
+                .unwrap_or(0.0),
+            correction_flags: u32::from(
+                self.calibration
+                    .as_ref()
+                    .is_some_and(super::calibration::ScannerCalibration::xyz_active),
+            ),
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+            pad3: 0,
+        })?;
+        actual += bytes;
+        self.scan = Some(scan);
+        let mut transform_data =
+            transform_params(&self.recipe.parameters, &scan_coefficients).map_err(shell_error)?;
+        if self.scanner_spatial {
+            // Scanner blur/unsharp runs on linear RGB before the output CCTF.
+            // The pack stage applies the transfer after those spatial stages.
+            transform_data.cctf = [0.0; 4];
+        }
+        let (transform, bytes) = self.uniform(&transform_data)?;
+        actual += bytes;
+        self.transform = Some(transform);
+        let cctf = if self.scanner_spatial {
+            scan_coefficients.print_exposure[3]
+        } else {
+            0.0
+        };
+        let (pack, bytes) = self.uniform(&PackParams {
+            width: self.geometry.width() as u32,
+            height: self.geometry.height() as u32,
+            cctf: [cctf, 0.0, 0.0, 0.0],
+            ..PackParams::default()
+        })?;
+        actual += bytes;
+        self.pack = Some(pack);
+        let (scan_densities, scan_base, scan_illuminant) = {
+            let profile = if self.recipe.parameters.io.scan_film {
+                &self.recipe.parameters.film
+            } else {
+                &self.recipe.parameters.print
+            };
+            (
+                profile.data.channel_density.concat(),
+                profile.data.base_density.clone(),
+                profile.info.viewing_illuminant.clone(),
+            )
+        };
+        let (densities, bytes) = self.host_buffer_f64(&scan_densities)?;
+        actual += bytes;
+        self.scan_densities = Some(densities);
+        let (base, bytes) = self.host_buffer_f64(&scan_base)?;
+        actual += bytes;
+        self.scan_base = Some(base);
+        let illuminant = spektrafilm::model::illuminants::standard_illuminant(&scan_illuminant)
+            .map_err(shell_error)?;
+        let (scan_illuminant, bytes) = self.host_buffer_f64(&illuminant)?;
+        actual += bytes;
+        self.scan_illuminant = Some(scan_illuminant);
+        let responses = spektrafilm::generated_data::CMFS.concat();
+        let (response, bytes) = self.host_buffer_f64(&responses)?;
+        actual += bytes;
+        self.scan_response = Some(response);
+        let (cmax, bytes) = self.host_buffer(&[0.0f32], vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        actual += bytes;
+        self.cmax = Some(cmax);
+        let (mid_input, bytes) = self.host_buffer(
+            &[
+                0.184f32,
+                0.184,
+                0.184,
+                (0.184 * compensation) as f32,
+                (0.184 * compensation) as f32,
+                (0.184 * compensation) as f32,
+            ],
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        actual += bytes;
+        self.mid_input = Some(mid_input);
+        let (mid_raw, bytes) =
+            self.host_buffer(&[0.0f32; 6], vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        actual += bytes;
+        self.mid_raw = Some(mid_raw);
+        let (mid_density, bytes) =
+            self.host_buffer(&[0.0f32; 162], vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        actual += bytes;
+        self.mid_density = Some(mid_density);
+        let positive = self.recipe.parameters.film.is_positive();
+        let width = self.geometry.width() as u32;
+        let height = self.geometry.height() as u32;
+        let point_count = self.recipe.parameters.film.data.log_exposure.len() as u32;
+        let dir_reservation = self.dir.as_ref().map(|dir| {
+            (
+                dir.matrix
+                    .map(|row| [row[0] as f32, row[1] as f32, row[2] as f32, 0.0]),
+                dir.density_max,
+                dir.pre_dir_curves.clone(),
+                dir.tail_weight,
+                dir.has_diffusion(),
+                dir.has_tail(),
+                dir.gaussian_spec(),
+                dir.tail_fits(),
+            )
+        });
+        if let Some((
+            matrix,
+            density_max,
+            pre_dir_curves,
+            tail_weight,
+            diffusion,
+            has_tail,
+            gaussian_spec,
+            tail_fits,
+        )) = dir_reservation
+        {
+            let gaussian_spec = gaussian_spec.map_err(shell_error)?;
+            let tail_fits = tail_fits.map_err(shell_error)?;
+            let (correction_params, bytes) = self.uniform(&DirParams {
+                width,
+                height,
+                point_count,
+                operation: 0,
+                flags: u32::from(positive),
+                matrix_donor: matrix,
+                constants: [
+                    density_max[0] as f32,
+                    density_max[1] as f32,
+                    density_max[2] as f32,
+                    0.0,
+                ],
+                ..DirParams::default()
+            })?;
+            actual += bytes;
+            self.dir_correction_params = Some(correction_params);
+            let tail_identity = diffusion && (!has_tail || tail_fits.is_empty());
+            let (final_params, bytes) = self.uniform(&DirParams {
+                width,
+                height,
+                point_count,
+                operation: 1,
+                flags: u32::from(positive)
+                    | if diffusion { 2 } else { 0 }
+                    | if tail_identity { 4 } else { 0 },
+                matrix_donor: matrix,
+                constants: [0.0, 0.0, 0.0, tail_weight as f32],
+                ..DirParams::default()
+            })?;
+            actual += bytes;
+            self.dir_final_params = Some(final_params);
+            let (pre_dir, bytes) = self.host_buffer_f64(&pre_dir_curves)?;
+            actual += bytes;
+            self.dir_pre_curves = Some(pre_dir);
+            if diffusion {
+                if let Some(spec) = gaussian_spec {
+                    // One reusable plane stores the combined correction:
+                    //   P = (1 - w) * Gaussian + w * exponential.
+                    // The Gaussian component overwrites it first.
+                    let (filter, bytes) =
+                        self.build_accumulate_filter(&spec, (1.0 - tail_weight) as f32, true)?;
+                    actual += bytes;
+                    self.dir_gaussian_filter = Some(filter);
+                }
+                for (spec, amount) in tail_fits.into_iter() {
+                    let (filter, bytes) =
+                        self.build_accumulate_filter(&spec, (tail_weight * amount) as f32, false)?;
+                    actual += bytes;
+                    self.dir_tail_filters.push(filter);
+                }
+            }
+        }
+        actual += self.reserve_diffusion(false)?;
+        actual += self.reserve_diffusion(true)?;
+        Ok(actual)
+    }
+
+    fn reserve_frame_device(&mut self) -> std::result::Result<u64, ShellError> {
+        let samples =
+            self.geometry.pixels().checked_mul(3).ok_or_else(|| {
+                ShellError::Adapter("frame RGB sample count overflow".to_string())
+            })?;
+        let bytes = samples
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| ShellError::Adapter("frame RGB byte count overflow".to_string()))?
+            as u64;
+        let mut total = 0u64;
+        if !self.shared_input_canvas {
+            let first = self
+                .context
+                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (first, first_actual) = self.own(first)?;
+            self.canvases[0] = Some(first);
+            let second = self
+                .context
+                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (second, second_actual) = self.own(second)?;
+            self.canvases[1] = Some(second);
+            total = first_actual.checked_add(second_actual).ok_or_else(|| {
+                ShellError::Adapter("canvas allocation total overflow".to_string())
+            })?;
+        }
+        for _ in 0..self.persistent_planes {
+            let plane = self
+                .context
+                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (plane, plane_actual) = self.own(plane)?;
+            self.persistent_frames.push(plane);
+            total = total.checked_add(plane_actual).ok_or_else(|| {
+                ShellError::Adapter("persistent plane total overflow".to_string())
+            })?;
+        }
+        Ok(total)
+    }
+
+    fn reserve_input(&mut self) -> std::result::Result<u64, ShellError> {
+        let bytes = (self.image.len() * std::mem::size_of::<f32>()) as u64;
+        let buffer = self
+            .context
+            .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+            .map_err(shell_error)?;
+        buffer
+            .write_raw(self.image.as_slice())
+            .map_err(shell_error)?;
+        // The decoded host image is dead after the upload. Release it before the
+        // remaining full-frame buffers are allocated; the shared case promotes
+        // the upload buffer to the second ping-pong canvas.
+        self.image = Vec::new();
+        let (buffer, actual) = self.own(buffer)?;
+        if self.shared_input_canvas {
+            // Every admitted stage is pointwise when the upload is shared, so
+            // the same buffer is both ping-pong canvases and the pipeline works
+            // in place. The upload is the only full-frame buffer.
+            self.canvases[0] = Some(buffer.clone());
+            self.canvases[1] = Some(buffer.clone());
+        }
+        self.input = Some(buffer);
+        Ok(actual)
+    }
+
+    fn reserve_readback(&mut self) -> std::result::Result<u64, ShellError> {
+        let rgb_bytes = self
+            .geometry
+            .pixels()
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| ShellError::Adapter("output byte count overflow".to_string()))?;
+        self.status_offset = (rgb_bytes as u64).div_ceil(256) * 256;
+        let allocation = self
+            .status_offset
+            .checked_add(16)
+            .ok_or_else(|| ShellError::Adapter("output allocation overflow".to_string()))?;
+        let buffer = self
+            .context
+            .buffer(
+                allocation,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .map_err(shell_error)?;
+        let (buffer, actual) = self.own(buffer)?;
+        let rgb_size = (rgb_bytes as u64).div_ceil(4) * 4;
+        let rgb = buffer.subview(0, rgb_size).map_err(shell_error)?;
+        let status = buffer
+            .subview(self.status_offset, 16)
+            .map_err(shell_error)?;
+        status.write_raw(&[0u32; 4]).map_err(shell_error)?;
+        self.readback = Some(buffer);
+        self.readback_rgb = Some(rgb);
+        self.readback_status = Some(status);
+        let host_bytes = self
+            .geometry
+            .pixels()
+            .checked_mul(3)
+            .ok_or_else(|| ShellError::Adapter("host RGB8 byte count overflow".to_string()))?;
+        self.host_output
+            .try_reserve_exact(host_bytes)
+            .map_err(|error| {
+                ShellError::Adapter(format!("host RGB8 reservation failed: {error}"))
+            })?;
+        self.host_output.resize(host_bytes, 0);
+        actual
+            .checked_add(host_bytes as u64)
+            .ok_or_else(|| ShellError::Adapter("readback allocation total overflow".to_string()))
+    }
+
+    fn reserve_schedule_metadata(&mut self) -> std::result::Result<u64, ShellError> {
+        const TILE_ORIGIN_STRIDE: u64 = 256;
+        let bytes = (self.tiles.len() as u64)
+            .checked_mul(TILE_ORIGIN_STRIDE)
+            .ok_or_else(|| ShellError::Adapter("tile-origin allocation overflow".to_string()))?;
+        let buffer = self
+            .context
+            .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+            .map_err(shell_error)?;
+        let mut views = Vec::with_capacity(self.tiles.len());
+        for (index, tile) in self.tiles.iter().enumerate() {
+            let origin = [
+                u32::try_from(tile.x0).map_err(|_| {
+                    ShellError::Adapter("tile X origin exceeds u32 indexing".to_string())
+                })?,
+                u32::try_from(tile.y0).map_err(|_| {
+                    ShellError::Adapter("tile Y origin exceeds u32 indexing".to_string())
+                })?,
+            ];
+            let view = buffer
+                .subview(index as u64 * TILE_ORIGIN_STRIDE, 8)
+                .map_err(shell_error)?;
+            view.write_raw(&origin).map_err(shell_error)?;
+            views.push(view);
+        }
+        let (buffer, actual) = self.own(buffer)?;
+        self.tile_origin_buffer = Some(buffer);
+        self.tile_origin_views = views;
+        Ok(actual)
+    }
+
+    fn canvas(&self, producer_epoch: usize) -> std::result::Result<Arc<GpuBuffer>, ShellError> {
+        // Completed epochs alternate ownership of the two planned RGB canvases.
+        required(
+            self.canvases[producer_epoch % 2].clone(),
+            "epoch result canvas",
+        )
+    }
+
+    fn input_canvas(
+        &self,
+        consumer_epoch: usize,
+    ) -> std::result::Result<Arc<GpuBuffer>, ShellError> {
+        let producer = consumer_epoch.checked_sub(1).ok_or_else(|| {
+            ShellError::Adapter(
+                "the first stage consumes the uploaded frame, not a canvas".to_string(),
+            )
+        })?;
+        self.canvas(producer)
+    }
+
+    fn prepare_base(&mut self, name: &'static str) -> std::result::Result<(), ShellError> {
+        self.kernels.insert(
+            name,
+            Kernel::new(&self.context, "balanced-base", BASE_SHADER, 5).map_err(shell_error)?,
+        );
+        if self.recipe.parameters.io.scan_film {
+            // Positive film scan consumes film density directly. Midgray
+            // normalization belongs exclusively to negative-paper printing.
+            return Ok(());
+        }
+        self.kernels.insert(
+            "midgrain",
+            Kernel::new(&self.context, "balanced-midgrain", MIDGRAY_SHADER, 4)
+                .map_err(shell_error)?,
+        );
+        let base = required(self.base_setup.clone(), "base setup")?;
+        let midgrain = required(self.midgrain.clone(), "midgray params")?;
+        let input = required(self.mid_input.clone(), "midgray input")?;
+        let raw = required(self.mid_raw.clone(), "midgray raw")?;
+        let table = required(self.table.clone(), "profile table")?;
+        let density = required(self.mid_density.clone(), "midgray density")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let mut graph = ComputeGraph::new(&self.context, 2).map_err(shell_error)?;
+        graph
+            .dispatch(
+                &self.kernels[name],
+                &[&base, &input, &table, &raw, &origin],
+                2,
+                1,
+            )
+            .map_err(shell_error)?;
+        graph
+            .dispatch(
+                &self.kernels["midgrain"],
+                &[&midgrain, &raw, &table, &density],
+                2,
+                1,
+            )
+            .map_err(shell_error)?;
+        graph.finish().map_err(shell_error)?;
+        self.base_prepared = true;
+        Ok(())
+    }
+
+    fn execute_diffusion(
+        &mut self,
+        name: &'static str,
+        stage: &PlannedStage,
+        destination: Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
+        let prepared = if name == "camera_diffusion" {
+            required(self.camera_diffusion.clone(), "camera diffusion fit")?
+        } else {
+            required(self.enlarger_diffusion.clone(), "enlarger diffusion fit")?
+        };
+        let input = self.input_canvas(stage.epoch)?;
+        let weights = required(prepared.weights.clone(), "diffusion fitted weights")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let mut graph =
+            ComputeGraph::new(&self.context, prepared.passes.len()).map_err(shell_error)?;
+        for pass in &prepared.passes {
+            let (source, target, auxiliary, width, height) = match pass.operation {
+                0 => (
+                    &input,
+                    &destination,
+                    &input,
+                    self.geometry.width(),
+                    self.geometry.height(),
+                ),
+                4 => (
+                    &destination,
+                    &destination,
+                    &input,
+                    self.geometry.width(),
+                    self.geometry.height(),
+                ),
+                _ => {
+                    let level_index = required(pass.level_index, "diffusion pass level")?;
+                    let level = &prepared.fit.levels[level_index];
+                    let scratch = self
+                        .diffusion_scratch
+                        .iter()
+                        .find(|scratch| scratch.factor == level.factor)
+                        .ok_or_else(|| {
+                            ShellError::Adapter(format!(
+                                "missing diffusion level {} scratch",
+                                level.factor
+                            ))
+                        })?;
+                    match pass.operation {
+                        1 | 5 => (
+                            &input,
+                            &scratch.source,
+                            &input,
+                            level.width as usize,
+                            level.height as usize,
+                        ),
+                        2 => (
+                            &scratch.source,
+                            &scratch.destination,
+                            &scratch.source,
+                            level.width as usize,
+                            level.height as usize,
+                        ),
+                        3 => (
+                            &scratch.destination,
+                            &destination,
+                            &scratch.destination,
+                            self.geometry.width(),
+                            self.geometry.height(),
+                        ),
+                        other => {
+                            return Err(ShellError::Adapter(format!(
+                                "unknown diffusion operation {other}"
+                            )))
+                        }
+                    }
+                }
+            };
+            graph
+                .dispatch(
+                    &self.kernels[name],
+                    &[
+                        &pass.parameters,
+                        source,
+                        target,
+                        &weights,
+                        auxiliary,
+                        &origin,
+                    ],
+                    width,
+                    height,
+                )
+                .map_err(shell_error)?;
+        }
+        graph.finish().map(|_| ()).map_err(shell_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_filter_into(
+        &self,
+        kernel: &Kernel,
+        prepared: &PreparedSpatialFilter,
+        source: &Arc<GpuBuffer>,
+        scratch: &Arc<GpuBuffer>,
+        destination: &Arc<GpuBuffer>,
+        origin: &Arc<GpuBuffer>,
+        graph: &mut ComputeGraph<'_>,
+    ) -> std::result::Result<(), ShellError> {
+        let width = self.geometry.width();
+        let height = self.geometry.height();
+        for (index, params) in prepared.passes.iter().enumerate() {
+            let (dispatch_width, dispatch_height) = if prepared.iir {
+                if index == 0 {
+                    (1, height)
+                } else {
+                    (width, 1)
+                }
+            } else {
+                (width, height)
+            };
+            graph
+                .dispatch(
+                    kernel,
+                    &[params, source, scratch, destination, &prepared.taps, origin],
+                    dispatch_width,
+                    dispatch_height,
+                )
+                .map_err(shell_error)?;
+        }
+        if let Some(combine) = &prepared.combine {
+            graph
+                .dispatch(
+                    kernel,
+                    &[
+                        combine,
+                        source,
+                        scratch,
+                        destination,
+                        &prepared.taps,
+                        origin,
+                    ],
+                    width,
+                    height,
+                )
+                .map_err(shell_error)?;
+        }
+        Ok(())
+    }
+
+    fn execute_spatial_filter(
+        &mut self,
+        name: &'static str,
+        stage: &PlannedStage,
+        destination: Arc<GpuBuffer>,
+        unsharp: bool,
+    ) -> std::result::Result<(), ShellError> {
+        let prepared = match name {
+            "camera_lens_blur" => self.camera_lens_blur.clone(),
+            "grain_blur" => self.grain_blur.clone(),
+            "scanner_lens_blur" => self.scanner_lens_blur.clone(),
+            "scanner_unsharp" => self.scanner_unsharp.clone(),
+            other => {
+                return Err(ShellError::Adapter(format!(
+                    "unknown Balanced spatial filter stage {other}"
+                )))
+            }
+        }
+        .ok_or_else(|| ShellError::Adapter(format!("missing prepared {name} filter")))?;
+        if unsharp != prepared.combine.is_some() {
+            return Err(ShellError::Adapter(format!(
+                "Balanced {name} filter combine preparation mismatch"
+            )));
+        }
+        let source = self.input_canvas(stage.epoch)?;
+        let scratch = required(self.input.clone(), "spatial filter scratch")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let kernel = self
+            .kernels
+            .get(name)
+            .ok_or_else(|| ShellError::Adapter(format!("missing {name} kernel")))?;
+        let mut graph = ComputeGraph::new(
+            &self.context,
+            prepared.passes.len() + usize::from(prepared.combine.is_some()),
+        )
+        .map_err(shell_error)?;
+        self.dispatch_filter_into(
+            kernel,
+            &prepared,
+            &source,
+            &scratch,
+            &destination,
+            &origin,
+            &mut graph,
+        )?;
+        graph.finish().map(|_| ()).map_err(shell_error)
+    }
+
+    fn execute_dir_gaussian(&self, source: Arc<GpuBuffer>) -> std::result::Result<(), ShellError> {
+        let prepared = required(self.dir_gaussian_filter.clone(), "DIR Gaussian filter")?;
+        // One reusable plane stores the combined correction. The Gaussian
+        // component overwrites it with weight (1 - tail_weight).
+        let destination = required(
+            self.persistent_frames.first().cloned(),
+            "DIR correction plane",
+        )?;
+        let scratch = required(self.input.clone(), "spatial filter scratch")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let kernel = self
+            .kernels
+            .get("dir_gaussian")
+            .ok_or_else(|| ShellError::Adapter("missing dir_gaussian kernel".to_string()))?;
+        let mut graph =
+            ComputeGraph::new(&self.context, prepared.passes.len()).map_err(shell_error)?;
+        self.dispatch_filter_into(
+            kernel,
+            &prepared,
+            &source,
+            &scratch,
+            &destination,
+            &origin,
+            &mut graph,
+        )?;
+        graph.finish().map(|_| ()).map_err(shell_error)
+    }
+
+    fn execute_dir_tail(&self, source: Arc<GpuBuffer>) -> std::result::Result<(), ShellError> {
+        let destination = required(
+            self.persistent_frames.first().cloned(),
+            "DIR correction plane",
+        )?;
+        let scratch = required(self.input.clone(), "spatial filter scratch")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        if self.dir_tail_filters.is_empty() {
+            // The planner omits this stage for a zero-length tail, where the
+            // exponential identity is supplied by `develop_final`. Reaching
+            // here would mean a prepared filter set drifted from the plan.
+            return Err(ShellError::Adapter(
+                "DIR tail stage has no fitted filters".to_string(),
+            ));
+        }
+        let kernel = self
+            .kernels
+            .get("dir_tail")
+            .ok_or_else(|| ShellError::Adapter("missing dir_tail kernel".to_string()))?;
+        let passes = self
+            .dir_tail_filters
+            .iter()
+            .map(|filter| filter.passes.len())
+            .sum::<usize>();
+        let mut graph = ComputeGraph::new(&self.context, passes).map_err(shell_error)?;
+        for filter in &self.dir_tail_filters {
+            self.dispatch_filter_into(
+                kernel,
+                filter,
+                &source,
+                &scratch,
+                &destination,
+                &origin,
+                &mut graph,
+            )?;
+        }
+        graph.finish().map(|_| ()).map_err(shell_error)
+    }
+
+    fn execute_layered_grain(
+        &mut self,
+        stage: &PlannedStage,
+        destination: Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
+        let layered = required(self.layered_grain.clone(), "layered grain plan")?;
+        let source = self.input_canvas(stage.epoch)?;
+        let work_a = required(
+            self.persistent_frames.first().cloned(),
+            "layered grain plane",
+        )?;
+        // The uploaded frame is free after exposure/development; use it as the
+        // summed layer accumulation plane instead of a second full-frame plane.
+        let accumulated = required(self.input.clone(), "layered grain accumulation plane")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let grain_kernel = self
+            .kernels
+            .get("grain")
+            .ok_or_else(|| ShellError::Adapter("missing layered grain kernel".to_string()))?;
+        let filter_kernel = self.kernels.get("grain_layers_filter");
+        let width = self.geometry.width();
+        let height = self.geometry.height();
+        let mut capacity = 9 + 9 + 1 + 1;
+        for filter in layered.dye_filters.iter().flatten() {
+            capacity += filter.passes.len();
+        }
+        if let Some(filter) = &layered.micro_filter {
+            capacity += filter.passes.len();
+        }
+        let mut graph = ComputeGraph::new(&self.context, capacity).map_err(shell_error)?;
+        for channel in 0..3 {
+            for layer in 0..3 {
+                let index = channel * 3 + layer;
+                graph
+                    .dispatch(
+                        grain_kernel,
+                        &[
+                            &layered.generate[index],
+                            &source,
+                            &work_a,
+                            &accumulated,
+                            &destination,
+                            &layered.layer_curves,
+                            &layered.axes,
+                            &origin,
+                        ],
+                        width,
+                        height,
+                    )
+                    .map_err(shell_error)?;
+                if let Some(filter) = &layered.dye_filters[index] {
+                    let filter_kernel = filter_kernel.ok_or_else(|| {
+                        ShellError::Adapter(
+                            "layered grain dye filter has no prepared kernel".to_string(),
+                        )
+                    })?;
+                    // A -> destination (scratch) -> A; the finish pass later
+                    // rewrites the destination canvas.
+                    self.dispatch_filter_into(
+                        filter_kernel,
+                        filter,
+                        &work_a,
+                        &destination,
+                        &work_a,
+                        &origin,
+                        &mut graph,
+                    )?;
+                }
+                graph
+                    .dispatch(
+                        grain_kernel,
+                        &[
+                            &layered.accumulate[index],
+                            &source,
+                            &work_a,
+                            &accumulated,
+                            &destination,
+                            &layered.layer_curves,
+                            &layered.axes,
+                            &origin,
+                        ],
+                        width,
+                        height,
+                    )
+                    .map_err(shell_error)?;
+            }
+        }
+        if layered.micro_active {
+            graph
+                .dispatch(
+                    grain_kernel,
+                    &[
+                        &layered.micro,
+                        &source,
+                        &work_a,
+                        &accumulated,
+                        &destination,
+                        &layered.layer_curves,
+                        &layered.axes,
+                        &origin,
+                    ],
+                    width,
+                    height,
+                )
+                .map_err(shell_error)?;
+            if let Some(filter) = &layered.micro_filter {
+                let filter_kernel = filter_kernel.ok_or_else(|| {
+                    ShellError::Adapter(
+                        "layered grain microstructure filter has no prepared kernel".to_string(),
+                    )
+                })?;
+                self.dispatch_filter_into(
+                    filter_kernel,
+                    filter,
+                    &work_a,
+                    &destination,
+                    &work_a,
+                    &origin,
+                    &mut graph,
+                )?;
+            }
+        }
+        graph
+            .dispatch(
+                grain_kernel,
+                &[
+                    &layered.finish,
+                    &source,
+                    &work_a,
+                    &accumulated,
+                    &destination,
+                    &layered.layer_curves,
+                    &layered.axes,
+                    &origin,
+                ],
+                width,
+                height,
+            )
+            .map_err(shell_error)?;
+        graph.finish().map(|_| ()).map_err(shell_error)
+    }
+
+    fn read_output(&mut self) -> Result<Vec<u8>> {
+        let result = (|| {
+            let output = self
+                .readback
+                .clone()
+                .ok_or_else(|| Error::Internal("Balanced readback was not reserved".to_string()))?;
+            let status = self.readback_status.clone().ok_or_else(|| {
+                Error::Internal("Balanced status storage was not reserved".to_string())
+            })?;
+            let mut counters = [0u32; 4];
+            status.read_raw(&mut counters)?;
+            let expected = u32::try_from(self.geometry.pixels()).map_err(|_| {
+                Error::Internal("Balanced output pixel count exceeds status width".to_string())
+            })?;
+            if counters[..3] != [expected; 3] || counters[3] != 0 {
+                return Err(Error::Internal(format!(
+                    "MobileBalanced invalid output status: coverage={}/{}/{}, expected {}, flags={}",
+                    counters[0], counters[1], counters[2], expected, counters[3]
+                )));
+            }
+            let mut rgb8 = std::mem::take(&mut self.host_output);
+            if rgb8.len() != self.geometry.pixels() * 3 {
+                return Err(Error::Internal(
+                    "Balanced host RGB8 reservation has the wrong size".to_string(),
+                ));
+            }
+            const CHUNK_WORDS: usize = 4096;
+            let mut packed = [0u32; CHUNK_WORDS];
+            for (chunk_index, destination) in rgb8.chunks_mut(CHUNK_WORDS * 3).enumerate() {
+                let word_count = destination.len() / 3;
+                let source = output.subview(
+                    (chunk_index * CHUNK_WORDS * 4) as u64,
+                    (word_count * 4) as u64,
+                )?;
+                source.read_raw(&mut packed[..word_count])?;
+                for (pixel, bytes) in packed[..word_count]
+                    .iter()
+                    .zip(destination.as_chunks_mut::<3>().0)
+                {
+                    if pixel >> 24 != 0xff {
+                        return Err(Error::Internal(
+                            "MobileBalanced output contains an unwritten pixel sentinel"
+                                .to_string(),
+                        ));
+                    }
+                    let little_endian = pixel.to_le_bytes();
+                    bytes.copy_from_slice(&little_endian[..3]);
+                }
+            }
+            if self.context.generation().validity_epoch != 0 {
+                return Err(Error::Internal(
+                    "MobileBalanced device epoch was lost before output validation".to_string(),
+                ));
+            }
+            Ok(rgb8)
+        })();
+        if result.is_err() {
+            // Failed coverage, non-finite status, sentinel, or unreadable final
+            // evidence all abandon trust in this device generation.
+            self.context.invalidate_device();
+        }
+        result
+    }
+}
+
+impl ExecutionAdapter for VulkanAdapter {
+    fn generation(&self) -> DeviceGeneration {
+        self.context.generation()
+    }
+
+    fn facts(&self) -> DeviceFacts {
+        DeviceFacts::from_context(&self.context)
+    }
+
+    fn reserve(
+        &mut self,
+        owner: &'static str,
+        _bytes: u64,
+    ) -> std::result::Result<u64, ShellError> {
+        if self.actual_bytes.contains_key(owner) {
+            return Err(ShellError::Adapter(format!(
+                "duplicate Balanced resource reservation for {owner}"
+            )));
+        }
+        let actual = match owner {
+            "decoded_input" => (self.image.len() * std::mem::size_of::<f32>()) as u64,
+            "prepared_recipe" => self.reserve_prepared()?,
+            "frame_local_device" => self.reserve_frame_device()?,
+            "host_conversion_scratch" => HOST_CONVERSION_SCRATCH_BYTES,
+            "host_staging" => self.reserve_input()?,
+            "final_readback" => self.reserve_readback()?,
+            "finite_support_scratch" => self.reserve_spatial_scratch()?,
+            "runtime_native_reserve" => 0,
+            "schedule_metadata" => self.reserve_schedule_metadata()?,
+            other => {
+                return Err(ShellError::Adapter(format!(
+                    "unknown Balanced resource owner {other}"
+                )))
+            }
+        };
+        self.actual_bytes.insert(owner, actual);
+        Ok(actual)
+    }
+
+    fn prepare(&mut self, stage: &StageContract) -> std::result::Result<(), ShellError> {
+        match stage.name {
+            "sensor_chroma_denoise" => {
+                let parameters = &self.recipe.parameters;
+                let transfer_id =
+                    super::layout::input_transfer_id(parameters).map_err(shell_error)?;
+                let (params, _bytes) = self.uniform(&ChromaDenoiseParams {
+                    width: self.geometry.width() as u32,
+                    height: self.geometry.height() as u32,
+                    strength: parameters.camera.sensor_chroma_denoise as f32,
+                    radius: super::CHROMA_DENOISE_RADIUS,
+                    sigma_spatial: 1.5,
+                    sigma_luma: 0.03,
+                    decode_input: u32::from(parameters.io.input_cctf_decoding),
+                    transfer_id,
+                    luma_weights: [0.2126, 0.7152, 0.0722, 0.0],
+                })?;
+                self.chroma_denoise = Some(params);
+                self.kernels.insert(
+                    "sensor_chroma_denoise",
+                    Kernel::new(
+                        &self.context,
+                        "balanced-chroma-denoise",
+                        CHROMA_DENOISE_SHADER,
+                        4,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "base" => self.prepare_base("base"),
+            "expose" => self.prepare_base("expose"),
+            "develop" => {
+                self.kernels.insert(
+                    "develop",
+                    Kernel::new(&self.context, "balanced-develop", BASE_SHADER, 5)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "dir_correction" | "develop_final" => {
+                self.kernels.insert(
+                    stage.name,
+                    Kernel::new(&self.context, "balanced-dir", DIR_SHADER, 8)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "dir_gaussian" | "dir_tail" => {
+                self.kernels.insert(
+                    stage.name,
+                    Kernel::new(
+                        &self.context,
+                        "balanced-spatial-filter",
+                        SPATIAL_FILTER_SHADER,
+                        6,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "halation" => {
+                self.kernels.insert(
+                    "halation",
+                    Kernel::new(&self.context, "balanced-halation", HALATION_SHADER, 7)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "boost" => {
+                self.kernels.insert(
+                    "boost",
+                    Kernel::new(&self.context, "balanced-boost", BOOST_SHADER, 4)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "camera_diffusion" | "enlarger_diffusion" => {
+                self.kernels.insert(
+                    stage.name,
+                    Kernel::new(&self.context, "balanced-diffusion", DIFFUSION_SHADER, 6)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "grain" => {
+                if self.recipe.parameters.film_render.grain.sublayers_active {
+                    self.kernels.insert(
+                        "grain",
+                        Kernel::new(
+                            &self.context,
+                            "balanced-grain-layers",
+                            GRAIN_LAYERS_SHADER,
+                            8,
+                        )
+                        .map_err(shell_error)?,
+                    );
+                    self.kernels.insert(
+                        "grain_layers_filter",
+                        Kernel::new(
+                            &self.context,
+                            "balanced-spatial-filter",
+                            SPATIAL_FILTER_SHADER,
+                            6,
+                        )
+                        .map_err(shell_error)?,
+                    );
+                } else {
+                    self.kernels.insert(
+                        "grain",
+                        Kernel::new(&self.context, "balanced-grain", GRAIN_SHADER, 4)
+                            .map_err(shell_error)?,
+                    );
+                }
+                Ok(())
+            }
+            "camera_lens_blur" | "grain_blur" | "scanner_lens_blur" | "scanner_unsharp" => {
+                self.kernels.insert(
+                    stage.name,
+                    Kernel::new(
+                        &self.context,
+                        "balanced-spatial-filter",
+                        SPATIAL_FILTER_SHADER,
+                        6,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "print_glare" => {
+                self.kernels.insert(
+                    "print_glare",
+                    Kernel::new(&self.context, "balanced-print-glare", PRINT_GLARE_SHADER, 6)
+                        .map_err(shell_error)?,
+                );
+                if self.print_glare_filter.is_some() {
+                    self.kernels.insert(
+                        "print_glare_filter",
+                        Kernel::new(
+                            &self.context,
+                            "balanced-print-glare-filter",
+                            SPATIAL_FILTER_SHADER,
+                            6,
+                        )
+                        .map_err(shell_error)?,
+                    );
+                }
+                Ok(())
+            }
+            "print" => {
+                self.kernels.insert(
+                    "print",
+                    Kernel::new(&self.context, "balanced-print", &print_shader(), 7)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "print_expose" => {
+                self.kernels.insert(
+                    "print_expose",
+                    Kernel::new(
+                        &self.context,
+                        "balanced-print-expose",
+                        &print_exposure_shader(),
+                        7,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "print_develop" => {
+                self.kernels.insert(
+                    "print_develop",
+                    Kernel::new(
+                        &self.context,
+                        "balanced-print-develop",
+                        &print_development_shader(),
+                        7,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "scan" => {
+                self.kernels.insert(
+                    "scan",
+                    Kernel::new_conforming(&self.context, "balanced-scan", SPECTRUM_SHADER, 8)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "transform" => {
+                self.kernels.insert(
+                    "transform",
+                    Kernel::new_conforming(
+                        &self.context,
+                        "balanced-transform",
+                        TRANSFORM_SHADER,
+                        5,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "output" => {
+                self.kernels.insert(
+                    "output",
+                    Kernel::new(&self.context, "balanced-output", PACK_SHADER, 5)
+                        .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            other => Err(ShellError::Adapter(format!(
+                "unsupported Balanced stage {other}"
+            ))),
+        }
+    }
+
+    fn execute(
+        &mut self,
+        stage: &PlannedStage,
+        result: &EpochImageResult,
+    ) -> std::result::Result<(), ShellError> {
+        let name = stage.contract.name;
+        if result.producer_epoch != stage.epoch || result.domain != stage.contract.output_domain {
+            return Err(ShellError::InvalidPlanResult(format!(
+                "Balanced {name} received a mismatched epoch result"
+            )));
+        }
+        let destination = if name == "output" {
+            if result.consumer != ResultConsumer::FinalReadback {
+                return Err(ShellError::InvalidPlanResult(
+                    "packed output must be consumed by final readback".to_string(),
+                ));
+            }
+            required(self.readback_rgb.clone(), "packed RGB output")?
+        } else {
+            if result.consumer != ResultConsumer::Stage(stage.epoch + 1) {
+                return Err(ShellError::InvalidPlanResult(format!(
+                    "Balanced {name} canvas has no planned following-stage consumer"
+                )));
+            }
+            self.canvas(stage.epoch)?
+        };
+        let execution = match name {
+            "sensor_chroma_denoise" => {
+                let params = required(self.chroma_denoise.clone(), "chroma denoise params")?;
+                let input = required(self.input.clone(), "frame input")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["sensor_chroma_denoise"],
+                    &[&params, &input, &destination],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "base" | "expose" => {
+                let params = required(self.base_frame.clone(), "base params")?;
+                // The upload is the source of the first stage only. An active
+                // pre-film cleanup makes base/expose consume its output canvas
+                // instead, while the upload still serves as scratch elsewhere.
+                let input = if stage.epoch == 0 {
+                    required(self.input.clone(), "frame input")?
+                } else {
+                    self.input_canvas(stage.epoch)?
+                };
+                let table = required(self.table.clone(), "profile table")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels[name],
+                    &[&params, &input, &table, &destination],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "boost" => {
+                let reduce = required(self.boost_reduce_params.clone(), "boost reduce params")?;
+                let apply = required(self.boost_apply_params.clone(), "boost apply params")?;
+                let state = required(self.boost_state.clone(), "boost state")?;
+                let input = self.input_canvas(stage.epoch)?;
+                // The reduce pass initialises every state slot before the apply
+                // reads it; the two dispatches are fenced. With a shared input
+                // canvas the apply writes the same buffer the reduce read, which
+                // is safe because the reduce only reads and the apply is
+                // pointwise after it.
+                let mut graph = ComputeGraph::new(&self.context, 2).map_err(shell_error)?;
+                graph
+                    .dispatch(
+                        &self.kernels["boost"],
+                        &[&reduce, &input, &destination, &state],
+                        1,
+                        1,
+                    )
+                    .map_err(shell_error)?;
+                graph
+                    .dispatch(
+                        &self.kernels["boost"],
+                        &[&apply, &input, &destination, &state],
+                        self.geometry.width(),
+                        self.geometry.height(),
+                    )
+                    .map_err(shell_error)?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "develop" => {
+                let params = required(self.base_develop.clone(), "develop params")?;
+                let input = self.input_canvas(stage.epoch)?;
+                let table = required(self.table.clone(), "profile table")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["develop"],
+                    &[&params, &input, &table, &destination],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "dir_correction" => {
+                let params = required(self.dir_correction_params.clone(), "DIR correction params")?;
+                // Correction replaces the initial normalized density in place;
+                // the generic exposure destination is never touched.
+                let correction = self.input_canvas(stage.epoch)?;
+                let table = required(self.table.clone(), "profile table")?;
+                let pre_dir = required(self.dir_pre_curves.clone(), "DIR pre-DIR curves")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["dir_correction"],
+                    &[
+                        &params,
+                        &correction,
+                        &table,
+                        &pre_dir,
+                        &correction,
+                        &correction,
+                        &correction,
+                    ],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "dir_gaussian" => {
+                // The correction replaces the initial density in the develop
+                // canvas; the generic previous-stage canvas is the exposure.
+                let develop_epoch = required(self.develop_epoch, "develop epoch")?;
+                self.execute_dir_gaussian(self.canvas(develop_epoch)?)
+            }
+            "dir_tail" => {
+                let develop_epoch = required(self.develop_epoch, "develop epoch")?;
+                self.execute_dir_tail(self.canvas(develop_epoch)?)
+            }
+            "develop_final" => {
+                let params = required(self.dir_final_params.clone(), "DIR final params")?;
+                let develop_epoch = required(self.develop_epoch, "develop epoch")?;
+                let exposure_epoch = develop_epoch.checked_sub(1).ok_or_else(|| {
+                    ShellError::Adapter("DIR develop has no exposure producer".to_string())
+                })?;
+                let exposure = self.canvas(exposure_epoch)?;
+                let raw = self.canvas(develop_epoch)?;
+                let table = required(self.table.clone(), "profile table")?;
+                let pre_dir = required(self.dir_pre_curves.clone(), "DIR pre-DIR curves")?;
+                let diffusion = self.dir.as_ref().is_some_and(DirPlan::has_diffusion);
+                let correction = if diffusion {
+                    required(
+                        self.persistent_frames.first().cloned(),
+                        "DIR correction plane",
+                    )?
+                } else {
+                    raw.clone()
+                };
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["develop_final"],
+                    &[
+                        &params,
+                        &exposure,
+                        &table,
+                        &pre_dir,
+                        &correction,
+                        &destination,
+                        &raw,
+                    ],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "halation" => {
+                let fit = required(self.halation_fit.clone(), "halation fit")?;
+                let input = self.input_canvas(stage.epoch)?;
+                if self.halation_passes.is_empty() {
+                    let mut graph = ComputeGraph::new(&self.context, 1).map_err(shell_error)?;
+                    graph
+                        .copy(&input, &destination, (self.geometry.pixels() * 12) as u64)
+                        .map_err(shell_error)?;
+                    graph.finish().map(|_| ()).map_err(shell_error)
+                } else {
+                    let scratch = required(self.input.clone(), "halation axis scratch")?;
+                    let taps = required(self.halation_taps.clone(), "halation taps")?;
+                    let origin =
+                        required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+                    let mut graph = ComputeGraph::new(&self.context, self.halation_passes.len())
+                        .map_err(shell_error)?;
+                    let scatter_passes = fit.scatter_components.len() * 2;
+                    for (index, pass) in self.halation_passes.clone().iter().enumerate() {
+                        let second = index % 2 == 1;
+                        let (source, target, compose_source, accumulation_source) =
+                            if index < scatter_passes {
+                                let source = if second { &scratch } else { &input };
+                                let target = if second { &destination } else { &scratch };
+                                (source, target, &input, &destination)
+                            } else {
+                                let bounce_index = (index - scatter_passes) / 2;
+                                let e1 = if fit.scatter_active {
+                                    &destination
+                                } else {
+                                    &input
+                                };
+                                let accumulated = if fit.scatter_active {
+                                    &input
+                                } else {
+                                    &destination
+                                };
+                                let final_pass =
+                                    second && bounce_index + 1 == fit.bounce_components.len();
+                                let source = if second { &scratch } else { e1 };
+                                let target = if final_pass {
+                                    &destination
+                                } else if second {
+                                    accumulated
+                                } else {
+                                    &scratch
+                                };
+                                (source, target, e1, accumulated)
+                            };
+                        graph
+                            .dispatch(
+                                &self.kernels["halation"],
+                                &[
+                                    pass,
+                                    source,
+                                    target,
+                                    &taps,
+                                    compose_source,
+                                    accumulation_source,
+                                    &origin,
+                                ],
+                                self.geometry.width(),
+                                self.geometry.height(),
+                            )
+                            .map_err(shell_error)?;
+                    }
+                    graph.finish().map(|_| ()).map_err(shell_error)
+                }
+            }
+            "camera_diffusion" | "enlarger_diffusion" => {
+                self.execute_diffusion(name, stage, destination)
+            }
+            "camera_lens_blur" | "grain_blur" | "scanner_lens_blur" => {
+                self.execute_spatial_filter(name, stage, destination, false)
+            }
+            "scanner_unsharp" => self.execute_spatial_filter(name, stage, destination, true),
+            "grain" => {
+                if self.layered_grain.is_some() {
+                    self.execute_layered_grain(stage, destination)
+                } else {
+                    let params = required(self.grain.clone(), "grain params")?;
+                    let input = self.input_canvas(stage.epoch)?;
+                    let mut graph =
+                        ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                    dispatch_planned_tiles(
+                        &mut graph,
+                        &self.kernels["grain"],
+                        &[&params, &input, &destination],
+                        stage,
+                        &self.tiles,
+                        &self.tile_origin_views,
+                    )?;
+                    graph.finish().map(|_| ()).map_err(shell_error)
+                }
+            }
+            "print_glare" => {
+                let source = self.input_canvas(stage.epoch)?;
+                let scratch = required(self.input.clone(), "print glare scratch")?;
+                let origin =
+                    required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+                let width = self.geometry.width();
+                let height = self.geometry.height();
+                if let Some(filter) = self.print_glare_filter.clone() {
+                    if self.print_glare_passes.len() != 2 {
+                        return Err(ShellError::Adapter(
+                            "Balanced IIR print glare requires field and add passes".to_string(),
+                        ));
+                    }
+                    let mut graph = ComputeGraph::new(&self.context, 4).map_err(shell_error)?;
+                    graph
+                        .dispatch(
+                            &self.kernels["print_glare"],
+                            &[
+                                &self.print_glare_passes[0],
+                                &source,
+                                &destination,
+                                &scratch,
+                                &filter.taps,
+                                &origin,
+                            ],
+                            width,
+                            height,
+                        )
+                        .map_err(shell_error)?;
+                    graph
+                        .dispatch(
+                            &self.kernels["print_glare_filter"],
+                            &[
+                                &filter.passes[0],
+                                &destination,
+                                &scratch,
+                                &destination,
+                                &filter.taps,
+                                &origin,
+                            ],
+                            1,
+                            height,
+                        )
+                        .map_err(shell_error)?;
+                    graph
+                        .dispatch(
+                            &self.kernels["print_glare_filter"],
+                            &[
+                                &filter.passes[1],
+                                &scratch,
+                                &scratch,
+                                &destination,
+                                &filter.taps,
+                                &origin,
+                            ],
+                            width,
+                            1,
+                        )
+                        .map_err(shell_error)?;
+                    graph
+                        .dispatch(
+                            &self.kernels["print_glare"],
+                            &[
+                                &self.print_glare_passes[1],
+                                &source,
+                                &destination,
+                                &scratch,
+                                &filter.taps,
+                                &origin,
+                            ],
+                            width,
+                            height,
+                        )
+                        .map_err(shell_error)?;
+                    graph.finish().map_err(shell_error)?;
+                    return Ok(());
+                }
+                if self.print_glare_passes.len() != 3 {
+                    return Err(ShellError::Adapter(
+                        "Balanced print glare requires three prepared passes".to_string(),
+                    ));
+                }
+                let taps = required(self.print_glare_taps.clone(), "print glare taps")?;
+                let mut graph = ComputeGraph::new(&self.context, 3).map_err(shell_error)?;
+                graph
+                    .dispatch(
+                        &self.kernels["print_glare"],
+                        &[
+                            &self.print_glare_passes[0],
+                            &source,
+                            &destination,
+                            &scratch,
+                            &taps,
+                            &origin,
+                        ],
+                        self.geometry.width(),
+                        self.geometry.height(),
+                    )
+                    .map_err(shell_error)?;
+                graph
+                    .dispatch(
+                        &self.kernels["print_glare"],
+                        &[
+                            &self.print_glare_passes[1],
+                            &destination,
+                            &scratch,
+                            &scratch,
+                            &taps,
+                            &origin,
+                        ],
+                        self.geometry.width(),
+                        self.geometry.height(),
+                    )
+                    .map_err(shell_error)?;
+                graph
+                    .dispatch(
+                        &self.kernels["print_glare"],
+                        &[
+                            &self.print_glare_passes[2],
+                            &source,
+                            &destination,
+                            &scratch,
+                            &taps,
+                            &origin,
+                        ],
+                        self.geometry.width(),
+                        self.geometry.height(),
+                    )
+                    .map_err(shell_error)?;
+                graph.finish().map_err(shell_error)?;
+                Ok(())
+            }
+            "print" | "print_expose" | "print_develop" => {
+                let params = required(self.output.clone(), "print params")?;
+                let input = self.input_canvas(stage.epoch)?;
+                let table = required(self.table.clone(), "profile table")?;
+                let midgray = required(self.mid_density.clone(), "midgray result")?;
+                let status = required(self.readback_status.clone(), "print status")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels[name],
+                    &[&params, &input, &table, &midgray, &destination, &status],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "scan" => {
+                let params = required(self.scan.clone(), "spectrum params")?;
+                let input = self.input_canvas(stage.epoch)?;
+                let densities = required(self.scan_densities.clone(), "scanner densities")?;
+                let base = required(self.scan_base.clone(), "scanner base")?;
+                let illuminant = required(self.scan_illuminant.clone(), "scanner illuminant")?;
+                let response = required(self.scan_response.clone(), "scanner responses")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["scan"],
+                    &[
+                        &params,
+                        &input,
+                        &densities,
+                        &base,
+                        &illuminant,
+                        &response,
+                        &destination,
+                    ],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "transform" => {
+                let params = required(self.transform.clone(), "output transform params")?;
+                let input = self.input_canvas(stage.epoch)?;
+                let cmax = required(self.cmax.clone(), "output transform placeholder")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["transform"],
+                    &[&params, &input, &destination, &cmax],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "output" => {
+                let params = required(self.pack.clone(), "pack params")?;
+                let input = self.input_canvas(stage.epoch)?;
+                let status = required(self.readback_status.clone(), "output status")?;
+                let mut graph =
+                    ComputeGraph::new(&self.context, stage.tiles.len() + 1).map_err(shell_error)?;
+                graph.fill_nan(&destination).map_err(shell_error)?;
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["output"],
+                    &[&params, &input, &destination, &status],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            other => Err(ShellError::Adapter(format!(
+                "unsupported Balanced stage execution {other}"
+            ))),
+        };
+        execution
+    }
+
+    fn reserved_bytes(&self, owner: &'static str) -> Option<u64> {
+        self.actual_bytes.get(owner).copied()
+    }
+
+    fn rollback(&mut self) {
+        self.kernels.clear();
+        self.buffers.clear();
+        self.actual_bytes.clear();
+        self.base_frame = None;
+        self.base_develop = None;
+        self.base_setup = None;
+        self.chroma_denoise = None;
+        self.halation_fit = None;
+        self.halation_taps = None;
+        self.halation_passes = Vec::new();
+        self.boost_reduce_params = None;
+        self.boost_apply_params = None;
+        self.boost_state = None;
+        self.camera_diffusion = None;
+        self.enlarger_diffusion = None;
+        self.diffusion_scratch.clear();
+        self.dir = None;
+        self.dir_correction_params = None;
+        self.dir_final_params = None;
+        self.dir_pre_curves = None;
+        self.dir_gaussian_filter = None;
+        self.dir_tail_filters.clear();
+        self.persistent_frames.clear();
+        self.midgrain = None;
+        self.grain = None;
+        self.layered_grain = None;
+        self.output = None;
+        self.scan = None;
+        self.transform = None;
+        self.pack = None;
+        self.scan_densities = None;
+        self.scan_base = None;
+        self.scan_illuminant = None;
+        self.scan_response = None;
+        self.cmax = None;
+        self.table = None;
+        self.mid_input = None;
+        self.mid_raw = None;
+        self.mid_density = None;
+        self.input = None;
+        self.canvases = [None, None];
+        self.tile_origin_buffer = None;
+        self.tile_origin_views = Vec::new();
+        self.readback = None;
+        self.readback_rgb = None;
+        self.readback_status = None;
+        self.host_output = Vec::new();
+        self.base_prepared = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn spatial_differential(
+        label: &str,
+        context: Arc<GpuContext>,
+        parameters: &spektrafilm::RuntimePhotoParams,
+        input: &RgbImage,
+        seed: u64,
+        mean_limit: f64,
+        p99_limit: u8,
+        maximum_limit: u8,
+    ) -> BalancedOutput {
+        let expected = crate::reference::unified::simulate(
+            &context,
+            input,
+            spektrafilm::runtime::params_builder::digest_params(parameters),
+        )
+        .unwrap();
+        let first = simulate(context.clone(), input.clone(), parameters, seed).unwrap();
+        let second = simulate(context, input.clone(), parameters, seed).unwrap();
+        assert_eq!(first.rgb8, second.rgb8, "{label}: cache/repetition drift");
+        let reference: Vec<u8> = expected
+            .data
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        for channel in 0..3 {
+            let mut differences = first
+                .rgb8
+                .iter()
+                .zip(&reference)
+                .skip(channel)
+                .step_by(3)
+                .map(|(actual, expected)| actual.abs_diff(*expected))
+                .collect::<Vec<_>>();
+            let mean = differences
+                .iter()
+                .map(|value| f64::from(*value))
+                .sum::<f64>()
+                / differences.len() as f64;
+            let maximum = differences.iter().copied().max().unwrap_or(0);
+            differences.sort_unstable();
+            let p99 = differences[(differences.len() - 1) * 99 / 100];
+            eprintln!("{label} channel {channel}: mean={mean}, p99={p99}, max={maximum}");
+            assert!(mean <= mean_limit, "{label} channel {channel} mean {mean}");
+            assert!(p99 <= p99_limit, "{label} channel {channel} p99 {p99}");
+            assert!(
+                maximum <= maximum_limit,
+                "{label} channel {channel} maximum {maximum}"
+            );
+        }
+        first
+    }
+
+    #[test]
+    fn fitted_halation_precedes_development_for_negative_and_positive_film() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(257, 129, |x, y| {
+            let edge: f64 = if ((x / 7) + (y / 11)) % 2 == 0 {
+                0.025
+            } else {
+                0.72
+            };
+            let highlight: f64 = if (24..36).contains(&x) && (37..49).contains(&y) {
+                5.0
+            } else {
+                0.0
+            };
+            [
+                (0.12 + edge + highlight).min(8.0),
+                (0.10 + 0.8 * edge + 0.7 * highlight).min(8.0),
+                (0.08 + 0.55 * edge + 0.4 * highlight).min(8.0),
+            ]
+        });
+        for (label, mut parameters, stages) in [
+            ("negative halation", super::super::halation_fixture(), 7),
+            (
+                "positive halation",
+                super::super::positive_halation_fixture(),
+                6,
+            ),
+        ] {
+            parameters.film_render.grain.active = false;
+            parameters.camera.film_format_mm = 3.5;
+            let mut control = parameters.clone();
+            control.film_render.halation.scatter_amount = 0.0;
+            control.film_render.halation.halation_amount = 0.0;
+            spatial_differential(
+                "zero-effect split control",
+                context.clone(),
+                &control,
+                &input,
+                19,
+                0.01,
+                0,
+                1,
+            );
+            let mut scatter_only = parameters.clone();
+            scatter_only.film_render.halation.halation_amount = 0.0;
+            spatial_differential(
+                "scatter-only diagnostic",
+                context.clone(),
+                &scatter_only,
+                &input,
+                19,
+                100.0,
+                255,
+                255,
+            );
+            let mut bounce_only = parameters.clone();
+            bounce_only.film_render.halation.scatter_amount = 0.0;
+            spatial_differential(
+                "bounce-only diagnostic",
+                context.clone(),
+                &bounce_only,
+                &input,
+                19,
+                100.0,
+                255,
+                255,
+            );
+            let output =
+                spatial_differential(label, context.clone(), &parameters, &input, 19, 0.5, 4, 32);
+            assert_eq!(output.report.executed_stages, stages);
+        }
+    }
+
+    #[test]
+    fn print_glare_field_blur_and_xyz_add_match_the_reference_path() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(97, 65, |x, y| {
+            let checker = if ((x / 5) + (y / 7)) % 2 == 0 {
+                0.08
+            } else {
+                0.55
+            };
+            let ramp = (x as f64) / 96.0 * 0.3;
+            [
+                (0.02 + checker + ramp).min(1.2),
+                (0.03 + 0.8 * checker + ramp).min(1.2),
+                (0.01 + 0.6 * checker + 0.5 * ramp).min(1.2),
+            ]
+        });
+        let mut parameters = super::super::glare_fixture();
+        // Clear the digest switch that would zero the stored blur, then keep
+        // every other spatial stage off so the comparison isolates glare.
+        parameters.debug.deactivate_spatial_effects = false;
+        parameters.film_render.halation.active = false;
+        parameters.film_render.grain.active = false;
+        parameters.camera.diffusion_filter.active = false;
+        parameters.enlarger.diffusion_filter.active = false;
+        parameters.camera.lens_blur_um = 0.0;
+        parameters.enlarger.lens_blur = 0.0;
+        parameters.scanner.lens_blur = 0.0;
+        parameters.scanner.unsharp_mask = [0.0, 0.0];
+        {
+            let mut probe = parameters.clone();
+            probe.print_render.glare.active = false;
+            simulate(context.clone(), input.clone(), &probe, 0).expect("no-glare control");
+        }
+        for (blur, roughness) in [
+            (0.0, 0.7),
+            (0.5, 0.7),
+            (2.0, 0.7),
+            (3.0, 0.7),
+            (4.5, 0.7),
+            (0.5, 0.0),
+        ] {
+            parameters.print_render.glare.blur = blur;
+            parameters.print_render.glare.roughness = roughness;
+            let output = spatial_differential(
+                &format!("print glare blur {blur} roughness {roughness}"),
+                context.clone(),
+                &parameters,
+                &input,
+                0,
+                0.01,
+                0,
+                2,
+            );
+            assert_eq!(output.report.executed_stages, 6);
+            assert_eq!(
+                output.report.stage_names,
+                vec![
+                    "base",
+                    "print",
+                    "scan",
+                    "print_glare",
+                    "transform",
+                    "output"
+                ]
+            );
+        }
+
+        // Print glare only adds light; the exact percent-zero control must not
+        // even plan the stage.
+        parameters.print_render.glare.blur = 0.5;
+        parameters.print_render.glare.roughness = 0.7;
+        let with_glare = simulate(context.clone(), input.clone(), &parameters, 0).unwrap();
+        parameters.print_render.glare.percent = 0.0;
+        let control = simulate(context, input.clone(), &parameters, 0).unwrap();
+        assert!(!control.report.stage_names.contains(&"print_glare"));
+        let luma = |rgb: &[u8]| {
+            rgb.chunks(3)
+                .map(|pixel| {
+                    0.2126 * f64::from(pixel[0])
+                        + 0.7152 * f64::from(pixel[1])
+                        + 0.0722 * f64::from(pixel[2])
+                })
+                .sum::<f64>()
+                / (rgb.len() / 3) as f64
+        };
+        assert!(luma(&with_glare.rgb8) > luma(&control.rgb8));
+    }
+
+    #[test]
+    fn print_curve_morph_scanner_calibration_and_uv_ir_match_reference() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(97, 65, |x, y| {
+            let checker = if ((x / 5) + (y / 7)) % 2 == 0 {
+                0.06
+            } else {
+                0.48
+            };
+            let ramp = (x as f64) / 96.0 * 0.35;
+            [
+                (0.02 + checker + ramp).min(1.2),
+                (0.03 + 0.8 * checker + ramp).min(1.2),
+                (0.01 + 0.6 * checker + 0.5 * ramp).min(1.2),
+            ]
+        });
+        let mut morph = super::super::vertical_fixture();
+        morph.film_render.grain.active = false;
+        morph.print_render.density_curves_morph.active = true;
+        morph.print_render.density_curves_morph.gamma_factor = 1.12;
+        morph.print_render.density_curves_morph.gamma_factor_fast = 1.05;
+        morph.print_render.density_curves_morph.gamma_factor_slow = 0.92;
+        morph.print_render.density_curves_morph.gamma_factor_red = 1.04;
+        morph.print_render.density_curves_morph.gamma_factor_green = 0.98;
+        morph.print_render.density_curves_morph.gamma_factor_blue = 1.07;
+        morph.print_render.density_curves_morph.developer_exhaustion = 0.35;
+        spatial_differential(
+            "print curve morph",
+            context.clone(),
+            &morph,
+            &input,
+            3,
+            0.5,
+            3,
+            24,
+        );
+
+        let mut calibration = super::super::vertical_fixture();
+        calibration.film_render.grain.active = false;
+        calibration.scanner.black_correction = true;
+        calibration.scanner.white_correction = true;
+        calibration.scanner.black_level = 0.02;
+        calibration.scanner.white_level = 0.97;
+        spatial_differential(
+            "negative scanner calibration",
+            context.clone(),
+            &calibration,
+            &input,
+            3,
+            0.6,
+            3,
+            24,
+        );
+
+        let mut positive = super::super::positive_fixture();
+        positive.film_render.grain.active = false;
+        positive.scanner.white_correction = true;
+        positive.scanner.black_correction = true;
+        positive.scanner.black_level = 0.015;
+        positive.scanner.white_level = 0.96;
+        spatial_differential(
+            "positive scanner calibration",
+            context.clone(),
+            &positive,
+            &input,
+            3,
+            0.6,
+            3,
+            24,
+        );
+
+        for (label, uv, ir) in [
+            ("ir filter", [0.0, 410.0, 8.0], [0.5, 675.0, 15.0]),
+            ("uv filter", [0.35, 420.0, 10.0], [0.0, 675.0, 15.0]),
+        ] {
+            let mut filtered = super::super::vertical_fixture();
+            filtered.film_render.grain.active = false;
+            filtered.camera.filter_uv = uv;
+            filtered.camera.filter_ir = ir;
+            spatial_differential(label, context.clone(), &filtered, &input, 3, 0.5, 3, 24);
+        }
+    }
+
+    #[test]
+    fn lens_blur_and_scanner_sharpening_match_reference_for_fir_and_iir() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(97, 65, |x, y| {
+            let checker = if ((x / 4) + (y / 6)) % 2 == 0 {
+                0.04
+            } else {
+                0.62
+            };
+            [
+                checker + (x as f64) / 96.0 * 0.25,
+                0.8 * checker + (y as f64) / 64.0 * 0.2,
+                0.6 * checker + 0.15,
+            ]
+        });
+        let isolate = |parameters: &mut spektrafilm::RuntimePhotoParams| {
+            parameters.debug.deactivate_spatial_effects = false;
+            parameters.film_render.halation.active = false;
+            parameters.camera.diffusion_filter.active = false;
+            parameters.enlarger.diffusion_filter.active = false;
+            parameters.film_render.grain.active = false;
+            parameters.print_render.glare.active = false;
+        };
+
+        let mut camera = super::super::vertical_fixture();
+        isolate(&mut camera);
+        camera.camera.film_format_mm = 3.5;
+        for (label, blur_um) in [
+            ("camera lens blur FIR", 12.0),
+            ("camera lens blur IIR", 130.0),
+        ] {
+            camera.camera.lens_blur_um = blur_um;
+            spatial_differential(label, context.clone(), &camera, &input, 5, 0.5, 3, 24);
+        }
+
+        let mut scanner = super::super::vertical_fixture();
+        isolate(&mut scanner);
+        for (label, blur, unsharp) in [
+            ("scanner lens blur FIR", 0.8, [0.0, 0.0]),
+            ("scanner lens blur IIR", 4.0, [0.0, 0.0]),
+            ("scanner unsharp", 0.0, [0.5, 0.4]),
+            ("scanner blur and unsharp", 0.8, [0.5, 0.4]),
+        ] {
+            scanner.scanner.lens_blur = blur;
+            scanner.scanner.unsharp_mask = unsharp;
+            spatial_differential(label, context.clone(), &scanner, &input, 5, 0.5, 3, 24);
+        }
+
+        let mut positive = super::super::positive_fixture();
+        isolate(&mut positive);
+        positive.scanner.lens_blur = 0.7;
+        positive.scanner.unsharp_mask = [0.45, 0.35];
+        spatial_differential(
+            "positive scanner blur and unsharp",
+            context.clone(),
+            &positive,
+            &input,
+            5,
+            0.5,
+            3,
+            24,
+        );
+    }
+
+    #[test]
+    fn print_glare_shader_applies_a_constant_field_to_log_xyz() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        const WIDTH: usize = 9;
+        const HEIGHT: usize = 7;
+        let pixels = WIDTH * HEIGHT;
+        let source_log = (0..pixels)
+            .flat_map(|index| {
+                let value = 0.2 + 0.6 * (index as f32 / pixels as f32);
+                [value.log10(), (value * 0.5).log10(), (value * 0.25).log10()]
+            })
+            .collect::<Vec<f32>>();
+        let storage = |bytes: u64| {
+            Arc::new(
+                context
+                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .unwrap(),
+            )
+        };
+        let source = storage((pixels * 12) as u64);
+        source.write_raw(&source_log).unwrap();
+        let destination = storage((pixels * 12) as u64);
+        destination.write_raw(&vec![f32::NAN; pixels * 3]).unwrap();
+        let scratch = storage((pixels * 12) as u64);
+        scratch.write_raw(&vec![f32::NAN; pixels * 3]).unwrap();
+        let taps = storage(80);
+        let mut kernel_taps = [0.0f32; 20];
+        kernel_taps[0] = 1.0;
+        taps.write_raw(&kernel_taps).unwrap();
+        let origin = storage(256);
+        origin.write_raw(&[0u32, 0u32]).unwrap();
+        let illuminant = [0.95047f32, 1.0, 1.08883];
+        let mut uniforms = Vec::new();
+        for operation in 0..3u32 {
+            let params = PrintGlareParams {
+                width: WIDTH as u32,
+                height: HEIGHT as u32,
+                radius: 0,
+                operation,
+                seed_lo: 0,
+                seed_hi: 0,
+                percent: 0.5,
+                roughness: 0.0,
+                illuminant_xyz: [illuminant[0], illuminant[1], illuminant[2], 0.0],
+            };
+            let uniform = Arc::new(
+                context
+                    .buffer(48, vk::BufferUsageFlags::UNIFORM_BUFFER)
+                    .unwrap(),
+            );
+            uniform.write_raw(std::slice::from_ref(&params)).unwrap();
+            uniforms.push(uniform);
+        }
+        let kernel =
+            Kernel::new(&context, "balanced-print-glare-test", PRINT_GLARE_SHADER, 6).unwrap();
+        let mut graph = ComputeGraph::new(&context, 3).unwrap();
+        graph
+            .dispatch(
+                &kernel,
+                &[
+                    &uniforms[0],
+                    &source,
+                    &destination,
+                    &scratch,
+                    &taps,
+                    &origin,
+                ],
+                WIDTH,
+                HEIGHT,
+            )
+            .unwrap();
+        graph
+            .dispatch(
+                &kernel,
+                &[
+                    &uniforms[1],
+                    &destination,
+                    &scratch,
+                    &scratch,
+                    &taps,
+                    &origin,
+                ],
+                WIDTH,
+                HEIGHT,
+            )
+            .unwrap();
+        graph
+            .dispatch(
+                &kernel,
+                &[
+                    &uniforms[2],
+                    &source,
+                    &destination,
+                    &scratch,
+                    &taps,
+                    &origin,
+                ],
+                WIDTH,
+                HEIGHT,
+            )
+            .unwrap();
+        graph.finish().unwrap();
+        let mut actual = vec![0.0f64; pixels * 3];
+        destination.read_f32_as_f64(&mut actual).unwrap();
+        for pixel in 0..pixels {
+            for channel in 0..3 {
+                let linear = 10f64.powf(f64::from(source_log[pixel * 3 + channel]));
+                let expected = (linear + 0.5 / 100.0 * f64::from(illuminant[channel])).log10();
+                let difference = (actual[pixel * 3 + channel] - expected).abs();
+                assert!(
+                    difference < 1.0e-5,
+                    "pixel {pixel} channel {channel}: {} vs {expected}",
+                    actual[pixel * 3 + channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn print_table_matches_the_reference_curve_builder() {
+        let Some(context) = GpuContext::new() else {
+            return;
+        };
+        #[repr(C)]
+        #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+        struct PrintCurveParams {
+            point_count: u32,
+            layer_count: u32,
+            morph_active: u32,
+            positive: u32,
+            gamma: [f32; 4],
+            channel_gamma: [f32; 4],
+        }
+        let parameters = super::super::vertical_fixture();
+        let model = &parameters.print.data.density_curves_model;
+        let host = super::super::layout::tables(&parameters).unwrap();
+        let uniform = Arc::new(
+            context
+                .buffer(48, vk::BufferUsageFlags::UNIFORM_BUFFER)
+                .unwrap(),
+        );
+        uniform
+            .write(&PrintCurveParams {
+                point_count: 256,
+                layer_count: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let upload = |values: &[f64]| {
+            let buffer = Arc::new(
+                context
+                    .buffer(
+                        (values.len() * 4) as u64,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )
+                    .unwrap(),
+            );
+            buffer.write_f32_from_f64(values).unwrap();
+            buffer
+        };
+        let centers = upload(&model.centers.concat());
+        let amplitudes = upload(&model.amplitudes.concat());
+        let sigmas = upload(&model.sigmas.concat());
+        let exposures = upload(&parameters.print.data.log_exposure);
+        let axes = Arc::new(
+            context
+                .buffer(256 * 3 * 4, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        let curves = Arc::new(
+            context
+                .buffer(256 * 3 * 4, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        let source = concat!(
+            include_str!("../../reference/numeric.wgsl"),
+            "\n",
+            include_str!("../../reference/printing_curves.wgsl")
+        );
+        let kernel =
+            Kernel::new_conforming(&context, "reference-print-curves-test", source, 7).unwrap();
+        let mut graph = ComputeGraph::new(&context, 1).unwrap();
+        graph
+            .dispatch(
+                &kernel,
+                &[
+                    &uniform,
+                    &centers,
+                    &amplitudes,
+                    &sigmas,
+                    &exposures,
+                    &axes,
+                    &curves,
+                ],
+                256,
+                3,
+            )
+            .unwrap();
+        graph.finish().unwrap();
+        let actual = &host.values[host.layout.offsets[9] as usize..];
+        let mut reference = vec![0.0f32; 256 * 3];
+        curves.read_f32(&mut reference).unwrap();
+        for channel in 0..3 {
+            for point in 0..256 {
+                let index = channel * 256 + point;
+                let table_value = actual[index];
+                let difference = (table_value - reference[index]).abs();
+                if difference > 0.005 {
+                    eprintln!(
+                        "curve table channel {channel} point {point}: host={table_value} reference={}",
+                        reference[index]
+                    );
+                }
+                assert!(difference < 0.005, "channel {channel} point {point}");
+            }
+        }
+    }
+
+    #[test]
+    fn odd_fixed_rgb_input_produces_checked_output_and_real_allocations() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::vertical_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.enlarger.normalize_print_exposure = false;
+        parameters.enlarger.print_exposure_compensation = false;
+        let input = RgbImage::from_fn(19, 13, |x, y| {
+            let u = x as f64 / 18.0;
+            let v = y as f64 / 12.0;
+            [0.04 + 0.7 * u, 0.03 + 0.65 * v, 0.02 + 0.55 * (u + v) / 2.0]
+        });
+        let expected = crate::reference::unified::simulate(
+            &context,
+            &input,
+            spektrafilm::runtime::params_builder::digest_params(&parameters),
+        )
+        .unwrap();
+        let first = simulate(context.clone(), input.clone(), &parameters, 0).unwrap();
+        let second = simulate(context, input, &parameters, 0).unwrap();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert_eq!((first.width, first.height), (19, 13));
+        assert_eq!(first.report.executed_stages, 5);
+        assert_eq!(first.report.resources.actual_bytes["frame_local_device"], 0);
+        assert!(
+            first.report.resources.actual_bytes["host_staging"] >= 19 * 13 * 3 * 4,
+            "the shared upload must be a real full-frame buffer"
+        );
+        assert_eq!(
+            first.report.resources.actual_bytes["decoded_input"],
+            19 * 13 * 3 * 4
+        );
+        assert!(first.report.resources.actual_bytes["host_staging"] >= 19 * 13 * 3 * 4);
+        assert!(
+            first.report.resources.actual_bytes["final_readback"] >= 19 * 13 * 4 + 16 + 19 * 13 * 3
+        );
+        assert!(first.report.resources.actual_bytes["schedule_metadata"] > 0);
+        assert_eq!(
+            first.report.resources.actual_bytes["host_conversion_scratch"],
+            HOST_CONVERSION_SCRATCH_BYTES
+        );
+        for channel in 0..3 {
+            assert!(first
+                .rgb8
+                .iter()
+                .skip(channel)
+                .step_by(3)
+                .any(|value| *value > 0));
+        }
+        for (index, (actual, expected)) in first.rgb8.iter().zip(&expected.data).enumerate() {
+            let expected_byte = (expected.clamp(0.0, 1.0) * 255.0).round() as u8;
+            assert_eq!(
+                *actual, expected_byte,
+                "packed RGB8 mismatch at component {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_fixed_rgb_input_scans_film_directly_without_print_preparation() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::positive_fixture();
+        parameters.film_render.grain.active = false;
+        let input = RgbImage::from_fn(19, 13, |x, y| {
+            let u = x as f64 / 18.0;
+            let v = y as f64 / 12.0;
+            [0.04 + 0.7 * u, 0.03 + 0.65 * v, 0.02 + 0.55 * (u + v) / 2.0]
+        });
+        let expected = crate::reference::unified::simulate(
+            &context,
+            &input,
+            spektrafilm::runtime::params_builder::digest_params(&parameters),
+        )
+        .unwrap();
+        let first = simulate(context.clone(), input.clone(), &parameters, 0).unwrap();
+        let second = simulate(context, input, &parameters, 0).unwrap();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert_eq!((first.width, first.height), (19, 13));
+        assert_eq!(first.report.executed_stages, 4);
+        for channel in 0..3 {
+            assert!(first
+                .rgb8
+                .iter()
+                .skip(channel)
+                .step_by(3)
+                .any(|value| *value > 0));
+        }
+        for (index, (actual, expected)) in first.rgb8.iter().zip(&expected.data).enumerate() {
+            let expected_byte = (expected.clamp(0.0, 1.0) * 255.0).round() as i16;
+            assert!(
+                (i16::from(*actual) - expected_byte).abs() <= 1,
+                "positive film-scan RGB8 mismatch at component {index}: {} versus {expected_byte}",
+                *actual
+            );
+        }
+    }
+
+    #[test]
+    fn monochrome_negative_and_reversal_match_the_reference_on_2302() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(37, 25, |x, y| {
+            let u = x as f64 / 36.0;
+            let v = y as f64 / 24.0;
+            [0.06 + 0.72 * u, 0.05 + 0.68 * v, 0.04 + 0.6 * (u + v) / 2.0]
+        });
+        for (film, positive) in [("kodak_doublex", false), ("kodak_trix", true)] {
+            let parameters = super::super::monochrome_fixture(film);
+            assert_eq!(parameters.io.scan_film, positive, "{film}");
+            let expected = crate::reference::unified::simulate(
+                &context,
+                &input,
+                spektrafilm::runtime::params_builder::digest_params(&parameters),
+            )
+            .unwrap();
+            let first = simulate(context.clone(), input.clone(), &parameters, 3).unwrap();
+            let second = simulate(context.clone(), input.clone(), &parameters, 3).unwrap();
+            assert_eq!(first.rgb8, second.rgb8, "{film} determinism");
+            for (index, (actual, expected)) in first.rgb8.iter().zip(&expected.data).enumerate() {
+                let expected_byte = (expected.clamp(0.0, 1.0) * 255.0).round() as i16;
+                assert!(
+                    (i16::from(*actual) - expected_byte).abs() <= 3,
+                    "{film} RGB8 mismatch at component {index}: {} versus {expected_byte}",
+                    *actual
+                );
+            }
+            for (pixel, bytes) in first.rgb8.chunks_exact(3).enumerate() {
+                let min = bytes.iter().copied().min().unwrap();
+                let max = bytes.iter().copied().max().unwrap();
+                assert!(
+                    max - min <= 1,
+                    "{film} pixel {pixel} is not neutral: {bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn monochrome_print_lattice_uses_the_exact_axis_search() {
+        let color =
+            super::super::bounded_test_parameters("kodak_portra_400", "kodak_portra_endura");
+        assert!(super::super::layout::print_lattice_is_uniform(
+            &color.print.data.log_exposure
+        ));
+        let monochrome = super::super::monochrome_fixture("kodak_doublex");
+        assert!(!super::super::layout::print_lattice_is_uniform(
+            &monochrome.print.data.log_exposure
+        ));
+        let tables = super::super::layout::tables(&color).unwrap();
+        assert_eq!(
+            super::super::layout::output_params(&color, 4, 3, tables.layout, None)
+                .unwrap()
+                .curve_search,
+            0
+        );
+        let tables = super::super::layout::tables(&monochrome).unwrap();
+        assert_eq!(
+            super::super::layout::output_params(&monochrome, 4, 3, tables.layout, None)
+                .unwrap()
+                .curve_search,
+            1
+        );
+        // Every bundled printing profile selects the branch its model implies:
+        // exactly uniform axes for `cdfs`, the exact search for `norm_cdfs`.
+        for entry in spektrafilm::profiles_catalog().prints {
+            let profile = spektrafilm::load_profile(&entry.slug).unwrap();
+            let uniform =
+                super::super::layout::print_lattice_is_uniform(&profile.data.log_exposure);
+            if profile.data.density_curves_model.model_type == "cdfs" {
+                assert!(uniform, "{} cdfs axes are not exactly uniform", entry.slug);
+            } else {
+                assert!(
+                    !uniform,
+                    "{} {} axes unexpectedly uniform",
+                    entry.slug, profile.data.density_curves_model.model_type
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn highlight_boost_matches_reference_across_controls() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let inputs = [
+            (
+                "gradient",
+                RgbImage::from_fn(37, 25, |x, y| {
+                    let u = x as f64 / 36.0;
+                    let v = y as f64 / 24.0;
+                    let spot = if x == 30 && y == 5 { 0.9 } else { 0.0 };
+                    [
+                        (0.02 + 0.7 * u + spot).min(1.0),
+                        (0.02 + 0.6 * v + 0.5 * spot).min(1.0),
+                        (0.02 + 0.5 * (u + v) / 2.0).min(1.0),
+                    ]
+                }),
+            ),
+            (
+                "bright-sky",
+                RgbImage::from_fn(37, 25, |x, y| {
+                    let u = x as f64 / 36.0;
+                    let v = y as f64 / 24.0;
+                    [
+                        (0.55 + 0.4 * u).min(1.0),
+                        (0.5 + 0.45 * v).min(1.0),
+                        (0.45 + 0.4 * (u + v) / 2.0).min(1.0),
+                    ]
+                }),
+            ),
+            (
+                "dark",
+                RgbImage::from_fn(37, 25, |x, y| {
+                    let u = x as f64 / 36.0;
+                    let v = y as f64 / 24.0;
+                    [
+                        0.01 + 0.06 * u,
+                        0.01 + 0.05 * v,
+                        0.01 + 0.04 * (u + v) / 2.0,
+                    ]
+                }),
+            ),
+        ];
+        for (label, input) in inputs {
+            for (ev, range, protect) in [(1.0, 0.3, 0.0), (2.0, 0.6, 1.0), (0.5, 0.2, 0.0)] {
+                let mut parameters = super::super::vertical_fixture();
+                parameters.debug.deactivate_spatial_effects = false;
+                parameters.film_render.halation.active = false;
+                parameters.film_render.halation.boost_ev = ev;
+                parameters.film_render.halation.boost_range = range;
+                parameters.film_render.halation.protect_ev = protect;
+                parameters.camera.diffusion_filter.active = false;
+                parameters.enlarger.diffusion_filter.active = false;
+                parameters.print_render.glare.active = false;
+                parameters.camera.lens_blur_um = 0.0;
+                parameters.enlarger.lens_blur = 0.0;
+                parameters.scanner.lens_blur = 0.0;
+                parameters.scanner.unsharp_mask = [0.0, 0.0];
+                parameters.film_render.grain.active = false;
+                let expected = crate::reference::unified::simulate(
+                    &context,
+                    &input,
+                    spektrafilm::runtime::params_builder::digest_params(&parameters),
+                )
+                .unwrap();
+                let first = simulate(context.clone(), input.clone(), &parameters, 0).unwrap();
+                let second = simulate(context.clone(), input.clone(), &parameters, 0).unwrap();
+                assert_eq!(
+                    first.rgb8, second.rgb8,
+                    "{label} boost {ev}/{range}/{protect}"
+                );
+                for (index, (actual, expected)) in first.rgb8.iter().zip(&expected.data).enumerate()
+                {
+                    let expected_byte = (expected.clamp(0.0, 1.0) * 255.0).round() as i16;
+                    assert!(
+                        (i16::from(*actual) - expected_byte).abs() <= 2,
+                        "{label} boost {ev}/{range}/{protect} component {index}: {} versus {expected_byte}",
+                        *actual
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_grain_is_deterministic_and_matches_reference_moments() {
+        fn moments(values: impl Iterator<Item = u8>) -> (f64, f64) {
+            let values: Vec<f64> = values.map(f64::from).collect();
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let variance = values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / values.len() as f64;
+            (mean, variance)
+        }
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::vertical_fixture();
+        parameters.film_render.grain.active = true;
+        parameters.enlarger.normalize_print_exposure = false;
+        parameters.enlarger.print_exposure_compensation = false;
+        let input = RgbImage::filled(131, 65, [0.5; 3]);
+        let expected = crate::reference::unified::simulate(
+            &context,
+            &input,
+            spektrafilm::runtime::params_builder::digest_params(&parameters),
+        )
+        .unwrap();
+        let reference: Vec<u8> = expected
+            .data
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        let first = simulate(context.clone(), input.clone(), &parameters, 7).unwrap();
+        let second = simulate(context.clone(), input.clone(), &parameters, 7).unwrap();
+        let other_seed = simulate(context.clone(), input.clone(), &parameters, 8).unwrap();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert_ne!(first.rgb8, other_seed.rgb8);
+        for channel in 0..3 {
+            let (actual_mean, actual_variance) =
+                moments(first.rgb8.iter().skip(channel).step_by(3).copied());
+            let (reference_mean, reference_variance) =
+                moments(reference.iter().skip(channel).step_by(3).copied());
+            assert!(
+                (actual_mean - reference_mean).abs() <= 2.0,
+                "channel {channel} mean {actual_mean} differs from Reference {reference_mean}"
+            );
+            assert!(
+                (actual_variance - reference_variance).abs()
+                    <= 0.25 * reference_variance.max(1.0),
+                "channel {channel} variance {actual_variance} differs from Reference {reference_variance}"
+            );
+        }
+
+        // Grain blur is the non-layered 0.4-pixel gate from the scalar model.
+        // The stochastic stream is not bit-comparable, so the same moment
+        // comparison covers the added post-grain filter.
+        parameters.film_render.grain.blur = 1.2;
+        parameters.scanner.unsharp_mask = [0.0, 0.0];
+        parameters.debug.deactivate_spatial_effects = false;
+        parameters.film_render.halation.active = false;
+        parameters.camera.diffusion_filter.active = false;
+        parameters.enlarger.diffusion_filter.active = false;
+        parameters.print_render.glare.active = false;
+        let expected = crate::reference::unified::simulate(
+            &context,
+            &input,
+            spektrafilm::runtime::params_builder::digest_params(&parameters),
+        )
+        .unwrap();
+        let reference: Vec<u8> = expected
+            .data
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        let first = simulate(context.clone(), input.clone(), &parameters, 11).unwrap();
+        let second = simulate(context, input, &parameters, 11).unwrap();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert!(first.report.stage_names.contains(&"grain_blur"));
+        for channel in 0..3 {
+            let (actual_mean, actual_variance) =
+                moments(first.rgb8.iter().skip(channel).step_by(3).copied());
+            let (reference_mean, reference_variance) =
+                moments(reference.iter().skip(channel).step_by(3).copied());
+            assert!(
+                (actual_mean - reference_mean).abs() <= 2.0,
+                "blurred channel {channel} mean {actual_mean} differs from Reference {reference_mean}"
+            );
+            assert!(
+                (actual_variance - reference_variance).abs()
+                    <= 0.25 * reference_variance.max(1.0),
+                "blurred channel {channel} variance {actual_variance} differs from Reference {reference_variance}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_grain_is_deterministic_and_matches_reference_moments() {
+        fn moments(values: impl Iterator<Item = u8>) -> (f64, f64) {
+            let values: Vec<f64> = values.map(f64::from).collect();
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let variance = values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / values.len() as f64;
+            (mean, variance)
+        }
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::layered_grain_fixture();
+        parameters.enlarger.normalize_print_exposure = false;
+        parameters.enlarger.print_exposure_compensation = false;
+        let input = RgbImage::filled(131, 65, [0.5; 3]);
+        let expected = crate::reference::unified::simulate(
+            &context,
+            &input,
+            spektrafilm::runtime::params_builder::digest_params(&parameters),
+        )
+        .unwrap();
+        let reference: Vec<u8> = expected
+            .data
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        let first = simulate(context.clone(), input.clone(), &parameters, 7).unwrap();
+        let second = simulate(context.clone(), input.clone(), &parameters, 7).unwrap();
+        let other_seed = simulate(context, input, &parameters, 8).unwrap();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert_ne!(first.rgb8, other_seed.rgb8);
+        assert!(first.report.stage_names.contains(&"grain"));
+        for channel in 0..3 {
+            let (actual_mean, actual_variance) =
+                moments(first.rgb8.iter().skip(channel).step_by(3).copied());
+            let (reference_mean, reference_variance) =
+                moments(reference.iter().skip(channel).step_by(3).copied());
+            assert!(
+                (actual_mean - reference_mean).abs() <= 2.0,
+                "layered channel {channel} mean {actual_mean} differs from Reference {reference_mean}"
+            );
+            assert!(
+                (actual_variance - reference_variance).abs()
+                    <= 0.25 * reference_variance.max(1.0),
+                "layered channel {channel} variance {actual_variance} differs from Reference {reference_variance}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_grain_dye_cloud_blur_reduces_high_frequency_energy() {
+        fn high_frequency(rgb: &[u8], width: usize, height: usize) -> f64 {
+            let value =
+                |x: usize, y: usize, channel: usize| f64::from(rgb[(y * width + x) * 3 + channel]);
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for y in 0..height {
+                for x in 0..width {
+                    for channel in 0..3 {
+                        if x + 1 < width {
+                            let difference = value(x, y, channel) - value(x + 1, y, channel);
+                            sum += difference * difference;
+                            count += 1;
+                        }
+                        if y + 1 < height {
+                            let difference = value(x, y, channel) - value(x, y + 1, channel);
+                            sum += difference * difference;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            sum / count as f64
+        }
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::layered_grain_fixture();
+        // A small format makes the dye-cloud pixels meaningful at this resolution.
+        parameters.camera.film_format_mm = 0.35;
+        parameters.enlarger.normalize_print_exposure = false;
+        parameters.enlarger.print_exposure_compensation = false;
+        let width = 97;
+        let height = 65;
+        let input = RgbImage::filled(width, height, [0.5; 3]);
+        let control = simulate(context.clone(), input.clone(), &parameters, 5).unwrap();
+        parameters.film_render.grain.blur_dye_clouds_um = 8.0;
+        let dyed = simulate(context.clone(), input.clone(), &parameters, 5).unwrap();
+        let repeated = simulate(context, input, &parameters, 5).unwrap();
+        assert_eq!(dyed.rgb8, repeated.rgb8);
+        assert_ne!(dyed.rgb8, control.rgb8);
+        assert!(
+            high_frequency(&dyed.rgb8, width, height)
+                < high_frequency(&control.rgb8, width, height),
+            "dye-cloud blur did not reduce high-frequency energy"
+        );
+    }
+
+    #[test]
+    fn layered_grain_microstructure_changes_variance_and_preserves_the_mean() {
+        fn moments(values: impl Iterator<Item = u8>) -> (f64, f64) {
+            let values: Vec<f64> = values.map(f64::from).collect();
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let variance = values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / values.len() as f64;
+            (mean, variance)
+        }
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::layered_grain_fixture();
+        // 1 mm across 65 pixels -> ~15.4 um pixels; sigma ~= 0.52 > 0.05.
+        parameters.camera.film_format_mm = 1.0;
+        parameters.enlarger.normalize_print_exposure = false;
+        parameters.enlarger.print_exposure_compensation = false;
+        let input = RgbImage::filled(65, 33, [0.4; 3]);
+        let control = simulate(context.clone(), input.clone(), &parameters, 9).unwrap();
+        parameters.film_render.grain.micro_structure = [4.0, 8000.0];
+        let first = simulate(context.clone(), input.clone(), &parameters, 9).unwrap();
+        let second = simulate(context.clone(), input.clone(), &parameters, 9).unwrap();
+        let reference = crate::reference::unified::simulate(
+            &context,
+            &input,
+            spektrafilm::runtime::params_builder::digest_params(&parameters),
+        )
+        .unwrap();
+        let reference: Vec<u8> = reference
+            .data
+            .iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert_ne!(first.rgb8, control.rgb8);
+        for channel in 0..3 {
+            let (_control_mean, control_variance) =
+                moments(control.rgb8.iter().skip(channel).step_by(3).copied());
+            let (active_mean, active_variance) =
+                moments(first.rgb8.iter().skip(channel).step_by(3).copied());
+            let (reference_mean, reference_variance) =
+                moments(reference.iter().skip(channel).step_by(3).copied());
+            // Clumping is mean-one in density, but the nonlinear print curve
+            // moves the encoded mean; compare against the Reference rather than
+            // against the no-micro control.
+            assert!(
+                (active_mean - reference_mean).abs() <= 4.0,
+                "microstructure channel {channel} mean {active_mean} differs from Reference {reference_mean}"
+            );
+            assert!(
+                (active_variance - reference_variance).abs()
+                    <= 0.25 * reference_variance.max(1.0),
+                "microstructure channel {channel} variance {active_variance} differs from Reference {reference_variance}"
+            );
+            assert!(
+                active_variance > control_variance + 1.0,
+                "microstructure channel {channel} variance {active_variance} did not increase from {control_variance}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_grain_ignores_n_sub_layers() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::layered_grain_fixture();
+        parameters.enlarger.normalize_print_exposure = false;
+        parameters.enlarger.print_exposure_compensation = false;
+        parameters.film_render.grain.n_sub_layers = 1;
+        let input = RgbImage::filled(65, 33, [0.5; 3]);
+        let one = simulate(context.clone(), input.clone(), &parameters, 3).unwrap();
+        parameters.film_render.grain.n_sub_layers = 4;
+        let four = simulate(context, input, &parameters, 3).unwrap();
+        assert_eq!(one.rgb8, four.rgb8);
+    }
+
+    #[test]
+    fn fitted_diffusion_preserves_camera_and_print_exposure_domains() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(257, 129, |x, y| {
+            let edge = if x < 91 { 0.015 } else { 0.82 };
+            let highlight = if (139..149).contains(&x) && (39..49).contains(&y) {
+                4.0
+            } else {
+                0.0
+            };
+            [
+                edge + highlight,
+                0.8 * edge + highlight,
+                0.6 * edge + 0.5 * highlight,
+            ]
+        });
+        let configure = |parameters: &mut spektrafilm::RuntimePhotoParams| {
+            super::super::enable_halation(parameters);
+            parameters.film_render.grain.active = false;
+        };
+        let filter = |family: &str| DiffusionFilterParams {
+            active: true,
+            filter_family: family.to_string(),
+            strength: 0.5,
+            ..DiffusionFilterParams::default()
+        };
+
+        let mut camera = super::super::vertical_fixture();
+        configure(&mut camera);
+        camera.film_render.halation.active = false;
+        camera.camera.diffusion_filter = filter("black_pro_mist");
+        let output = spatial_differential(
+            "camera black Pro-Mist",
+            context.clone(),
+            &camera,
+            &input,
+            19,
+            0.75,
+            8,
+            48,
+        );
+        assert_eq!(output.report.executed_stages, 7);
+        let flat = RgbImage::filled(65, 33, [0.184, 0.37, 0.82]);
+        spatial_differential(
+            "colored flat camera black Pro-Mist",
+            context.clone(),
+            &camera,
+            &flat,
+            19,
+            0.75,
+            8,
+            48,
+        );
+
+        let mut enlarger = super::super::vertical_fixture();
+        configure(&mut enlarger);
+        enlarger.film_render.halation.active = false;
+        enlarger.enlarger.diffusion_filter = filter("glimmerglass");
+        let output = spatial_differential(
+            "enlarger Glimmerglass",
+            context.clone(),
+            &enlarger,
+            &input,
+            19,
+            0.75,
+            8,
+            48,
+        );
+        assert_eq!(output.report.executed_stages, 7);
+
+        let mut positive = super::super::positive_fixture();
+        configure(&mut positive);
+        positive.film_render.halation.active = false;
+        positive.camera.diffusion_filter = filter("cinebloom");
+        let output = spatial_differential(
+            "positive camera CineBloom",
+            context.clone(),
+            &positive,
+            &input,
+            19,
+            0.75,
+            8,
+            48,
+        );
+        assert_eq!(output.report.executed_stages, 6);
+
+        let mut combined = super::super::halation_fixture();
+        configure(&mut combined);
+        combined.camera.diffusion_filter = DiffusionFilterParams {
+            halo_warmth: 0.35,
+            core_size: 1.1,
+            halo_size: 0.9,
+            bloom_intensity: 0.8,
+            ..filter("pro_mist")
+        };
+        combined.enlarger.diffusion_filter = filter("black_pro_mist");
+        let output = spatial_differential(
+            "combined diffusion and halation",
+            context,
+            &combined,
+            &input,
+            19,
+            0.75,
+            8,
+            48,
+        );
+        assert_eq!(output.report.executed_stages, 10);
+    }
+
+    #[test]
+    fn fitted_diffusion_preserves_impulse_energy_and_raw_response() {
+        use spektrafilm::model::diffusion::apply_diffusion_filter_um;
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        const WIDTH: usize = 257;
+        const HEIGHT: usize = 259;
+        const CENTER_X: usize = WIDTH / 2;
+        const CENTER_Y: usize = HEIGHT / 2;
+        let input = RgbImage::from_fn(WIDTH, HEIGHT, |x, y| {
+            if x == CENTER_X && y == CENTER_Y {
+                [1.0, 0.8, 0.6]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        });
+        let mut parameters = super::super::vertical_fixture();
+        super::super::enable_halation(&mut parameters);
+        parameters.film_render.grain.active = false;
+        parameters.film_render.halation.active = false;
+        parameters.camera.diffusion_filter = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 0.5,
+            halo_warmth: 0.35,
+            core_size: 1.1,
+            halo_size: 0.9,
+            bloom_intensity: 0.8,
+            ..DiffusionFilterParams::default()
+        };
+        let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
+        let geometry = super::FrameGeometry::new(input.width, input.height).unwrap();
+        let plan = recipe
+            .plan(geometry, DeviceFacts::from_context(&context), 0)
+            .unwrap();
+        let mut adapter =
+            VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, 0).unwrap();
+        adapter.reserve_prepared().unwrap();
+        adapter.reserve_spatial_scratch().unwrap();
+        adapter.reserve_schedule_metadata().unwrap();
+        let bytes = (input.data.len() * 4) as u64;
+        let source = Arc::new(
+            context
+                .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        source.write_f32_from_f64(&input.data).unwrap();
+        let destination = Arc::new(
+            context
+                .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        adapter.canvases[0] = Some(source);
+        adapter.canvases[1] = Some(destination.clone());
+        let stage = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "camera_diffusion")
+            .unwrap()
+            .clone();
+        ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
+        adapter
+            .execute_diffusion("camera_diffusion", &stage, destination.clone())
+            .unwrap();
+        let mut actual = vec![0.0f64; input.data.len()];
+        destination.read_f32_as_f64(&mut actual).unwrap();
+        let expected = apply_diffusion_filter_um(
+            &input,
+            &parameters.camera.diffusion_filter,
+            parameters.camera.film_format_mm * 1000.0 / input.width.max(input.height) as f64,
+        );
+        let mean = actual
+            .iter()
+            .zip(&expected.data)
+            .map(|(actual, expected)| (actual - expected).abs())
+            .sum::<f64>()
+            / actual.len() as f64;
+        for channel in 0..3 {
+            let (actual_energy, expected_energy) = actual
+                .iter()
+                .zip(&expected.data)
+                .skip(channel)
+                .step_by(3)
+                .fold((0.0f64, 0.0f64), |mut totals, (actual, expected)| {
+                    totals.0 += actual;
+                    totals.1 += expected;
+                    totals
+                });
+            let relative = (actual_energy - expected_energy).abs() / expected_energy.abs();
+            assert!(
+                relative < 0.005,
+                "channel {channel} impulse energy ratio {relative}"
+            );
+        }
+        assert!(mean < 0.001, "raw diffusion mean error {mean}");
+    }
+
+    #[test]
+    fn nonfinite_values_cannot_become_valid_development_pixels() {
+        let configured = super::super::halation_fixture();
+        let tables = super::super::layout::tables(&configured).unwrap();
+        let source = [
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            0.184,
+            0.184,
+            0.184,
+        ];
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = Arc::new(
+            context
+                .buffer(48, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        input.write_raw(&source).unwrap();
+        let table_values = Arc::new(
+            context
+                .buffer(tables.frame_bytes(), vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        table_values.write_raw(&tables.values).unwrap();
+        let output = Arc::new(
+            context
+                .buffer(48, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        let origin = Arc::new(
+            context
+                .buffer(256, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        origin.write_raw(&[0u32, 0]).unwrap();
+        let params = Arc::new(
+            context
+                .buffer(
+                    std::mem::size_of::<super::super::layout::BaseParams>() as u64,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER,
+                )
+                .unwrap(),
+        );
+        params
+            .write(&base_params(&configured, 4, 1, 3, tables.layout, None).unwrap())
+            .unwrap();
+        let kernel = Kernel::new(&context, "balanced-develop-nonfinite", BASE_SHADER, 5).unwrap();
+        let mut graph = ComputeGraph::new(&context, 1).unwrap();
+        graph
+            .dispatch(
+                &kernel,
+                &[&params, &input, &table_values, &output, &origin],
+                4,
+                1,
+            )
+            .unwrap();
+        graph.finish().unwrap();
+        let mut actual = [0.0f32; 12];
+        output.read_f32(&mut actual).unwrap();
+        assert!(actual[..9].iter().all(|value| value.is_nan()));
+        assert!(actual[9..].iter().all(|value| value.is_finite()));
+
+        let params = Arc::new(
+            context
+                .buffer(
+                    std::mem::size_of::<OutputParams>() as u64,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER,
+                )
+                .unwrap(),
+        );
+        params
+            .write(&output_params(&configured, 4, 1, tables.layout, None).unwrap())
+            .unwrap();
+        let midgray = Arc::new(
+            context
+                .buffer(162 * 4, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        let status = Arc::new(
+            context
+                .buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        status.write_raw(&[0u32; 4]).unwrap();
+        let kernel = Kernel::new(
+            &context,
+            "balanced-print-develop-nonfinite",
+            &print_development_shader(),
+            7,
+        )
+        .unwrap();
+        let mut graph = ComputeGraph::new(&context, 1).unwrap();
+        graph
+            .dispatch(
+                &kernel,
+                &[
+                    &params,
+                    &input,
+                    &table_values,
+                    &midgray,
+                    &output,
+                    &status,
+                    &origin,
+                ],
+                4,
+                1,
+            )
+            .unwrap();
+        graph.finish().unwrap();
+        output.read_f32(&mut actual).unwrap();
+        let mut counters = [0u32; 4];
+        status.read_raw(&mut counters).unwrap();
+        assert!(counters[3] != 0);
+        assert!(actual[..9].iter().all(|value| value.is_nan()));
+        assert!(actual[9..].iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn factor_256_reduction_covers_all_chunks_and_odd_edges() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        const WIDTH: usize = 513;
+        const HEIGHT: usize = 517;
+        const LEVEL_WIDTH: usize = 3;
+        const LEVEL_HEIGHT: usize = 3;
+        let input = RgbImage::from_fn(WIDTH, HEIGHT, |x, y| {
+            let base = ((x * 13 + y * 7) % 251) as f64 / 10.0;
+            let edge = if x == WIDTH - 1 || y == HEIGHT - 1 {
+                100.0
+            } else {
+                0.0
+            };
+            [base + edge, 0.5 * base + edge, 0.25 * base + edge]
+        });
+        let source = Arc::new(
+            context
+                .buffer(
+                    (input.data.len() * 4) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )
+                .unwrap(),
+        );
+        source.write_f32_from_f64(&input.data).unwrap();
+        let destination = Arc::new(
+            context
+                .buffer(
+                    (LEVEL_WIDTH * LEVEL_HEIGHT * 3 * 4) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )
+                .unwrap(),
+        );
+        let dummy = Arc::new(
+            context
+                .buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        let origin = Arc::new(
+            context
+                .buffer(256, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        origin.write_raw(&[0u32, 0]).unwrap();
+        let kernel = Kernel::new(
+            &context,
+            "balanced-diffusion-reduction-test",
+            DIFFUSION_SHADER,
+            6,
+        )
+        .unwrap();
+        let mut graph = ComputeGraph::new(&context, 16).unwrap();
+        for chunk_y in 0..4u32 {
+            for chunk_x in 0..4u32 {
+                let operation = if chunk_x == 3 && chunk_y == 3 { 5 } else { 1 };
+                let params = Arc::new(
+                    context
+                        .buffer(
+                            std::mem::size_of::<DiffusionPassParams>() as u64,
+                            vk::BufferUsageFlags::UNIFORM_BUFFER,
+                        )
+                        .unwrap(),
+                );
+                params
+                    .write(&DiffusionPassParams {
+                        width: LEVEL_WIDTH as u32,
+                        height: LEVEL_HEIGHT as u32,
+                        source_width: WIDTH as u32,
+                        source_height: HEIGHT as u32,
+                        operation,
+                        factor: 256,
+                        radius: 0,
+                        kernel_offset: 0,
+                        chunk_origin: [chunk_x * 64, chunk_y * 64],
+                        pad: [0, 0],
+                        scatter: [0.0; 4],
+                    })
+                    .unwrap();
+                graph
+                    .dispatch(
+                        &kernel,
+                        &[&params, &source, &destination, &dummy, &source, &origin],
+                        LEVEL_WIDTH,
+                        LEVEL_HEIGHT,
+                    )
+                    .unwrap();
+            }
+        }
+        graph.finish().unwrap();
+        let mut actual = vec![0.0f32; LEVEL_WIDTH * LEVEL_HEIGHT * 3];
+        destination.read_f32(&mut actual).unwrap();
+        for level_y in 0..LEVEL_HEIGHT {
+            for level_x in 0..LEVEL_WIDTH {
+                let x0 = level_x * 256;
+                let y0 = level_y * 256;
+                for channel in 0..3 {
+                    let expected = (y0..(y0 + 256).min(HEIGHT))
+                        .flat_map(|y| (x0..(x0 + 256).min(WIDTH)).map(move |x| (x, y)))
+                        .map(|(x, y)| input.data[(y * WIDTH + x) * 3 + channel] as f32)
+                        .sum::<f32>()
+                        / (((x0 + 256).min(WIDTH) - x0) * ((y0 + 256).min(HEIGHT) - y0)) as f32;
+                    let index = (level_y * LEVEL_WIDTH + level_x) * 3 + channel;
+                    assert!(
+                        (actual[index] - expected).abs() < 2.0e-3,
+                        "chunk/edge mismatch at level {level_x},{level_y}, channel {channel}: {} versus {expected}",
+                        actual[index]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_output_status_rejects_output_and_poisons_the_epoch() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let recipe = super::super::BalancedRecipe::new(&super::super::vertical_fixture()).unwrap();
+        let geometry = super::FrameGeometry::new(1, 1).unwrap();
+        let plan = recipe
+            .plan(geometry, DeviceFacts::from_context(&context), 0)
+            .unwrap();
+        let mut adapter = VulkanAdapter::new(
+            context.clone(),
+            recipe,
+            RgbImage::filled(1, 1, [0.184; 3]),
+            &plan,
+            0,
+        )
+        .unwrap();
+        adapter.reserve_readback().unwrap();
+        adapter
+            .readback_status
+            .as_ref()
+            .unwrap()
+            .write_raw(&[9u32, 0, 0, 0])
+            .unwrap();
+        let error = adapter.read_output().unwrap_err();
+        assert!(error.to_string().contains("invalid output status"));
+        assert_eq!(context.generation().validity_epoch, 1);
+    }
+
+    #[test]
+    fn nonfinite_stochastic_domain_is_not_converted_into_publishable_pixels() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::vertical_fixture();
+        parameters.film_render.grain.active = true;
+        let error = simulate(
+            context.clone(),
+            RgbImage::filled(17, 9, [f64::NAN; 3]),
+            &parameters,
+            0,
+        )
+        .expect_err("a non-finite stochastic input must reject the complete output");
+        assert!(
+            error.to_string().contains("invalid output status"),
+            "{error}"
+        );
+        assert_eq!(context.generation().validity_epoch, 1);
+    }
+
+    #[test]
+    fn oversized_finite_poisson_counts_are_rejected_before_u32_conversion() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::vertical_fixture();
+        parameters.film_render.grain.active = true;
+        parameters.film_render.grain.particle_area_um2 = 1.0e-6;
+        let error = simulate(
+            context.clone(),
+            RgbImage::filled(17, 9, [1.0; 3]),
+            &parameters,
+            0,
+        )
+        .expect_err("an oversized finite Poisson count must not wrap into valid pixels");
+        assert!(
+            error.to_string().contains("invalid output status"),
+            "{error}"
+        );
+        assert_eq!(context.generation().validity_epoch, 1);
+    }
+
+    #[test]
+    fn dir_couplers_match_reference_for_negative_and_positive_film() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = RgbImage::from_fn(257, 129, |x, y| {
+            let ramp = x as f64 / 256.0;
+            let vertical = y as f64 / 128.0;
+            let highlight = if (150..170).contains(&x) && (44..58).contains(&y) {
+                2.5
+            } else {
+                0.0
+            };
+            [
+                (0.05 + 0.55 * ramp + 0.1 * vertical + highlight).min(4.0),
+                (0.04 + 0.45 * ramp + 0.15 * vertical + 0.8 * highlight).min(4.0),
+                (0.03 + 0.35 * ramp + 0.2 * vertical + 0.6 * highlight).min(4.0),
+            ]
+        });
+
+        let negative = super::super::dir_fixture(false, true);
+        let output = spatial_differential(
+            "DIR negative",
+            context.clone(),
+            &negative,
+            &input,
+            0,
+            0.01,
+            0,
+            1,
+        );
+        assert_eq!(
+            output.report.stage_names,
+            vec![
+                "expose",
+                "develop",
+                "dir_correction",
+                "dir_gaussian",
+                "dir_tail",
+                "develop_final",
+                "print",
+                "scan",
+                "transform",
+                "output"
+            ]
+        );
+
+        // A zero diffusion size is the pointwise correction only.
+        let pointwise = super::super::dir_fixture(false, false);
+        let output = spatial_differential(
+            "DIR negative pointwise",
+            context.clone(),
+            &pointwise,
+            &input,
+            0,
+            0.01,
+            0,
+            1,
+        );
+        assert_eq!(
+            output.report.stage_names,
+            vec![
+                "expose",
+                "develop",
+                "dir_correction",
+                "develop_final",
+                "print",
+                "scan",
+                "transform",
+                "output"
+            ]
+        );
+
+        // Non-default coupler amount and layer inhibitions.
+        let mut variation = super::super::dir_fixture(false, true);
+        variation.film_render.dir_couplers.amount = 0.7;
+        variation.film_render.dir_couplers.inhibition_samelayer = 0.8;
+        variation.film_render.dir_couplers.inhibition_interlayer = 1.3;
+        spatial_differential(
+            "DIR amount and inhibition",
+            context.clone(),
+            &variation,
+            &input,
+            0,
+            0.01,
+            0,
+            1,
+        );
+
+        // Non-default exponential-tail mixture weight.
+        let mut tail = super::super::dir_fixture(false, true);
+        tail.film_render.dir_couplers.diffusion_tail_weight = 0.25;
+        spatial_differential(
+            "DIR tail weight",
+            context.clone(),
+            &tail,
+            &input,
+            0,
+            0.01,
+            0,
+            1,
+        );
+
+        let positive = super::super::dir_fixture(true, true);
+        let output = spatial_differential(
+            "DIR positive",
+            context.clone(),
+            &positive,
+            &input,
+            0,
+            0.01,
+            0,
+            1,
+        );
+        assert_eq!(
+            output.report.stage_names,
+            vec![
+                "expose",
+                "develop",
+                "dir_correction",
+                "dir_gaussian",
+                "dir_tail",
+                "develop_final",
+                "scan",
+                "transform",
+                "output"
+            ]
+        );
+
+        // Inactive DIR is an unchanged control: same stages, same output.
+        let mut control = super::super::vertical_fixture();
+        control.debug.deactivate_spatial_effects = true;
+        control.film_render.dir_couplers.active = false;
+        let first = simulate(context.clone(), input.clone(), &control, 0).unwrap();
+        let second = simulate(context, input.clone(), &control, 0).unwrap();
+        assert_eq!(first.rgb8, second.rgb8);
+        assert_eq!(first.report.stage_names, second.report.stage_names);
+        assert!(!first.report.stage_names.contains(&"dir_correction"));
+    }
+
+    #[test]
+    fn shaders_compile_as_vulkan_11_spirv_13() {
+        let print_shader = print_shader();
+        let print_exposure_shader = print_exposure_shader();
+        let print_development_shader = print_development_shader();
+        for (name, source) in [
+            ("base", BASE_SHADER),
+            ("midgrain", MIDGRAY_SHADER),
+            ("halation", HALATION_SHADER),
+            ("diffusion", DIFFUSION_SHADER),
+            ("print_expose", print_exposure_shader.as_str()),
+            ("print_develop", print_development_shader.as_str()),
+            ("grain", GRAIN_SHADER),
+            ("print", print_shader.as_str()),
+            ("scan", SPECTRUM_SHADER),
+            ("transform", TRANSFORM_SHADER),
+            ("output", PACK_SHADER),
+            ("spatial_filter", SPATIAL_FILTER_SHADER),
+            ("dir", DIR_SHADER),
+        ] {
+            let words = crate::context::compile_vulkan_11(source, name).unwrap();
+            assert_eq!(words[0], 0x0723_0203);
+            assert_eq!((words[1] >> 8) & 0xff, 3);
+        }
+    }
+}

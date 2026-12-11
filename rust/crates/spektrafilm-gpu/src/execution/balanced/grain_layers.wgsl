@@ -1,0 +1,276 @@
+// Balanced three-layer grain.
+//
+// One kernel with a per-dispatch operation uniform: generate one channel/layer
+// stochastic density plane, accumulate it into the shared accumulation plane,
+// generate the microstructure clumping field, and finish the summed layers.
+// The dye-cloud and microstructure blurs are sequenced by the host with the
+// shared `spatial_filter.wgsl` kernel, so this shader keeps only pointwise work.
+//
+// The particle model is the scalar `layer_particle_model_2d` Poisson-thinning
+// mean/variance, the same exact-thinning construction as `grain.wgsl`. The
+// interpolation reproduces `interp_value`'s right-biased binary search over the
+// normalized density-curve axes, with positive stocks negating both the input
+// density and the axes.
+
+struct GrainLayerParams {
+    width: u32,
+    height: u32,
+    operation: u32,
+    channel: u32,
+
+    sublayer: u32,
+    positive: u32,
+    point_count: u32,
+    overwrite: u32,
+
+    seed_lo: u32,
+    seed_hi: u32,
+    micro_active: u32,
+    micro_blurred: u32,
+
+    pixel_size_um: f32,
+    particle_area_um2: f32,
+    particles: f32,
+    fraction: f32,
+
+    minimum: f32,
+    maximum: f32,
+    uniformity: f32,
+    micro_sigma: f32,
+
+    density_min: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> params: GrainLayerParams;
+@group(0) @binding(1) var<storage, read> input: array<f32>;
+@group(0) @binding(2) var<storage, read_write> work_a: array<f32>;
+@group(0) @binding(3) var<storage, read_write> accumulated: array<f32>;
+@group(0) @binding(4) var<storage, read_write> output: array<f32>;
+@group(0) @binding(5) var<storage, read> layer_curves: array<f32>;
+@group(0) @binding(6) var<storage, read> axes: array<f32>;
+@group(0) @binding(7) var<storage, read> tile_origin: array<u32>;
+
+const OP_LAYER_GENERATE: u32 = 0u;
+const OP_LAYER_ACCUMULATE: u32 = 1u;
+const OP_MICRO: u32 = 2u;
+const OP_LAYER_FINISH: u32 = 3u;
+
+const EFFECT_GRAIN: u32 = 0x47524149u;
+const EFFECT_MICRO: u32 = 0x4d494352u;
+const MAX_BALANCED_DRAWS: u32 = 128u;
+// Largest f32 integer at or below u32::MAX, not the rounded 2^32 value.
+const MAX_BALANCED_COUNT: f32 = 4294967040.0;
+const TWO_PI: f32 = 6.2831853071795864769;
+const INV_2_24: f32 = 0.000000059604644775390625;
+
+fn finite_value(value: f32) -> bool {
+    return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn mulhilo(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xffffu; let a1 = a >> 16u; let b0 = b & 0xffffu; let b1 = b >> 16u;
+    let p0 = a0 * b0; let p1 = a0 * b1; let p2 = a1 * b0; let p3 = a1 * b1;
+    let middle = (p0 >> 16u) + (p1 & 0xffffu) + (p2 & 0xffffu);
+    return vec2<u32>(p3 + (p1 >> 16u) + (p2 >> 16u) + (middle >> 16u), (middle << 16u) | (p0 & 0xffffu));
+}
+
+fn philox(counter_in: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
+    var counter = counter_in;
+    var key = key_in;
+    for (var round = 0u; round < 10u; round += 1u) {
+        let product0 = mulhilo(0xd2511f53u, counter.x);
+        let product1 = mulhilo(0xcd9e8d57u, counter.z);
+        counter = vec4<u32>(product1.x ^ counter.y ^ key.x, product1.y, product0.x ^ counter.w ^ key.y, product0.y);
+        key += vec2<u32>(0x9e3779b9u, 0xbb67ae85u);
+    }
+    return counter;
+}
+
+fn random_u32(effect: u32, channel: u32, sublayer: u32, pixel: u32, draw: u32) -> u32 {
+    let coordinates = ((channel & 0xffffu) << 16u) | (sublayer & 0xffffu);
+    let block = philox(
+        vec4<u32>(effect, coordinates, pixel, draw >> 2u),
+        vec2<u32>(params.seed_lo, params.seed_hi),
+    );
+    return block[draw & 3u];
+}
+
+fn uniform_open(effect: u32, channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
+    return (f32(random_u32(effect, channel, sublayer, pixel, draw) >> 8u) + 0.5) * INV_2_24;
+}
+
+fn normal_draw(effect: u32, channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
+    let u1 = uniform_open(effect, channel, sublayer, pixel, draw);
+    let u2 = uniform_open(effect, channel, sublayer, pixel, draw + 1u);
+    return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
+}
+
+// Exact Poisson-thinning mean/variance, matching grain.wgsl's bounded model.
+fn balanced_poisson(lambda: f32, channel: u32, sublayer: u32, pixel: u32, valid: ptr<function, bool>) -> u32 {
+    if (!finite_value(lambda)) {
+        *valid = false;
+        return 0u;
+    }
+    if (lambda <= 0.0) { return 0u; }
+    if (lambda > MAX_BALANCED_COUNT) {
+        *valid = false;
+        return 0u;
+    }
+    if (lambda < 30.0) {
+        let limit = exp(-lambda);
+        var product = 1.0;
+        for (var draw = 0u; draw < MAX_BALANCED_DRAWS; draw += 1u) {
+            product *= uniform_open(EFFECT_GRAIN, channel, sublayer, pixel, draw);
+            if (product <= limit) { return draw; }
+        }
+        *valid = false;
+        return 0u;
+    }
+    let z = normal_draw(EFFECT_GRAIN, channel, sublayer, pixel, 0u);
+    let estimate = max(0.0, lambda + sqrt(lambda) * z);
+    if (!finite_value(estimate) || estimate > MAX_BALANCED_COUNT) {
+        *valid = false;
+        return 0u;
+    }
+    return u32(round(estimate));
+}
+
+fn axis_at(channel: u32, point: u32) -> f32 {
+    let value = axes[channel * params.point_count + point];
+    return select(value, -value, params.positive != 0u);
+}
+
+fn layer_value(channel: u32, layer: u32, point: u32) -> f32 {
+    return layer_curves[(channel * 3u + layer) * params.point_count + point];
+}
+
+// Right-biased `interp_value`: exact binary search for the first `axis > x`,
+// then linear interpolation inside the previous interval.
+fn interp_layer(x: f32, channel: u32, layer: u32) -> f32 {
+    let count = params.point_count;
+    let first_axis = axis_at(channel, 0u);
+    if (x <= first_axis) {
+        return layer_value(channel, layer, 0u);
+    }
+    let last_axis = axis_at(channel, count - 1u);
+    if (x >= last_axis) {
+        return layer_value(channel, layer, count - 1u);
+    }
+    var left = 0u;
+    var right = count;
+    for (var step = 0u; step < 8u; step += 1u) {
+        if (left >= right) { break; }
+        let middle = left + (right - left) / 2u;
+        if (axis_at(channel, middle) <= x) {
+            left = middle + 1u;
+        } else {
+            right = middle;
+        }
+    }
+    var index = left;
+    if (index == 0u) { index = 1u; }
+    let low = index - 1u;
+    let low_axis = axis_at(channel, low);
+    let high_axis = axis_at(channel, low + 1u);
+    let span = high_axis - low_axis;
+    let t = select(0.0, (x - low_axis) / span, span != 0.0);
+    let low_value = layer_value(channel, layer, low);
+    let high_value = layer_value(channel, layer, low + 1u);
+    return low_value + t * (high_value - low_value);
+}
+
+fn particle_density(
+    density: f32,
+    channel: u32,
+    sublayer: u32,
+    pixel: u32,
+    valid: ptr<function, bool>,
+) -> f32 {
+    let probability = clamp(density / params.maximum, 1.0e-6, 1.0 - 1.0e-6);
+    let saturation = 1.0 - probability * params.uniformity * (1.0 - 1.0e-6);
+    // Fold the thinning probability into the Poisson mean, matching the
+    // bounded single-layer model (`grain.wgsl`) and preserving the density mean.
+    let lambda = params.particles * probability / saturation;
+    let developed = balanced_poisson(lambda, channel, sublayer, pixel, valid);
+    return f32(developed) * (params.maximum / params.particles) * saturation;
+}
+
+fn lognormal_unit(sigma: f32, channel: u32, pixel: u32) -> f32 {
+    let variance = sigma * sigma;
+    let sigma2 = log(1.0 + variance);
+    let mu = -0.5 * sigma2;
+    if (sigma2 < 1.0e-12) {
+        return exp(mu);
+    }
+    return exp(mu + sqrt(sigma2) * normal_draw(EFFECT_MICRO, channel, 0u, pixel, 0u));
+}
+
+fn write_scalar(pixel: u32, value: f32) {
+    let base = pixel * 3u;
+    work_a[base] = value;
+    work_a[base + 1u] = value;
+    work_a[base + 2u] = value;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+    @builtin(workgroup_id) workgroup: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
+    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
+    let pixel = absolute.y * params.width + absolute.x;
+    let base = pixel * 3u;
+
+    if (params.operation == OP_LAYER_GENERATE) {
+        let channel = params.channel;
+        let sublayer = params.sublayer;
+        let raw = input[base + channel];
+        let x = select(raw, -raw, params.positive != 0u);
+        if (!finite_value(x)) {
+            write_scalar(pixel, bitcast<f32>(0x7fc00000u));
+            return;
+        }
+        let density = interp_layer(x, channel, sublayer) + params.minimum;
+        var valid = true;
+        let value = particle_density(density, channel, sublayer, pixel, &valid);
+        if (!valid
+            || !(params.particles > 0.0) || !finite_value(params.particles)
+            || !(params.maximum > 0.0) || !finite_value(params.maximum)
+            || !finite_value(value)) {
+            write_scalar(pixel, bitcast<f32>(0x7fc00000u));
+        } else {
+            write_scalar(pixel, value);
+        }
+        return;
+    }
+
+    if (params.operation == OP_LAYER_ACCUMULATE) {
+        let value = work_a[base];
+        let index = base + params.channel;
+        if (params.overwrite != 0u) {
+            accumulated[index] = value;
+        } else {
+            accumulated[index] = accumulated[index] + value;
+        }
+        return;
+    }
+
+    if (params.operation == OP_MICRO) {
+        for (var channel = 0u; channel < 3u; channel += 1u) {
+            work_a[base + channel] = lognormal_unit(params.micro_sigma, channel, pixel);
+        }
+        return;
+    }
+
+    if (params.operation == OP_LAYER_FINISH) {
+        for (var channel = 0u; channel < 3u; channel += 1u) {
+            var value = accumulated[base + channel];
+            if (params.micro_active != 0u) {
+                value *= work_a[base + channel];
+            }
+            output[base + channel] = value - params.density_min[channel];
+        }
+        return;
+    }
+}
