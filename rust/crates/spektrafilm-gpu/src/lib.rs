@@ -56,11 +56,11 @@ mod pipeline_cache;
 
 pub use backend::{
     configure_pipeline_cache_dir, gpu_available, gpu_info, is_pointwise,
-    max_mobile_balanced_dimension, prewarm_diffusion_gpu, prewarm_gpu, simulate_gpu,
-    simulate_gpu_effects, simulate_gpu_owned, simulate_gpu_owned_with_adapter,
-    simulate_mobile_balanced_gpu_owned, simulate_mobile_balanced_gpu_owned_f32,
-    simulate_with_backend, simulate_with_backend_owned, Backend, BackendUsed, GpuOptions,
-    GpuPrewarmReport,
+    max_mobile_balanced_dimension, plan_mobile_balanced_geometry, prewarm_diffusion_gpu,
+    prewarm_gpu, simulate_gpu, simulate_gpu_effects, simulate_gpu_owned,
+    simulate_gpu_owned_with_adapter, simulate_mobile_balanced_gpu_owned,
+    simulate_mobile_balanced_gpu_owned_f32, simulate_with_backend, simulate_with_backend_owned,
+    Backend, BackendUsed, BalancedGeometryPlan, GpuOptions, GpuPrewarmReport,
 };
 pub use bake::{
     bake_pointwise, bake_pointwise_with, bake_segment, bake_segment_with, BakeOptions, BakedLut,

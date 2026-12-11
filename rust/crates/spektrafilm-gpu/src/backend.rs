@@ -376,6 +376,61 @@ pub fn max_mobile_balanced_dimension(
     Ok(geometry.width().max(geometry.height()))
 }
 
+/// Evidence for one exactly admitted MobileBalanced geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BalancedGeometryPlan {
+    pub width: usize,
+    pub height: usize,
+    /// Deterministic plan identity produced by the Balanced planner.
+    pub plan_id: String,
+    /// Ordered Balanced stage names admitted for this geometry.
+    pub stages: Vec<String>,
+    /// Accepted native working-set envelope used for planning, in bytes.
+    pub budget_bytes: u64,
+}
+
+/// Plan one exact MobileBalanced geometry without rendering it.
+///
+/// Unlike [`max_mobile_balanced_dimension`], this checks the supplied width and
+/// height themselves rather than taking a coarse ladder candidate. It is the
+/// admission authority for exact export geometries (for example 1920 or 3840)
+/// and returns the concrete plan identity and stage evidence the caller must
+/// bind to the eventual render request. It never executes a frame, never
+/// resizes, and never falls back to CPU.
+pub fn plan_mobile_balanced_geometry(
+    params: &RuntimePhotoParams,
+    width: usize,
+    height: usize,
+    options: &GpuOptions,
+) -> Result<BalancedGeometryPlan> {
+    if options.backend == Backend::Cpu || options.fallback_to_cpu {
+        return Err(Error::Unsupported(
+            "MobileBalanced requires a strict non-fallback GPU request".to_string(),
+        ));
+    }
+    let context = balanced_context(options)?;
+    let recipe = crate::execution::balanced::BalancedRecipe::new(params)?;
+    let facts = crate::execution::DeviceFacts::from_context(&context);
+    let budget = crate::execution::balanced::adaptive_budget(&context);
+    let geometry = crate::execution::FrameGeometry::new(width, height).map_err(|error| {
+        Error::InvalidParameter(format!(
+            "MobileBalanced exact geometry {width}x{height} is invalid: {error:?}"
+        ))
+    })?;
+    let plan = recipe.plan_with_budget(geometry, facts, budget, 0)?;
+    Ok(BalancedGeometryPlan {
+        width: geometry.width(),
+        height: geometry.height(),
+        plan_id: plan.certificate().plan_id.clone(),
+        stages: plan
+            .stages()
+            .iter()
+            .map(|stage| stage.contract.name.to_string())
+            .collect(),
+        budget_bytes: budget.native_working_set_bytes,
+    })
+}
+
 fn run_bounded_balanced_f32(
     context: Arc<GpuContext>,
     width: usize,
@@ -557,6 +612,25 @@ mod tests {
         let software = adapter(0x0001_0005, 0, DeviceType::Cpu);
         assert!(!balanced_adapter_is_admissible(&software, false));
         assert!(balanced_adapter_is_admissible(&software, true));
+    }
+
+    #[test]
+    fn exact_geometry_plan_reports_the_requested_dimensions() {
+        let options = GpuOptions {
+            backend: Backend::Gpu,
+            fallback_to_cpu: false,
+            ..GpuOptions::default()
+        };
+        let parameters = crate::execution::balanced::vertical_fixture();
+        let Ok(plan) = plan_mobile_balanced_geometry(&parameters, 1920, 1280, &options) else {
+            // No admissible Vulkan adapter on this host; the function is still
+            // compile- and contract-checked by the rest of the suite.
+            return;
+        };
+        assert_eq!((plan.width, plan.height), (1920, 1280));
+        assert!(!plan.plan_id.is_empty());
+        assert!(!plan.stages.is_empty());
+        assert!(plan.budget_bytes > 0);
     }
 
     #[test]

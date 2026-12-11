@@ -71,7 +71,7 @@ impl BalancedRecipe {
         )
     }
 
-    fn plan_with_budget(
+    pub(crate) fn plan_with_budget(
         &self,
         geometry: FrameGeometry,
         device: DeviceFacts,
