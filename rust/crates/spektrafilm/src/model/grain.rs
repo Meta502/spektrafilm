@@ -412,6 +412,64 @@ fn apply_grain_to_density_layers_streamed(
     out
 }
 
+/// Maximum effective dye-cloud Gaussian sigma in current pixels.
+///
+/// The dye-cloud sigma is the stored blur parameter times the
+/// density/particle-count relationship (`sqrt(od_particle)`), exactly as the
+/// scientific layered model uses it. Planners and tile-halo derivations must use
+/// this effective value, never the named blur parameter alone.
+pub fn max_dye_cloud_sigma_px(
+    grain: &GrainParams,
+    pixel_size_um: f64,
+    density_curves_layers: &[Vec<Vec<f64>>],
+) -> f64 {
+    if !grain.active
+        || !grain.sublayers_active
+        || !(grain.blur_dye_clouds_um.is_finite() && grain.blur_dye_clouds_um > 0.0)
+        || !(pixel_size_um.is_finite() && pixel_size_um > 0.0)
+    {
+        return 0.0;
+    }
+    let mut max_layers = [[0.0f64; 3]; 3];
+    for sl in 0..3 {
+        for ch in 0..3 {
+            let values: Vec<f64> = density_curves_layers
+                .iter()
+                .map(|row| row[ch][sl])
+                .collect();
+            max_layers[sl][ch] = nanmax(&values);
+        }
+    }
+    let mut total = [0.0f64; 3];
+    for ch in 0..3 {
+        total[ch] = (0..3).map(|sl| max_layers[sl][ch]).sum();
+    }
+    let pixel_area = pixel_size_um * pixel_size_um;
+    let mut best = 0.0f64;
+    for ch in 0..3 {
+        for sl in 0..3 {
+            let fraction = if total[ch] != 0.0 {
+                max_layers[sl][ch] / total[ch]
+            } else {
+                0.0
+            };
+            let minimum = fraction * grain.density_min[ch];
+            let maximum = max_layers[sl][ch] + minimum;
+            let particle_area = grain.particle_area_um2
+                * grain.particle_scale[ch]
+                * grain.particle_scale_layers[sl];
+            let particles = pixel_area * fraction / particle_area;
+            if particles > 0.0 && maximum > 0.0 {
+                let sigma = grain.blur_dye_clouds_um * (maximum / particles).sqrt();
+                if sigma.is_finite() && sigma > best {
+                    best = sigma;
+                }
+            }
+        }
+    }
+    best
+}
+
 pub fn apply_grain(
     density_cmy: &RgbImage,
     pixel_size_um: f64,
@@ -477,4 +535,57 @@ pub fn apply_grain(
         use_fast_stats,
         rng_seed,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layered_curves(value: f64) -> Vec<Vec<Vec<f64>>> {
+        vec![vec![vec![value; 3]; 3]; 4]
+    }
+
+    #[test]
+    fn dye_cloud_support_uses_the_effective_density_relationship() {
+        let grain = GrainParams {
+            active: true,
+            sublayers_active: true,
+            blur_dye_clouds_um: 1.0,
+            micro_structure: [0.0, 0.0],
+            ..GrainParams::default()
+        };
+        let curves = layered_curves(2.0);
+        let fine = max_dye_cloud_sigma_px(&grain, 1.0, &curves);
+        let coarse = max_dye_cloud_sigma_px(&grain, 8.0, &curves);
+        // At fine pitch each pixel holds fewer particles, so the effective
+        // dye-cloud sigma exceeds the named blur parameter.
+        assert!(
+            fine > 1.0,
+            "effective sigma {fine} should exceed the named 1.0"
+        );
+        assert!(fine > coarse);
+        // od_particle is inversely proportional to pixel area, so the effective
+        // sigma scales as 1 / pixel_size.
+        assert!(
+            (coarse / fine - 0.125).abs() < 0.02,
+            "1/pixel-size scaling: fine={fine}, coarse={coarse}"
+        );
+    }
+
+    #[test]
+    fn dye_cloud_support_is_zero_without_the_layered_model() {
+        let mut grain = GrainParams {
+            active: true,
+            sublayers_active: true,
+            blur_dye_clouds_um: 1.0,
+            ..GrainParams::default()
+        };
+        let curves = layered_curves(2.0);
+        assert_eq!(max_dye_cloud_sigma_px(&grain, 1.0, &curves) > 0.0, true);
+        grain.blur_dye_clouds_um = 0.0;
+        assert_eq!(max_dye_cloud_sigma_px(&grain, 1.0, &curves), 0.0);
+        grain.blur_dye_clouds_um = 1.0;
+        grain.sublayers_active = false;
+        assert_eq!(max_dye_cloud_sigma_px(&grain, 1.0, &curves), 0.0);
+    }
 }

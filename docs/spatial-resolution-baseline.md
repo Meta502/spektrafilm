@@ -160,4 +160,17 @@ identical and left untouched. Rust and Balanced GPU conformance share the same
 canonical scale helper and the lens/scanner differential test now exercises
 meaningful post-scale sigmas on both sides of the old 3-px boundary.
 
+## Post-change result (ticket #60)
+
+Layered Grain post-blur uses the same canonical-2048 conversion as the
+single-layer path. The dye-cloud sigma keeps the existing scientific
+density/particle relationship (`blur * sqrt(od_particle)`) rather than being
+simplified to micrometres divided by pitch; the resulting support is physically
+constant across sampling densities. The Balanced planner already derived
+`dye_sigmas` from that relationship, and the tiled Reference now uses the shared
+`max_dye_cloud_sigma_px` helper instead of the named blur parameter for its
+halo. Microstructure is intentionally untouched and remains distinguishable
+(its physical-band revision is ticket #61).
+
+
 

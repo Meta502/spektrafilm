@@ -20,6 +20,7 @@ use rayon::prelude::*;
 use crate::error::{Error, Result};
 use crate::image::RgbImage;
 use crate::model::diffusion::diffusion_filter_halo_px;
+use crate::model::grain::max_dye_cloud_sigma_px;
 use crate::params::RuntimePhotoParams;
 use crate::runtime::params_builder::digest_params;
 use crate::runtime::process::Simulator;
@@ -517,9 +518,10 @@ fn auto_halo(
     }
     let grain = &params.film_render.grain;
     if grain.active {
+        let dye_sigma = max_dye_cloud_sigma_px(grain, px, &params.film.data.density_curves_layers);
         halo = halo
             .max(7.0 * grain.blur)
-            .max(7.0 * grain.blur_dye_clouds_um)
+            .max(7.0 * dye_sigma)
             .max(7.0 * grain.micro_structure[0] / px)
             .max(7.0 * grain.micro_structure[1] * 0.001 / px);
     }
