@@ -42,7 +42,7 @@ flowchart TD
         direction TB
         DC --> QDIFF{"diffusion_size_um > 0?"}
         QDIFF -->|"no"| DF
-        QDIFF -->|"yes"| DG["dir_gaussian<br/>finite support<br/>FIR below sigma 3, IIR at or above 3"]
+        QDIFF -->|"yes"| DG["dir_gaussian<br/>finite support<br/>one continuous area-integrated Gaussian (4.5σ support)"]
         DG --> QTAIL{"diffusion_tail_um > 0?"}
         QTAIL -->|"yes"| DT["dir_tail<br/>finite support<br/>three fitted Gaussians, accumulated"]
         QTAIL -->|"no"| DF
@@ -135,7 +135,7 @@ flowchart TD
     D["Post-DIR film density"] --> LOOP["For each channel 0..3 and layer 0..2"]
     LOOP --> GEN["Generate<br/>layer curve plus min/max<br/>Poisson-thinning particle density"]
     GEN --> DYE{"blur_dye_clouds_um > 0?"}
-    DYE -->|"yes"| DFILT["FIR/IIR Gaussian<br/>sigma = blur_dye_clouds_um times sqrt(max / particles)"]
+    DYE -->|"yes"| DFILT["Area-integrated Gaussian<br/>sigma = blur_dye_clouds_um times sqrt(max / particles)"]
     DYE -->|"no"| ACC
     DFILT --> ACC["Accumulate into the upload-buffer plane"]
     ACC --> MORE{"more layers?"}

@@ -3,6 +3,9 @@
 use crate::image::RgbImage;
 use rayon::prelude::*;
 
+/// Fixed support/error budget for the continuous Gaussian response.
+pub const GAUSSIAN_SUPPORT_TRUNCATE: f64 = 4.5;
+
 fn reflect(i: isize, n: usize) -> usize {
     let n_i = n as isize;
     if i >= 0 && i < n_i {
@@ -26,13 +29,20 @@ fn reflect(i: isize, n: usize) -> usize {
 }
 
 fn gaussian_kernel_1d(sigma: f64, truncate: f64) -> (Vec<f64>, usize) {
+    // Area-integrated 1-D Gaussian: each tap is the integral of the continuous
+    // Gaussian over the pixel footprint, Phi((i+0.5)/sigma) - Phi((i-0.5)/sigma).
+    // The kernel is unit-sum over a fixed support; the omitted 2-D tail at
+    // truncate=4.5 is ~4e-5 and is a declared fixed error budget.
     let radius = (truncate * sigma + 0.5) as usize;
     let size = 2 * radius + 1;
+    let inv = 1.0 / (sigma * std::f64::consts::SQRT_2);
     let mut kernel = vec![0.0; size];
     let mut total = 0.0;
     for i in 0..size {
         let x = i as f64 - radius as f64;
-        let v = (-0.5 * (x / sigma).powi(2)).exp();
+        let hi = 0.5 * (1.0 + libm::erf((x + 0.5) * inv));
+        let lo = 0.5 * (1.0 + libm::erf((x - 0.5) * inv));
+        let v = hi - lo;
         kernel[i] = v;
         total += v;
     }
@@ -71,121 +81,19 @@ fn fir_2d(image: &[f64], width: usize, height: usize, kernel: &[f64], radius: us
     out
 }
 
-fn yvv_coeffs(sigma: f64) -> (f64, f64, f64, f64) {
-    let q = if sigma >= 2.5 {
-        0.98711 * sigma - 0.96330
-    } else {
-        3.97156 - 4.14554 * (1.0 - 0.26891 * sigma).sqrt()
-    };
-    let q2 = q * q;
-    let q3 = q2 * q;
-    let b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3;
-    let b1 = 2.44413 * q + 2.85619 * q2 + 1.26661 * q3;
-    let b2 = -(1.4281 * q2 + 1.26661 * q3);
-    let b3 = 0.422205 * q3;
-    let bb = 1.0 - (b1 + b2 + b3) / b0;
-    (bb, b1 / b0, b2 / b0, b3 / b0)
+/// Build the shared area-integrated 1-D Gaussian kernel (reflect boundaries).
+///
+/// Exposed so the GPU Balanced planner uses exactly the same physical taps as
+/// the scalar Reference instead of a point-sampled or recursive approximation.
+pub fn gaussian_kernel_area(sigma: f64, truncate: f64) -> (Vec<f64>, usize) {
+    gaussian_kernel_1d(sigma, truncate)
 }
 
-fn iir_horizontal(
-    image: &[f64],
-    width: usize,
-    _height: usize,
-    c: (f64, f64, f64, f64),
-) -> Vec<f64> {
-    let (b, b1, b2, b3) = c;
-    let mut out = vec![0.0; image.len()];
-    out.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-        let base = y * width;
-        let x0 = image[base];
-        let (mut w1, mut w2, mut w3) = (x0, x0, x0);
-        for x in 0..width {
-            let w = b * image[base + x] + b1 * w1 + b2 * w2 + b3 * w3;
-            row[x] = w;
-            w3 = w2;
-            w2 = w1;
-            w1 = w;
-        }
-        let xn = row[width - 1];
-        let (mut y1, mut y2, mut y3) = (xn, xn, xn);
-        for x in (0..width).rev() {
-            let y = b * row[x] + b1 * y1 + b2 * y2 + b3 * y3;
-            row[x] = y;
-            y3 = y2;
-            y2 = y1;
-            y1 = y;
-        }
-    });
-    out
-}
-
-/// A raw pointer that lets rayon workers write disjoint columns of the same
-/// output buffer.  Each worker owns exactly one `x` column, so the writes
-/// never alias.
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f64);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
-
-fn iir_vertical(image: &[f64], width: usize, height: usize, c: (f64, f64, f64, f64)) -> Vec<f64> {
-    let (b, b1, b2, b3) = c;
-    let mut out = vec![0.0; image.len()];
-    let out_ptr = SendPtr(out.as_mut_ptr());
-    // Process adjacent columns together so each thread reads and writes
-    // contiguous cache lines while still stepping down the image in order.
-    const X_BLOCK: usize = 32;
-    let blocks: Vec<usize> = (0..width).step_by(X_BLOCK).collect();
-    blocks.into_par_iter().for_each(|x0| {
-        let x1 = (x0 + X_BLOCK).min(width);
-        let n = x1 - x0;
-        let ptr = out_ptr;
-        let mut s1 = vec![0.0; n];
-        let mut s2 = vec![0.0; n];
-        let mut s3 = vec![0.0; n];
-        for i in 0..n {
-            let v = image[x0 + i];
-            s1[i] = v;
-            s2[i] = v;
-            s3[i] = v;
-        }
-        for y in 0..height {
-            let base = y * width + x0;
-            for i in 0..n {
-                let x = base + i;
-                let w = b * image[x] + b1 * s1[i] + b2 * s2[i] + b3 * s3[i];
-                unsafe {
-                    *ptr.0.add(x) = w;
-                }
-                s3[i] = s2[i];
-                s2[i] = s1[i];
-                s1[i] = w;
-            }
-        }
-        let last = (height - 1) * width + x0;
-        for i in 0..n {
-            let v = unsafe { *ptr.0.add(last + i) };
-            s1[i] = v;
-            s2[i] = v;
-            s3[i] = v;
-        }
-        for y in (0..height).rev() {
-            let base = y * width + x0;
-            for i in 0..n {
-                let x = base + i;
-                let current = unsafe { *ptr.0.add(x) };
-                let v = b * current + b1 * s1[i] + b2 * s2[i] + b3 * s3[i];
-                unsafe {
-                    *ptr.0.add(x) = v;
-                }
-                s3[i] = s2[i];
-                s2[i] = s1[i];
-                s1[i] = v;
-            }
-        }
-    });
-    out
-}
-
+/// One continuous Gaussian response with reflect boundaries.
+///
+/// `truncate` is a minimum support in sigma units, clamped up to the shared
+/// 4.5-sigma budget. There is no pixel-domain FIR/IIR switch: the old recursive
+/// branch changed the physical response and used sample-replication edges.
 pub fn gaussian_filter_channel(
     image: &[f64],
     width: usize,
@@ -196,12 +104,8 @@ pub fn gaussian_filter_channel(
     if sigma <= 0.0 {
         return image.to_vec();
     }
-    if sigma >= 3.0 {
-        let c = yvv_coeffs(sigma);
-        let tmp = iir_horizontal(image, width, height, c);
-        return iir_vertical(&tmp, width, height, c);
-    }
-    let (kernel, radius) = gaussian_kernel_1d(sigma, truncate);
+    let support = truncate.max(GAUSSIAN_SUPPORT_TRUNCATE);
+    let (kernel, radius) = gaussian_kernel_1d(sigma, support);
     fir_2d(image, width, height, &kernel, radius)
 }
 

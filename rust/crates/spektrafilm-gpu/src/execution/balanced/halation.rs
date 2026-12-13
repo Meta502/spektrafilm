@@ -53,47 +53,11 @@ impl AxisFit {
     }
 }
 
-fn yvv_half_response(sigma: f64, radius: usize) -> Vec<f64> {
-    let q = if sigma >= 2.5 {
-        0.98711 * sigma - 0.96330
-    } else {
-        3.97156 - 4.14554 * (1.0 - 0.26891 * sigma).sqrt()
-    };
-    let q2 = q * q;
-    let q3 = q2 * q;
-    let b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3;
-    let b1 = (2.44413 * q + 2.85619 * q2 + 1.26661 * q3) / b0;
-    let b2 = -(1.4281 * q2 + 1.26661 * q3) / b0;
-    let b3 = 0.422205 * q3 / b0;
-    let b = 1.0 - (b1 + b2 + b3);
-    let context = (12.0 * sigma).ceil() as usize;
-    let center = context;
-    let size = 2 * context + 1;
-    let mut forward = vec![0.0f64; size];
-    let (mut w1, mut w2, mut w3) = (0.0, 0.0, 0.0);
-    for (index, value) in forward.iter_mut().enumerate() {
-        let input = if index == center { 1.0 } else { 0.0 };
-        let filtered = b * input + b1 * w1 + b2 * w2 + b3 * w3;
-        *value = filtered;
-        w3 = w2;
-        w2 = w1;
-        w1 = filtered;
-    }
-    let mut response = vec![0.0f64; size];
-    let (mut y1, mut y2, mut y3) = (0.0, 0.0, 0.0);
-    for index in (0..size).rev() {
-        let value = b * forward[index] + b1 * y1 + b2 * y2 + b3 * y3;
-        response[index] = value;
-        y3 = y2;
-        y2 = y1;
-        y1 = value;
-    }
-    (0..=radius)
-        .map(|offset| response[center + offset])
-        .collect()
-}
-
 fn gaussian(sigma: f64) -> Result<Vec<(f64, usize)>> {
+    use spektrafilm::util::fast_gaussian_filter::{
+        gaussian_kernel_area, GAUSSIAN_SUPPORT_TRUNCATE,
+    };
+
     require(
         sigma.is_finite() && sigma >= 0.0,
         "halation Gaussian sigmas must be finite and nonnegative",
@@ -101,26 +65,16 @@ fn gaussian(sigma: f64) -> Result<Vec<(f64, usize)>> {
     if sigma == 0.0 {
         return Ok(vec![(1.0, 0); MAX_RADIUS + 1]);
     }
-    let radius = (3.0 * sigma + 0.5) as usize;
+    // One continuous area-integrated Gaussian, shared with the scalar
+    // Reference: no FIR/YVV switch and a fixed 4.5-sigma support.
+    let (kernel, radius) = gaussian_kernel_area(sigma, GAUSSIAN_SUPPORT_TRUNCATE);
     require(
         radius <= MAX_RADIUS,
-        "halation three-sigma support exceeds the 128-pixel fitted envelope",
+        "halation 4.5-sigma support exceeds the 128-pixel fitted envelope",
     )?;
     let mut result = vec![(0.0, 0); MAX_RADIUS + 1];
-    if radius == 0 {
-        result[0] = (1.0, 0);
-        return Ok(result);
-    }
-    let half = if sigma >= 3.0 {
-        yvv_half_response(sigma, radius)
-    } else {
-        (0..=radius)
-            .map(|offset| (-0.5 * (offset as f64 / sigma).powi(2)).exp())
-            .collect()
-    };
-    let total = half[0] + 2.0 * half[1..].iter().sum::<f64>();
     for offset in 0..=radius {
-        result[offset] = (half[offset] / total, offset);
+        result[offset] = (kernel[radius + offset], offset);
     }
     Ok(result)
 }

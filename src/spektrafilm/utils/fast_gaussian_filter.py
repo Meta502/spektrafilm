@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 from numba import njit, prange
 
@@ -8,13 +10,24 @@ from numba import njit, prange
 
 @njit(cache=True)
 def _gaussian_kernel_1d(sigma, truncate):
+    """Area-integrated 1-D Gaussian kernel with reflect-safe support.
+
+    Each tap is the integral of the continuous Gaussian over the pixel's
+    physical footprint, ``Phi((i+0.5)/sigma) - Phi((i-0.5)/sigma)``, rather than
+    a point sample at the pixel centre. The kernel is unit-sum over a fixed
+    ``truncate * sigma`` support; the omitted 2-D tail for ``truncate = 5`` is
+    ~3.7e-6 and is a declared fixed error budget, not renormalised per grid.
+    """
     radius = int(truncate * sigma + 0.5)
     size = 2 * radius + 1
     kernel = np.empty(size, dtype=np.float64)
+    inv = 1.0 / (sigma * math.sqrt(2.0))
     total = 0.0
     for i in range(size):
         x = i - radius
-        val = np.exp(-0.5 * (x / sigma) ** 2)
+        hi = 0.5 * (1.0 + math.erf((x + 0.5) * inv))
+        lo = 0.5 * (1.0 + math.erf((x - 0.5) * inv))
+        val = hi - lo
         kernel[i] = val
         total += val
     for i in range(size):
@@ -111,130 +124,57 @@ def _gaussian_filter_2d_small(image, sigma, truncate):
 
 
 # ---------------------------------------------------------------------------
-# Large-sigma path: Young & van Vliet 2002 IIR Gaussian
+# Large-sigma path: FFT Gaussian with reflect padding
 #
-# Recursive 3rd-order IIR with forward + backward sweep. Cost is O(1) per
-# pixel regardless of sigma — for sigma=20 this replaces a 121-tap FIR
-# with ~10 multiply-adds per pixel. Edge handling is sample-replication;
-# max error vs the analytic Gaussian is around 1e-3.
+# The continuous Gaussian transfer function is applied in the frequency
+# domain, so the response is the same continuous physical Gaussian as the
+# area-integrated FIR path. Cost is O(N log N) and independent of sigma.
+# Reflect padding gives the same boundary semantics as the FIR path; the
+# algorithm switch at sigma=3 is therefore an internal performance decision
+# and no longer changes the photographic response.
 # ---------------------------------------------------------------------------
 
-def _yvv_coeffs(sigma):
-    if sigma >= 2.5:
-        q = 0.98711 * sigma - 0.96330
-    else:
-        q = 3.97156 - 4.14554 * np.sqrt(1.0 - 0.26891 * sigma)
-    q2 = q * q
-    q3 = q2 * q
-    b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3
-    b1 = 2.44413 * q + 2.85619 * q2 + 1.26661 * q3
-    b2 = -(1.4281 * q2 + 1.26661 * q3)
-    b3 = 0.422205 * q3
-    B = 1.0 - (b1 + b2 + b3) / b0
-    return B, b1 / b0, b2 / b0, b3 / b0
+_LARGE_SIGMA_TRUNCATE = 4.5
 
 
-@njit(parallel=True, cache=True, fastmath=True)
-def _iir_horizontal(image, output, B, B1, B2, B3):
-    n, m = image.shape
-    for i in prange(n):
-        x0 = image[i, 0]
-        w1 = x0
-        w2 = x0
-        w3 = x0
-        for j in range(m):
-            w = B * image[i, j] + B1 * w1 + B2 * w2 + B3 * w3
-            output[i, j] = w
-            w3 = w2
-            w2 = w1
-            w1 = w
-        xn = output[i, m - 1]
-        y1 = xn
-        y2 = xn
-        y3 = xn
-        for j in range(m - 1, -1, -1):
-            y = B * output[i, j] + B1 * y1 + B2 * y2 + B3 * y3
-            output[i, j] = y
-            y3 = y2
-            y2 = y1
-            y1 = y
-
-
-_IIR_COL_CHUNK = 32
-
-
-@njit(parallel=True, cache=True, fastmath=True)
-def _iir_vertical(image, output, B, B1, B2, B3):
-    # Process columns in chunks: state vectors carry the per-column
-    # recurrence while the inner k-loop iterates contiguously across the
-    # chunk so reads/writes touch adjacent memory each row.
-    n, m = image.shape
-    chunk = _IIR_COL_CHUNK
-    n_chunks = (m + chunk - 1) // chunk
-    for c in prange(n_chunks):
-        j0 = c * chunk
-        j1 = min(j0 + chunk, m)
-        cs = j1 - j0
-        s1 = np.empty(cs, dtype=np.float64)
-        s2 = np.empty(cs, dtype=np.float64)
-        s3 = np.empty(cs, dtype=np.float64)
-        for k in range(cs):
-            x0 = image[0, j0 + k]
-            s1[k] = x0
-            s2[k] = x0
-            s3[k] = x0
-        for i in range(n):
-            for k in range(cs):
-                x = image[i, j0 + k]
-                w = B * x + B1 * s1[k] + B2 * s2[k] + B3 * s3[k]
-                output[i, j0 + k] = w
-                s3[k] = s2[k]
-                s2[k] = s1[k]
-                s1[k] = w
-        for k in range(cs):
-            xn = output[n - 1, j0 + k]
-            s1[k] = xn
-            s2[k] = xn
-            s3[k] = xn
-        for i in range(n - 1, -1, -1):
-            for k in range(cs):
-                x = output[i, j0 + k]
-                y = B * x + B1 * s1[k] + B2 * s2[k] + B3 * s3[k]
-                output[i, j0 + k] = y
-                s3[k] = s2[k]
-                s2[k] = s1[k]
-                s1[k] = y
-
-
-def _gaussian_filter_2d_large(image, sigma):
+def _gaussian_filter_2d_large(image, sigma, truncate=_LARGE_SIGMA_TRUNCATE):
     if sigma <= 0.0:
         return image.copy()
-    if sigma < 0.5:
-        # IIR coefficients are unstable below 0.5 — fall back to direct FIR.
-        return _gaussian_filter_2d_small(image, sigma, 3.0)
-    B, B1, B2, B3 = _yvv_coeffs(float(sigma))
-    tmp = np.empty_like(image)
-    output = np.empty_like(image)
-    _iir_horizontal(image, tmp, B, B1, B2, B3)
-    _iir_vertical(tmp, output, B, B1, B2, B3)
-    return output
+    radius = int(np.ceil(truncate * float(sigma)))
+    if radius <= 0:
+        return image.copy()
+    padded = np.pad(image, radius, mode="reflect")
+    fy = np.fft.fftfreq(padded.shape[0])
+    fx = np.fft.fftfreq(padded.shape[1])
+    transfer = np.exp(
+        -2.0 * np.pi**2 * float(sigma) ** 2 * (fy[:, None] ** 2 + fx[None, :] ** 2)
+    )
+    output = np.fft.ifft2(np.fft.fft2(padded) * transfer).real
+    return output[radius:-radius, radius:-radius]
 
 
 # ---------------------------------------------------------------------------
 # Dispatch + public API
 # ---------------------------------------------------------------------------
 
-# At sigma ~3 the FIR (~38 ops/pixel) and IIR (~40 ops/pixel) cross over.
-# Above this, IIR is asymptotically free w.r.t. sigma; below, FIR wins on
-# its tighter inner loop.
+# One continuous Gaussian response. The small-sigma fused FIR and the
+# large-sigma FFT path both approximate the same area-integrated continuous
+# Gaussian with reflect boundaries and a fixed support/error budget, so the
+# algorithm switch is a performance decision that does not change the
+# photographic response at a pixel-domain threshold.
 SMALL_SIGMA_MAX = 3.0
+GAUSSIAN_SUPPORT_TRUNCATE = 4.5
 
 
 def _dispatch_2d(image, sigma, truncate):
     s = float(sigma)
-    if s >= SMALL_SIGMA_MAX:
-        return _gaussian_filter_2d_large(image, s)
-    return _gaussian_filter_2d_small(image, s, truncate)
+    support = max(float(truncate), GAUSSIAN_SUPPORT_TRUNCATE)
+    # Tiny images cannot be reflect-padded by more than their extent, so the
+    # direct reflect FIR path owns them. Both paths are the same response.
+    radius = int(np.ceil(support * s))
+    if s >= SMALL_SIGMA_MAX and min(image.shape) > 2 * radius:
+        return _gaussian_filter_2d_large(image, s, support)
+    return _gaussian_filter_2d_small(image, s, support)
 
 
 def _apply_per_channel(image, sigma, truncate, filter_2d):
@@ -264,30 +204,33 @@ def _apply_per_channel(image, sigma, truncate, filter_2d):
 def fast_gaussian_filter(image, sigma, truncate=3.0):
     """Per-channel 2D Gaussian filter (mode='reflect').
 
-    Auto-dispatches by sigma: small-sigma fused FIR for sigma < 3, recursive
-    IIR (Young-van Vliet) for sigma >= 3. Pass truncate=4.0 for the
-    SciPy-equivalent FIR kernel width on the small-sigma path.
+    One continuous response: an area-integrated fused FIR for sigma < 3 and an
+    FFT Gaussian for sigma >= 3. Both approximate the same continuous physical
+    Gaussian with reflect boundaries and a fixed support budget, so the switch
+    is a performance decision, not a photographic threshold. ``truncate`` is a
+    minimum support in sigma units (clamped up to ``GAUSSIAN_SUPPORT_TRUNCATE``).
     """
     return _apply_per_channel(image, sigma, truncate, _dispatch_2d)
 
 
 def fast_gaussian_filter_small(image, sigma, truncate=3.0):
-    """Direct fused FIR — fastest path when sigma is bounded to ~a few pixels.
+    """Direct area-integrated fused FIR — fastest path for a few-pixel sigma.
 
-    Use for unsharp-mask radii or any blur with sigma roughly <= 3 px.
-    Single fused tile pass: half the memory traffic of the unfused
-    separable version. Quality matches a SciPy FIR Gaussian at the same
-    truncate to within fastmath rounding.
+    Use for unsharp-mask radii or any blur with sigma roughly <= 3 px. Single
+    fused tile pass. The kernel is area-integrated over each pixel footprint so
+    small sigmas approach identity continuously rather than through a subpixel
+    activation gate.
     """
     return _apply_per_channel(image, sigma, truncate, _gaussian_filter_2d_small)
 
 
 def fast_gaussian_filter_large(image, sigma):
-    """IIR (Young-van Vliet) Gaussian — fastest path for large sigma.
+    """FFT Gaussian with reflect padding — fastest path for large sigma.
 
-    Use for halation-style blurs or any sigma >= ~3 px. Cost is O(1) per
-    pixel regardless of sigma. Max error vs analytic Gaussian ~1e-3, with
-    minor edge approximation from sample-replication boundary handling.
+    Use for halation-style blurs or any sigma >= ~3 px. Cost is O(N log N) and
+    independent of sigma. The continuous Gaussian transfer function is applied
+    in the frequency domain, so the response matches the FIR path and the
+    boundary handling is reflect, not sample replication.
     """
     return _apply_per_channel(image, sigma, 0.0, lambda img, s, _t: _gaussian_filter_2d_large(img, s))
 

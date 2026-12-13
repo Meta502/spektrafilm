@@ -1,22 +1,20 @@
 //! Device-only differential tests for the literal reference spatial filters.
 //!
-//! Small sigmas use normalized FIR taps in vertical-then-horizontal order;
-//! large sigmas use Young-van Vliet forward/backward recurrences in
-//! horizontal-then-vertical order, using the reference's standard `truncate=3`.
-//! A setup dispatch creates all coefficients. Filtering and the three-component
-//! exponential mixture each finish in one
-//! `ComputeGraph`, with only the final image read back.
+//! One continuous area-integrated FIR response is used at every sigma:
+//! normalized reflect taps in vertical-then-horizontal order at a fixed
+//! 4.5-sigma support. The former Young-van Vliet large-sigma branch is no longer
+//! selected, so the photographic response does not switch at a pixel threshold.
+//! A setup dispatch builds all coefficients. Filtering and the three-component
+//! exponential mixture each finish in one `ComputeGraph`, with only the final
+//! image read back.
 //!
-//! Each recursive row/column is intentionally serial within one invocation.
-//! This is a correctness baseline, not a claim that dependent workgroup-wide
-//! recurrences are fast. No production filtering API or effects approximation
-//! is replaced here.
+//! No production filtering API or effects approximation is replaced here.
 
 use super::*;
 use spektrafilm::util::fast_gaussian_filter::{fast_exponential_filter, fast_gaussian_filter};
 
 const FILTER_SHADER: &str = include_str!("filters.wgsl");
-const FILTER_COEFFICIENT_BYTES: u64 = 320;
+const FILTER_COEFFICIENT_BYTES: u64 = 4096;
 const FILTER_TOLERANCE: f64 = 2e-4;
 
 const OP_SETUP: u32 = 0;
@@ -138,9 +136,6 @@ impl FilterJob<'_> {
             (OP_SETUP, (3, 1)),
             (OP_FIR_VERTICAL, (self.image.width, self.image.height)),
             (OP_FIR_HORIZONTAL, (self.image.width, self.image.height)),
-            // These two launches have one active invocation per row/column.
-            (OP_IIR_HORIZONTAL, (1, self.image.height)),
-            (OP_IIR_VERTICAL, (self.image.width, 1)),
         ] {
             self.dispatch(graph, operation, component, dispatch_size);
         }
@@ -172,8 +167,8 @@ fn gpu_gaussian(
     truncate: f64,
 ) -> Vec<f32> {
     assert_eq!(
-        truncate, 3.0,
-        "the reference FIR table is sized for truncate=3"
+        truncate, 4.5,
+        "the reference FIR table uses the shared 4.5-sigma support"
     );
     let buffers = FilterBuffers::new(context, image);
     let job = FilterJob {
@@ -184,11 +179,11 @@ fn gpu_gaussian(
         sigma,
         truncate,
     };
-    let mut graph = ComputeGraph::new(context, 5).unwrap();
+    let mut graph = ComputeGraph::new(context, 3).unwrap();
     // Component 3 selects ratio=1. Component 0..3 are reserved for the
     // exponential mixture, whose amplitudes and widths remain in WGSL.
     job.enqueue_gaussian(&mut graph, 3);
-    finish_final_image(graph, &buffers.destination, image.data.len(), 5)
+    finish_final_image(graph, &buffers.destination, image.data.len(), 3)
 }
 
 fn gpu_exponential(
@@ -199,8 +194,8 @@ fn gpu_exponential(
     truncate: f64,
 ) -> Vec<f32> {
     assert_eq!(
-        truncate, 3.0,
-        "the reference FIR table is sized for truncate=3"
+        truncate, 4.5,
+        "the reference FIR table uses the shared 4.5-sigma support"
     );
     let buffers = FilterBuffers::new(context, image);
     let job = FilterJob {
@@ -211,7 +206,7 @@ fn gpu_exponential(
         sigma: decay,
         truncate,
     };
-    let mut graph = ComputeGraph::new(context, 18).unwrap();
+    let mut graph = ComputeGraph::new(context, 12).unwrap();
     for component in 0..3 {
         job.enqueue_gaussian(&mut graph, component);
         job.dispatch(
@@ -221,7 +216,7 @@ fn gpu_exponential(
             (image.width, image.height),
         );
     }
-    finish_final_image(graph, &buffers.accumulator, image.data.len(), 18)
+    finish_final_image(graph, &buffers.accumulator, image.data.len(), 12)
 }
 
 fn assert_filter_close(label: &str, actual: &[f32], expected: &[f64]) {
@@ -255,8 +250,8 @@ fn check_gaussian(
     image: &RgbImage,
     sigma: [f64; 3],
 ) {
-    let expected = fast_gaussian_filter(image, sigma, 3.0);
-    let actual = gpu_gaussian(context, kernel, image, sigma, 3.0);
+    let expected = fast_gaussian_filter(image, sigma, 4.5);
+    let actual = gpu_gaussian(context, kernel, image, sigma, 4.5);
     assert_filter_close(label, &actual, &expected.data);
 }
 
@@ -335,7 +330,7 @@ fn fir_impulses_edges_flat_fields_and_odd_rgb_match_reference() {
 }
 
 #[test]
-fn iir_and_tiny_repeated_reflection_match_reference() {
+fn large_sigma_and_tiny_repeated_reflection_match_reference() {
     let Some(context) = GpuContext::new() else {
         eprintln!("no Vulkan 1.1 compute adapter; skipping IIR/tiny reference test");
         return;
@@ -413,8 +408,8 @@ fn three_gaussian_exponential_mixture_matches_reference_in_one_graph() {
         ),
         ("tiny exponential", synthetic_rgb(2, 3), [1.0, 3.0, 8.0]),
     ] {
-        let expected = fast_exponential_filter(&image, decay, 3, 3.0);
-        let actual = gpu_exponential(&context, &kernel, &image, decay, 3.0);
+        let expected = fast_exponential_filter(&image, decay, 3, 4.5);
+        let actual = gpu_exponential(&context, &kernel, &image, decay, 4.5);
         assert_filter_close(label, &actual, &expected.data);
     }
 }

@@ -2,6 +2,7 @@
 
 use spektrafilm::error::Result;
 use spektrafilm::params::RuntimePhotoParams;
+use spektrafilm::util::fast_gaussian_filter::{gaussian_kernel_area, GAUSSIAN_SUPPORT_TRUNCATE};
 
 use super::require;
 
@@ -12,7 +13,9 @@ pub(super) const IIR_VERTICAL: u32 = 3;
 pub(super) const IIR_VERTICAL_ACCUMULATE: u32 = 6;
 pub(super) const FIR_HORIZONTAL_ACCUMULATE: u32 = 7;
 
-/// One deterministic filter plan. `taps` is empty for the IIR branch.
+/// One deterministic filter plan. The recursive branch is never selected: every
+/// filter uses the same area-integrated kernel as the scalar Reference so the
+/// physical response cannot change at a pixel-domain threshold.
 #[derive(Clone, Debug)]
 pub(super) struct FilterSpec {
     pub sigma: f32,
@@ -30,46 +33,41 @@ impl FilterSpec {
         if sigma <= 0.0 {
             return Ok(None);
         }
-        if sigma >= 3.0 {
-            return Ok(Some(Self {
-                sigma: sigma as f32,
-                radius: 0,
-                taps: Vec::new(),
-                iir: true,
-            }));
-        }
-        // Same radius and normalized reflect kernel as the scalar
-        // `gaussian_kernel_1d` and reference/filters.wgsl.
-        let radius = (3.0 * sigma + 0.5) as u32;
-        let mut taps = Vec::with_capacity(2 * radius as usize + 1);
-        let mut total = 0.0f64;
-        for tap in 0..=2 * radius {
-            let x = tap as f64 - radius as f64;
-            let scaled = x / sigma;
-            let weight = (-0.5 * scaled * scaled).exp();
-            taps.push(weight);
-            total += weight;
-        }
-        for tap in &mut taps {
-            *tap /= total;
-        }
+        let (kernel, radius) = gaussian_kernel_area(sigma, GAUSSIAN_SUPPORT_TRUNCATE);
         Ok(Some(Self {
             sigma: sigma as f32,
-            radius,
-            taps: taps.into_iter().map(|value| value as f32).collect(),
+            radius: radius as u32,
+            taps: kernel.into_iter().map(|value| value as f32).collect(),
             iir: false,
         }))
     }
 
     pub(super) fn halo(&self) -> u32 {
         if self.iir {
-            // IIR support is unbounded; this is a conservative scheduling halo
-            // only. The stage reuses the already-reserved input buffer, so it
-            // does not add tiled scratch to the certificate.
+            // Recursive support is unbounded; conservative scheduling halo only.
             (7.0 * (self.sigma as f64)).ceil() as u32
         } else {
             self.radius
         }
+    }
+
+    /// Legacy recursive plan retained only for Print glare, whose canonical
+    /// per-pixel conversion and physical-band revision is ticket #62. Every
+    /// other shared filter uses [`FilterSpec::new`] (one continuous FIR).
+    pub(super) fn legacy_iir(sigma: f64) -> Result<Option<Self>> {
+        require(
+            sigma.is_finite() && sigma >= 0.0,
+            "spatial filter sigma must be finite and non-negative",
+        )?;
+        if sigma <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            sigma: sigma as f32,
+            radius: 0,
+            taps: Vec::new(),
+            iir: true,
+        }))
     }
 }
 
@@ -131,5 +129,5 @@ pub(super) fn print_glare_iir(parameters: &RuntimePhotoParams) -> Result<Option<
     {
         return Ok(None);
     }
-    FilterSpec::new(parameters.print_render.glare.blur)
+    FilterSpec::legacy_iir(parameters.print_render.glare.blur)
 }

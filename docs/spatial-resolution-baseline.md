@@ -103,3 +103,39 @@ stale `mult_usm_amount` assertion; both were repaired in the authorised pre-work
 commit as test-only drift corrections. No other baseline-red gate was found on
 host. The GPU parallel-test SIGSEGV is recorded as an environment fact and does
 not change arithmetic or thresholds.
+
+## Post-change result (ticket #53)
+
+Ticket #53 replaced the pixel-domain FIR/IIR dispatch with one continuous
+response: an area-integrated separable Gaussian with reflect boundaries for
+small sigma, and an FFT Gaussian with reflect padding for large sigma (both
+approximate the same continuous physical Gaussian at a fixed 4.5-sigma support).
+The scalar Rust Reference and the Balanced/GPU spatial filters now share the same
+area-integrated taps. The old `sigma=3` switch is retained only as an internal
+performance choice and no longer changes output.
+
+Measured with the same fixed physical sigma of 30 µm:
+
+| pitch (µm) | sigma (px) | edge 10–90 (µm) | MTF sigma (µm) |
+| --- | --- | --- | --- |
+| 15.0 | 2.00 | 77.58 | 30.57 |
+| 12.0 | 2.50 | 78.07 | 30.52 |
+| 10.2 | 2.94 | 77.83 | 30.53 |
+| 10.0 | 3.00 | 77.53 | 30.39 |
+| 9.8 | 3.06 | 77.57 | 30.40 |
+| 8.0 | 3.75 | 77.26 | 30.48 |
+
+Spread across the old boundary: **1.0% edge width** and **0.6% MTF sigma**
+(previously ~5% and ~9%). The contract tests in
+`tests/test_lens_blur_spatial_contract.py` are now plain passing tests; the
+Balanced conformance test exercises small and large sigma against the Reference.
+
+The same foundation propagates to the Halation fit/unified reference and to the
+Print-glare small-blur kernel, which now all consume the shared area-integrated
+taps. The two affected Python↔Rust parity fixtures (`diffusion_gray`,
+`spatial_gray`) were regenerated deliberately for this intended arithmetic
+revision; the non-spatial fixtures were numerically identical and left untouched.
+
+The Microstructure per-channel-independence defect and the Print-glare
+pixel-valued blur remain open for tickets #61 and #62 respectively.
+

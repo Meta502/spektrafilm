@@ -248,27 +248,21 @@ struct PrintGlareParams {
 /// to a Young-van Vliet recurrence at 3, so revision 1 admits only the former.
 /// Coefficients are accumulated in `f32` in tap order to stay bit-comparable
 /// with the Reference setup pass.
-fn print_glare_kernel(sigma: f32) -> ([f32; 20], u32) {
-    let mut taps = [0.0f32; 20];
+fn print_glare_kernel(sigma: f32) -> (Vec<f32>, u32) {
+    use spektrafilm::util::fast_gaussian_filter::{
+        gaussian_kernel_area, GAUSSIAN_SUPPORT_TRUNCATE,
+    };
+
     // Reference treats a zero sigma as an exact identity and never builds a
     // kernel; dividing by it here would poison every tap with NaN.
     if sigma <= 0.0 {
-        taps[0] = 1.0;
-        return (taps, 0);
+        return (vec![1.0], 0);
     }
-    let radius = (3.0f64 * f64::from(sigma) + 0.5) as u32;
-    let mut total = 0.0f32;
-    for tap in 0..=2 * radius {
-        let x = tap as f32 - radius as f32;
-        let scaled = x / sigma;
-        let weight = (-0.5 * scaled * scaled).exp();
-        taps[tap as usize] = weight;
-        total += weight;
-    }
-    for tap in 0..=2 * radius {
-        taps[tap as usize] /= total;
-    }
-    (taps, radius)
+    let (kernel, radius) = gaussian_kernel_area(f64::from(sigma), GAUSSIAN_SUPPORT_TRUNCATE);
+    (
+        kernel.into_iter().map(|value| value as f32).collect(),
+        radius as u32,
+    )
 }
 
 fn print_shader() -> String {
@@ -1403,12 +1397,14 @@ impl VulkanAdapter {
             let iir =
                 super::filters::print_glare_iir(&self.recipe.parameters).map_err(shell_error)?;
             let mut glare_filter = None;
+            let mut glare_radius = 0u32;
             if let Some(spec) = &iir {
                 let (filter, bytes) = self.build_filter(spec, None)?;
                 actual += bytes;
                 glare_filter = Some(filter);
             } else {
-                let (taps, _) = print_glare_kernel(blur as f32);
+                let (taps, radius) = print_glare_kernel(blur as f32);
+                glare_radius = radius;
                 let (taps, bytes) =
                     self.host_buffer(&taps, vk::BufferUsageFlags::STORAGE_BUFFER)?;
                 actual += bytes;
@@ -1417,11 +1413,7 @@ impl VulkanAdapter {
             self.print_glare_filter = glare_filter;
             let (_, illuminant) =
                 super::layout::scan_illuminant_xyz(&self.recipe.parameters).map_err(shell_error)?;
-            let radius = if iir.is_some() {
-                0
-            } else {
-                (3.0 * blur + 0.5) as u32
-            };
+            let radius = if iir.is_some() { 0 } else { glare_radius };
             let operations: &[u32] = if iir.is_some() { &[0, 3] } else { &[0, 1, 2] };
             for operation in operations {
                 let params = PrintGlareParams {
@@ -3448,7 +3440,7 @@ mod tests {
     }
 
     #[test]
-    fn lens_blur_and_scanner_sharpening_match_reference_for_fir_and_iir() {
+    fn lens_blur_and_scanner_sharpening_match_reference_across_sigma() {
         let Some(context) = GpuContext::new().map(Arc::new) else {
             return;
         };
@@ -3477,8 +3469,8 @@ mod tests {
         isolate(&mut camera);
         camera.camera.film_format_mm = 3.5;
         for (label, blur_um) in [
-            ("camera lens blur FIR", 12.0),
-            ("camera lens blur IIR", 130.0),
+            ("camera lens blur small sigma", 12.0),
+            ("camera lens blur across the old 3 px boundary", 130.0),
         ] {
             camera.camera.lens_blur_um = blur_um;
             spatial_differential(label, context.clone(), &camera, &input, 5, 0.5, 3, 24);
@@ -3487,8 +3479,12 @@ mod tests {
         let mut scanner = super::super::vertical_fixture();
         isolate(&mut scanner);
         for (label, blur, unsharp) in [
-            ("scanner lens blur FIR", 0.8, [0.0, 0.0]),
-            ("scanner lens blur IIR", 4.0, [0.0, 0.0]),
+            ("scanner lens blur small sigma", 0.8, [0.0, 0.0]),
+            (
+                "scanner lens blur across the old 3 px boundary",
+                4.0,
+                [0.0, 0.0],
+            ),
             ("scanner unsharp", 0.0, [0.5, 0.4]),
             ("scanner blur and unsharp", 0.8, [0.5, 0.4]),
         ] {

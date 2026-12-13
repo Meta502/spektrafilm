@@ -572,7 +572,7 @@ const OP_DIFFUSION_FFT_ROWS: u32 = 1;
 const OP_DIFFUSION_FFT_COLUMNS: u32 = 2;
 const OP_DIFFUSION_MULTIPLY: u32 = 3;
 const OP_DIFFUSION_CROP: u32 = 4;
-const FILTER_COEFFICIENT_BYTES: u64 = 320;
+const FILTER_COEFFICIENT_BYTES: u64 = 4096;
 
 struct SpectralPack {
     film_sensitivity: Arc<GpuBuffer>,
@@ -3218,23 +3218,10 @@ impl UnifiedPreparedSimulation {
         sigma: [f64; 3],
         component: u32,
     ) -> Result<()> {
-        let mixture_ratio = match component {
-            0 => 0.5360f32,
-            1 => 1.5236f32,
-            2 => 2.7684f32,
-            _ => 1.0f32,
-        };
-        // Reproduce setup_channel's f32 threshold decision exactly. Only a
-        // genuinely IIR channel needs the global recurrence sweeps; FIR and
-        // zero-sigma channels are complete after the horizontal pass.
-        let needs_iir = sigma
-            .iter()
-            .any(|sigma| *sigma as f32 * mixture_ratio >= 3.0);
-        // When every channel needs IIR, both FIR passes only produce samples
-        // that the recurrence replays/overwrites. Do not execute those copies.
-        let all_iir = sigma
-            .iter()
-            .all(|sigma| *sigma as f32 * mixture_ratio >= 3.0);
+        // One continuous Gaussian: every active channel uses the area-integrated
+        // FIR table, so no channel selects the recursive branch.
+        let needs_iir = false;
+        let all_iir = false;
         let vertical_operation = if component < 3 {
             OP_FILTER_IIR_VERTICAL_ACCUMULATE
         } else {
@@ -3272,7 +3259,7 @@ impl UnifiedPreparedSimulation {
                     height: frame.height as u32,
                     operation,
                     component,
-                    sigma: [sigma[0] as f32, sigma[1] as f32, sigma[2] as f32, 3.0],
+                    sigma: [sigma[0] as f32, sigma[1] as f32, sigma[2] as f32, 4.5],
                 },
             )?;
             frame.graph.dispatch(

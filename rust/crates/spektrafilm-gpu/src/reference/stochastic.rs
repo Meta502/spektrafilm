@@ -16,7 +16,7 @@
 use super::*;
 
 const FILTER_SHADER: &str = include_str!("filters.wgsl");
-const FILTER_COEFFICIENT_BYTES: u64 = 320;
+const FILTER_COEFFICIENT_BYTES: u64 = 4096;
 
 const OP_RNG: u32 = 0;
 const OP_NORMAL: u32 = 1;
@@ -248,8 +248,6 @@ impl Harness {
             (OP_FILTER_SETUP, (3, 1)),
             (OP_FILTER_FIR_VERTICAL, (width, height)),
             (OP_FILTER_FIR_HORIZONTAL, (width, height)),
-            (OP_FILTER_IIR_HORIZONTAL, (1, height)),
-            (OP_FILTER_IIR_VERTICAL, (width, 1)),
         ] {
             let parameters = params(
                 &self.context,
@@ -259,7 +257,7 @@ impl Harness {
                     operation,
                     // Component 3 selects the exact single-Gaussian ratio.
                     component: 3,
-                    sigma: [sigma as f32; 4],
+                    sigma: [sigma as f32, sigma as f32, sigma as f32, 4.5],
                 },
             );
             graph

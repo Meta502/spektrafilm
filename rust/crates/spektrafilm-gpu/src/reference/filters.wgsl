@@ -1,8 +1,11 @@
-// Exact Young-van Vliet / normalized-FIR reference spatial filters.
+// One continuous area-integrated Gaussian reference spatial filter.
 //
-// One invocation owns a complete row or column during an IIR sweep. This is a
-// deliberately serial correctness baseline, not a parallel-scan performance
-// implementation. ComputeGraph's inter-dispatch barriers sequence every pass.
+// Every active channel uses normalized FIR taps obtained by integrating the
+// continuous Gaussian over each pixel footprint (fixed 4.5-sigma support,
+// reflect boundaries). The recursive Young-van Vliet branch is no longer
+// selected, so the former 3-px dispatch cannot change the photographic
+// response. Each FIR invocation is independent; ComputeGraph sequences the
+// vertical and horizontal passes.
 
 struct FilterParams {
     width: u32,
@@ -18,8 +21,10 @@ struct FilterCoefficients {
     sigma: vec4<f32>,
     recurrence: array<vec4<f32>, 3>,
     radii: vec4<u32>,
-    // Nineteen taps per channel are sufficient for sigma < 3 and truncate 3.
-    taps: array<f32, 57>,
+    // 193 area-integrated taps per channel cover sigma up to 21 at the shared
+    // 4.5-sigma support. The recursive branch is no longer selected, so the
+    // pixel-domain 3-px switch cannot change the photographic response.
+    taps: array<f32, 579>,
 };
 
 @group(0) @binding(0) var<uniform> params: FilterParams;
@@ -62,13 +67,26 @@ fn mixture_amplitude(component: u32) -> f32 {
     return 0.1870;
 }
 
+const TAPS_PER_CHANNEL: u32 = 193u;
+
 fn is_fir(channel: u32) -> bool {
-    let sigma = coefficients.sigma[channel];
-    return sigma > 0.0 && sigma < 3.0;
+    return coefficients.sigma[channel] > 0.0;
 }
 
-fn is_iir(channel: u32) -> bool {
-    return coefficients.sigma[channel] >= 3.0;
+fn is_iir(_channel: u32) -> bool {
+    // One continuous Gaussian: the recursive branch is never selected.
+    return false;
+}
+
+// Abramowitz & Stegun 7.1.26, |error| < 1.5e-7. Used only for the area
+// integral of the Gaussian over each pixel footprint.
+fn erf_approx(x: f32) -> f32 {
+    let sign = select(-1.0, 1.0, x >= 0.0);
+    let ax = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+        - 0.284496736) * t + 0.254829592) * t;
+    return sign * (1.0 - poly * exp(-ax * ax));
 }
 
 // scipy.ndimage mode='reflect': (d c b a | a b c d | d c b a).
@@ -107,45 +125,31 @@ fn setup_channel(channel: u32) {
     coefficients.sigma[channel] = sigma;
     coefficients.radii[channel] = 0u;
     coefficients.recurrence[channel] = vec4<f32>(0.0);
-
-    if (sigma > 0.0 && sigma < 3.0) {
-        // FilterJob rejects non-standard truncation; nineteen entries cover
-        // every radius generated here for sigma < 3 and truncate = 3.
-        let radius = u32(params.sigma.w * sigma + 0.5);
-        coefficients.radii[channel] = radius;
-        var total = 0.0;
-        for (var tap = 0u; tap <= 2u * radius; tap += 1u) {
-            let x = f32(tap) - f32(radius);
-            let scaled = x / sigma;
-            let weight = exp(-0.5 * scaled * scaled);
-            coefficients.taps[channel * 19u + tap] = weight;
-            total += weight;
-        }
-        for (var tap = 0u; tap < 19u; tap += 1u) {
-            if (tap <= 2u * radius) {
-                coefficients.taps[channel * 19u + tap] /= total;
-            } else {
-                coefficients.taps[channel * 19u + tap] = 0.0;
-            }
-        }
+    let base = channel * TAPS_PER_CHANNEL;
+    for (var tap = 0u; tap < TAPS_PER_CHANNEL; tap += 1u) {
+        coefficients.taps[base + tap] = 0.0;
+    }
+    if (sigma <= 0.0) {
         return;
     }
-
-    // Zero-filled taps keep every initialized-table invariant independent of
-    // which Gaussian component used this storage in the preceding dispatch.
-    for (var tap = 0u; tap < 19u; tap += 1u) {
-        coefficients.taps[channel * 19u + tap] = 0.0;
+    let support = max(params.sigma.w, 4.5);
+    var radius = u32(support * sigma + 0.5);
+    radius = min(radius, TAPS_PER_CHANNEL - 1u);
+    coefficients.radii[channel] = radius;
+    let inv = 1.0 / (sigma * 1.41421356237);
+    var total = 0.0;
+    for (var tap = 0u; tap <= 2u * radius; tap += 1u) {
+        let x = f32(tap) - f32(radius);
+        let hi = 0.5 * (1.0 + erf_approx((x + 0.5) * inv));
+        let lo = 0.5 * (1.0 + erf_approx((x - 0.5) * inv));
+        let weight = max(hi - lo, 0.0);
+        coefficients.taps[base + tap] = weight;
+        total += weight;
     }
-    if (sigma >= 3.0) {
-        let q = 0.98711 * sigma - 0.96330;
-        let q2 = q * q;
-        let q3 = q2 * q;
-        let b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3;
-        let b1 = 2.44413 * q + 2.85619 * q2 + 1.26661 * q3;
-        let b2 = -(1.4281 * q2 + 1.26661 * q3);
-        let b3 = 0.422205 * q3;
-        let b = 1.0 - (b1 + b2 + b3) / b0;
-        coefficients.recurrence[channel] = vec4<f32>(b, b1 / b0, b2 / b0, b3 / b0);
+    if (total > 0.0) {
+        for (var tap = 0u; tap <= 2u * radius; tap += 1u) {
+            coefficients.taps[base + tap] /= total;
+        }
     }
 }
 
@@ -189,7 +193,7 @@ fn main(
                         i32(params.height),
                     );
                     sum += source[(y * params.width + gid.x) * 3u + channel]
-                        * coefficients.taps[channel * 19u + tap];
+                        * coefficients.taps[channel * TAPS_PER_CHANNEL + tap];
                 }
                 scratch[pixel * 3u + channel] = sum;
             } else {
@@ -215,7 +219,7 @@ fn main(
                         i32(params.width),
                     );
                     sum += scratch[(gid.y * params.width + x) * 3u + channel]
-                        * coefficients.taps[channel * 19u + tap];
+                        * coefficients.taps[channel * TAPS_PER_CHANNEL + tap];
                 }
                 destination[pixel * 3u + channel] = sum;
             } else {

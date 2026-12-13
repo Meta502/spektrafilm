@@ -1,11 +1,10 @@
 // Balanced shared separable reflected Gaussian.
 //
-// One kernel serves the camera and scanner lens blurs, the grain-density blur
-// and the large-sigma print-glare branch. The FIR path is the same normalized
-// reflect kernel as reference/filters.wgsl for sigma < 3; sigma >= 3 switches
-// to the Reference Young-van Vliet forward/backward recurrence. Each IIR
-// invocation owns one complete row or column, so no cross-invocation state is
-// needed and no CPU convolution is involved.
+// One continuous area-integrated kernel serves the camera and scanner lens
+// blurs, the grain-density blur and the scanner unsharp mask. The recursive
+// branch is retained only for the legacy large-sigma Print-glare plan, whose
+// canonical revision is a separate ticket; no lens/scanner/grain filter switches
+// algorithm at a pixel-domain sigma threshold.
 
 struct SpatialFilterParams {
     width: u32,

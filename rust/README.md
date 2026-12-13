@@ -230,7 +230,7 @@ all available cores:
   LUT interpolation;
 - grain layers (streamed one density plane at a time instead of materializing a
   nine-value struct per pixel);
-- Gaussian/FIR/IIR filter rows and columns, plus halation channel work; and
+- Gaussian filter rows and columns, plus halation channel work; and
 - viewer raster and export conversion.
 
 Colour-space matrices, CAM16 contexts, and gamut-compression tables are built

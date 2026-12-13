@@ -1,14 +1,14 @@
 """Camera lens-blur physical-sampling contract (ticket #53).
 
-Baseline state recorded by ticket #52: with a *fixed physical* Gaussian sigma,
-the current implementation switches from a reflect-mode FIR kernel to a
-sample-replication IIR kernel at a pixel sigma of 3. That changes the physical
-edge width and MTF by ~5-9% at the boundary even though the physical sigma never
+Ticket #52 recorded the pre-change defect: with a *fixed physical* Gaussian
+sigma, the old implementation switched from a reflect-mode FIR kernel to a
+sample-replication IIR kernel at a pixel sigma of 3, changing the physical edge
+width and MTF by ~5-9% at the boundary even though the physical sigma never
 changed.
 
-These contract tests encode the required end state. They are strict xfails at
-the ticket-#52 baseline and become plain passing tests once ticket #53 replaces
-the pixel-domain dispatch with one continuous physical response.
+Ticket #53 replaces that pixel-domain dispatch with one continuous response: an
+area-integrated FIR with reflect boundaries for small sigma and an FFT Gaussian
+with reflect padding for large sigma. These tests now pass.
 """
 
 from __future__ import annotations
@@ -68,10 +68,6 @@ def test_lens_blur_response_is_isotropic():
     assert ratio == pytest.approx(1.0, abs=0.05)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#52 baseline: lens blur switches FIR(reflect)/IIR(replicate) at 3 px",
-)
 def test_lens_blur_physical_edge_width_is_resolution_independent():
     widths = {pitch: _physical_edge_width_um(pitch) for pitch in PITCHES_UM}
     values = np.array(list(widths.values()))
@@ -81,10 +77,6 @@ def test_lens_blur_physical_edge_width_is_resolution_independent():
     np.testing.assert_allclose(values, analytic, rtol=0.03)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#52 baseline: lens blur switches FIR(reflect)/IIR(replicate) at 3 px",
-)
 def test_lens_blur_physical_mtf_is_resolution_independent():
     sigmas = {pitch: _physical_mtf_sigma_um(pitch) for pitch in PITCHES_UM}
     values = np.array(list(sigmas.values()))

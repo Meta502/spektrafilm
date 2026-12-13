@@ -19,7 +19,7 @@ const BOOST_SHADER: &str = include_str!("halation_boost.wgsl");
 const COMPOSE_SHADER: &str = include_str!("halation_compose.wgsl");
 const DIR_SHADER: &str = include_str!("halation_dir.wgsl");
 
-const FILTER_COEFFICIENT_BYTES: u64 = 320;
+const FILTER_COEFFICIENT_BYTES: u64 = 4096;
 const TOLERANCE: f64 = 2e-4;
 
 const OP_SETUP: u32 = 0;
@@ -169,8 +169,6 @@ impl FilterPass<'_> {
             (OP_SETUP, (3, 1)),
             (OP_FIR_VERTICAL, (self.width, self.height)),
             (OP_FIR_HORIZONTAL, (self.width, self.height)),
-            (OP_IIR_HORIZONTAL, (1, self.height)),
-            (OP_IIR_VERTICAL, (self.width, 1)),
         ] {
             self.dispatch(graph, operation, component, sigma, dispatch_size);
         }
@@ -760,7 +758,7 @@ fn exact_scatter_core_and_exponential_tail_match_reference() {
         let expected = apply_halation_um(&image, &halation, pixel_size);
         let (actual, report) =
             gpu_halation(&context, &filters, &compose, &image, &halation, pixel_size);
-        assert_eq!(report.dispatches, 25);
+        assert_eq!(report.dispatches, 17);
         assert_close(label, &actual, &expected.data);
     }
 }
@@ -920,7 +918,7 @@ fn dir_matches_negative_positive_stock_curves_diffusion_amount_and_strict_noop()
             gamma,
         );
         assert_eq!(report.frame_submissions, 1);
-        assert_eq!(report.dispatches, if diffusion_um > 0.0 { 27 } else { 4 });
+        assert_eq!(report.dispatches, if diffusion_um > 0.0 { 19 } else { 4 });
         assert_close(label, &actual, &expected.data);
     }
 
