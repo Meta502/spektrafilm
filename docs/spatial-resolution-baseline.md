@@ -324,7 +324,8 @@ Planner tests in `execution/balanced/mod.rs`:
 
 Gate status on this host: Python 706 passed / 1 skipped, Rust core+CLI pass,
 GPU serial suite green (287 lib tests plus the 21/1/2 integration groups). No
-physical device was run.
+physical device was run at that stage; later validation-only Garnet runs are
+appended below.
 
 ### Open / not claimed
 
@@ -396,3 +397,34 @@ grain/DIR/glare/halation off):
 Remaining #54 items after this increment: a formal MTF/edge matrix beyond the
 impulse second moments, a device run of the existing 2048 256 MiB / latency
 gates, and the full 256 MiB/2048 production envelope at the canonical anchor.
+
+### #54 physical Garnet evidence (validation-only)
+
+Two saved-frame runs on Garnet / Adreno 710 (API 36, arm64) used an ARM64
+`spektrafilm-mobile` `develop` built with a temporary Cargo `[patch]` to the
+local engine working tree. The app pin/lock was not changed and nothing was
+pushed; the comparison artifact is host MobileBalanced, so these are
+cross-device arithmetic differentials, not scientific-Reference acceptance.
+
+| case | geometry | cold | warm median / p95 | peak working set | delta vs host Balanced |
+| --- | --- | --- | --- | --- | --- |
+| maximum canonical radius | `3072x3072`, `pro_mist` strength 2.0, scale 2.0 | 5843 ms | 4941.5 / 4999 ms | 646,985,216 B | mean 0.00017, p99 0, max 3 |
+| native 2048 anchor | `2048x1365`, `pro_mist` strength 1.0 | 2229 ms | 1594 / 1598 ms | 223,706,752 B | mean 0.00024, p99 0, max 4 |
+
+Both runs executed `expose -> camera_diffusion -> develop -> print -> scan ->
+transform -> output`, reported the Adreno 710 adapter, produced non-black
+output at the exact requested dimensions, and were byte-identical cold/warm.
+The 2048 run satisfies the production 256 MiB execution bound and the 4 s warm
+JPEG target. The 3072 run used the 1 GiB adaptive ceiling and is not a pass of
+the 2048 production envelope.
+
+The maximum-radius case used a native PSF radius of 1535 px and a canonical
+fit radius of 1024 px (the fitted envelope maximum); level factors
+6/24/96/384, every kernel radius 4, and finite-support scratch 6.71 MiB. The
+device's unified Reference cannot run that FFT geometry, and the same
+wide-Pro-Mist Reference discrepancy appears at 2048 on the native path, so the
+host MobileBalanced artifact was used deliberately as the differential.
+
+Evidence: `out/garnet-gate-54/` (3072 maximum-radius case) and
+`out/garnet-gate-54/2048-native/` (256 MiB / 4 s case), including verdict,
+report, provenance, device log and cold/warm artifacts.
