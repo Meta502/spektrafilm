@@ -647,3 +647,25 @@ workspace. The `maxStorageBufferRange` check uses the largest single allocation
 diffusion+halation plans are not spuriously rejected. The internal fit-cache
 revision is now `2`, recording the zero-sigma channel correction and the
 canonical halation arithmetic.
+
+## Scope decision: DIR couplers and Print glare stay pre-canonical
+
+Owner direction (2026-12-14): tickets #57 (DIR across sampling densities) and
+#62 (Print glare physical stochastic bands) are deferred. Both operators keep
+their current pre-canonical implementation for the #63/#64 integration work:
+
+- **DIR couplers** keep the existing native pixel-domain Gaussian and
+  exponential-tail plan (`dir_correction`, `dir_gaussian`, `dir_tail`,
+  `develop_final`). They remain enabled and ordered in combined Recipes, but no
+  resolution-independence claim is made for them in this revision.
+- **Print glare** keeps its existing pixel-valued blur/veil path. It remains the
+  dedicated negative-only linear-XYZ stage between scan and transform, and stays
+  absent on positive direct-scan stocks. No physical-band or canonical claim is
+  made for it in this revision.
+
+The #63 matrix therefore treats these two stages as retained, ordered,
+geometry-safe operators rather than as revised physical operators. Their
+cross-density common-grid comparison is out of scope until #57/#62 land; the
+#63 evidence must say so explicitly instead of presenting the whole combined
+Recipe as resolution-independent. #64 physical coverage may include them only
+with that same qualification.
