@@ -1,0 +1,105 @@
+# Spatial / stochastic resolution-independence baseline
+
+Spec: [#51](https://github.com/Meta502/spektrafilm-app/issues/51) · Ticket: #52
+Status: **frozen pre-change baseline** (append new evidence; do not rewrite).
+
+This record freezes the engine state before the resolution-independence
+arithmetic revision. It exists so a later red result can be distinguished from a
+pre-existing one. It does not promote any provisional measurement into a new
+mandatory target.
+
+## Provenance
+
+- Engine repository: `Meta502/spektrafilm`
+- Baseline commit: `2bccb22` (`feat/exact-balanced-geometry`, the revision the
+  app pins), plus the authorised pre-work commit `9ce441f` that refreshed three
+  stale print-RGB snapshots and one stale lut-mode assertion.
+- Integration branch: `integration/resolution-independence-51`
+- Captured environment: CPython 3.13.11, numpy 2.5.5, scipy 1.18.1,
+  colour-science 0.4.7, scikit-image 0.26.0, numba 0.68.1, OpenImageIO 3.1.20,
+  pyfftw 0.15.1.
+- Machine-readable evidence: `tests/baselines/spatial_resolution_baseline.json`,
+  produced by `python -m tests.diagnostics.baseline --output …`.
+
+## Diagnostic harness
+
+`tests/diagnostics/` is test-only (no production tap or readback):
+
+| Module | Purpose |
+| --- | --- |
+| `metrics.py` | PSF energy, radial/impulse/edge/sinusoidal response, MTF, per-axis isotropy, equal-area moments, lag covariance, native-detail energy, halo annulus, seam/border discontinuity. |
+| `fields.py` | Analytic matched-scene fixtures, 35 mm virtual-pitch convention, aspect/orientation/odd/transposed geometry matrix, area resampling, provenance. |
+| `analytic.py` | Analytic references and deliberate corruptions (shift, extra blur, energy loss, seam, anisotropy, covariance mismatch, border duplication). |
+| `baseline.py` | Captures this record across pitches and operators. |
+
+`tests/test_diagnostics.py` proves both directions: known-good analytic cases
+pass, and every deliberate corruption is rejected by the matching metric
+(19 tests).
+
+`tests/test_lens_blur_spatial_contract.py` encodes the required lens-blur
+contract as two **strict xfails** at this baseline (see below); ticket #53 flips
+them to passing.
+
+## Gate inventory at this baseline
+
+| Gate | Result | Notes |
+| --- | --- | --- |
+| Python engine suite (non-GUI) | **PASS** — 659 passed, 1 skipped, 2 xfailed | The 2 xfails are the lens-blur contract above. GUI suite excluded only because `qtpy`/`napari` are not installed in this environment. |
+| Rust core + CLI (`cargo test -p spektrafilm -p spektrafilm-cli`) | **PASS** | |
+| Rust GPU (`cargo test -p spektrafilm-gpu`) | **PASS serially** (21 + 1 + 2) | The default parallel test binary **SIGSEGVs** on this host (RTX 3060 + llvmpipe); individual tests pass and the serial run is green. Treat the parallel crash as a driver-concurrency environment fact, not a code pass. |
+| Physical device (Garnet / Adreno) | **NOT RUN** | Mobile crate lives in the app repo; a gate run needs the NDK mobile build and copied fixtures. |
+| Physical device (Klimt / Mali) | **UNAVAILABLE** | No Klimt device attached. Physical acceptance for Klimt stays explicitly open. |
+| Related bounded-region work (#42) | **NOT LANDED** | No #42 bounded-region/64 MiB work exists in the pinned engine or its branches; this revision is the actual integration baseline. |
+
+## Measured pre-change behaviour
+
+All lens-blur numbers use a **fixed physical** sigma of 30 µm; only the sampling
+pitch changes.
+
+| pitch (µm) | sigma (px) | edge 10–90 (µm) | MTF sigma (px) |
+| --- | --- | --- | --- |
+| 15.0 | 2.00 | 76.31 | 2.014 |
+| 12.0 | 2.50 | 77.54 | 2.524 |
+| 10.2 | 2.94 | 77.25 | 2.975 |
+| **10.0** | **3.00** | **81.15** | **2.785** |
+| 9.8 | 3.06 | 81.16 | 2.852 |
+| 8.0 | 3.75 | 81.45 | 3.578 |
+
+At the σ = 3 px boundary the physical edge width jumps from ~77.3 µm to
+~81.2 µm (~5%) and the physical MTF sigma drops ~8%, even though the physical
+sigma never changed. Cause: `fast_gaussian_filter`/`gaussian_filter_channel`
+switch from a reflect-mode FIR kernel to a sample-replication IIR kernel at
+σ ≥ 3. The three-pixel threshold is a pixel-domain implementation artifact, not
+a photographic control.
+
+Two further resolution-dependent behaviours are recorded for later tickets:
+
+- **Grain equal-area moments** are already stable across pitch for this model
+  (variance ≈ 0.0032 at 4 µm and 8 µm over an 8 µm aperture).
+- **Microstructure** is a no-op at the shipped 30 nm default because
+  `30 nm / pitch` is far below the 0.05 px activation gate (variance = 0). When
+  activated with a 2 µm physical blur, its cross-channel covariance is ≈ 0,
+  i.e. the current implementation draws an **independent** clumping field per
+  channel instead of the specified single shared scalar field. Ticket #61 owns
+  the fix.
+- **Print glare** at the default 0.03 strength is a very small veil
+  (variance ≈ 4e-8); its lag covariance grows with the pixel-valued blur
+  (0.05 at 0.5 px, 0.80 at 4 px), confirming the blur is currently a pixel
+  quantity rather than a canonical-reference quantity.
+
+## Hardware / authorization limits
+
+- Only a Garnet/Adreno device is attached; no Klimt/Mali. Missing hardware
+  leaves the corresponding physical acceptance **open**, never green.
+- No `4096`/`6144` full-frame admitted plan was executed on device; those are
+  validation targets, not a new admission or latency promise.
+- This baseline was captured on the local integration branch. No engine commit
+  was pushed and the app pin/lockfile was not changed (separate authorization).
+
+## Pause status
+
+The only pre-existing reds were the three stale print-RGB snapshots and the
+stale `mult_usm_amount` assertion; both were repaired in the authorised pre-work
+commit as test-only drift corrections. No other baseline-red gate was found on
+host. The GPU parallel-test SIGSEGV is recorded as an environment fact and does
+not change arithmetic or thresholds.
