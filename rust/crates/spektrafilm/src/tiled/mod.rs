@@ -395,6 +395,22 @@ pub fn simulate_tiled_storage(
     // full-frame preprocessed buffer before starting workers.
     drop(preprocessed);
     let storage_size = (input.width, input.height);
+    // Physical diffusion radii from the complete frame. Workers must reuse
+    // these rather than re-deriving a smaller radius from an expanded edge
+    // tile, which would shrink the PSF.
+    let diffusion_pixel_size_um = pixel_size_um.unwrap_or(1.0);
+    let camera_diffusion_radius = diffusion_filter_halo_px(
+        &params.camera.diffusion_filter,
+        diffusion_pixel_size_um,
+        input.width,
+        input.height,
+    );
+    let enlarger_diffusion_radius = diffusion_filter_halo_px(
+        &params.enlarger.diffusion_filter,
+        diffusion_pixel_size_um,
+        input.width,
+        input.height,
+    );
     let tiles = TileRect::tiles(input.width, input.height, options.tile_size);
     let halo = options.halo_px.unwrap_or_else(|| {
         auto_halo(
@@ -425,6 +441,10 @@ pub fn simulate_tiled_storage(
                 let mut sim = Simulator::new(worker_params.clone())
                     .expect("tiled worker simulator initialization");
                 sim.set_pixel_size_um(pixel_size_um);
+                sim.set_diffusion_radius_override(
+                    (camera_diffusion_radius > 0).then_some(camera_diffusion_radius),
+                    (enlarger_diffusion_radius > 0).then_some(enlarger_diffusion_radius),
+                );
                 sim
             },
             |sim, rect| -> Result<()> {

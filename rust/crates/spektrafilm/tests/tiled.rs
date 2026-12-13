@@ -209,3 +209,84 @@ fn tiled_stochastic_pipeline_smoke() {
     assert_eq!(tiled.height, image.height);
     assert!(tiled.data.iter().all(|v| v.is_finite()));
 }
+
+fn diffusion_params(family: &str) -> RuntimePhotoParams {
+    let mut params = init_params("kodak_portra_400", "kodak_portra_endura").unwrap();
+    params.settings.use_enlarger_lut = true;
+    params.settings.use_scanner_lut = true;
+    params.settings.lut_resolution = 17;
+    params.settings.preview_mode = false;
+    params.debug.deactivate_spatial_effects = false;
+    params.debug.deactivate_stochastic_effects = true;
+    params.film_render.halation.active = false;
+    params.film_render.grain.active = false;
+    params.film_render.dir_couplers.active = false;
+    params.print_render.glare.active = false;
+    params.camera.lens_blur_um = 0.0;
+    params.enlarger.lens_blur = 0.0;
+    params.scanner.lens_blur = 0.0;
+    params.scanner.unsharp_mask = [0.0, 0.0];
+    params.camera.diffusion_filter.active = true;
+    params.camera.diffusion_filter.filter_family = family.to_string();
+    params.camera.diffusion_filter.strength = 0.5;
+    params.camera.diffusion_filter.spatial_scale = 1.0;
+    params
+}
+
+#[test]
+fn f64_tiled_diffusion_matches_full_frame_for_every_family() {
+    let image = test_image(96, 64);
+    for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+        let params = diffusion_params(family);
+        let full = simulate(&image, &params).unwrap();
+        let tiled = simulate_tiled(
+            &image,
+            &params,
+            &TiledOptions::default()
+                .with_precision(Precision::F64)
+                .with_tile_size(16),
+        )
+        .unwrap();
+        assert_eq!(full.width, tiled.width, "{family}");
+        assert_eq!(full.height, tiled.height, "{family}");
+        let mut max_abs = 0.0f64;
+        for (a, b) in full.data.iter().zip(&tiled.data) {
+            max_abs = max_abs.max((a - b).abs());
+        }
+        eprintln!("tiled diffusion {family}: max abs {max_abs:.3e}");
+        assert!(max_abs <= 1e-7, "{family}: max abs diff {max_abs}");
+    }
+}
+
+fn enlarger_diffusion_params(family: &str) -> RuntimePhotoParams {
+    let mut params = diffusion_params(family);
+    params.camera.diffusion_filter.active = false;
+    params.enlarger.diffusion_filter.active = true;
+    params.enlarger.diffusion_filter.filter_family = family.to_string();
+    params.enlarger.diffusion_filter.strength = 0.5;
+    params.enlarger.diffusion_filter.spatial_scale = 1.0;
+    params
+}
+
+#[test]
+fn f64_tiled_enlarger_diffusion_matches_full_frame_for_every_family() {
+    let image = test_image(96, 64);
+    for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+        let params = enlarger_diffusion_params(family);
+        let full = simulate(&image, &params).unwrap();
+        let tiled = simulate_tiled(
+            &image,
+            &params,
+            &TiledOptions::default()
+                .with_precision(Precision::F64)
+                .with_tile_size(16),
+        )
+        .unwrap();
+        let mut max_abs = 0.0f64;
+        for (a, b) in full.data.iter().zip(&tiled.data) {
+            max_abs = max_abs.max((a - b).abs());
+        }
+        eprintln!("tiled enlarger diffusion {family}: max abs {max_abs:.3e}");
+        assert!(max_abs <= 1e-7, "{family}: max abs diff {max_abs}");
+    }
+}

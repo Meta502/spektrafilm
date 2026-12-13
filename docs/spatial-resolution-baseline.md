@@ -438,3 +438,70 @@ difference **2.93%**), inside the 5% frozen check. The canonical edge response
 is monotonic, so the reflected reconstruction does not introduce ringing. This
 is the physical-MTF proxy for the camera Pro-Mist tracer; a full radial MTF
 sweep remains in the broader #63 matrix.
+
+## Post-change result (ticket #55): every family, both placements
+
+The canonical-2048 long-range fit is family- and placement-agnostic: it consumes
+the shared scalar PSF sampler for `glimmerglass`, `black_pro_mist`, `pro_mist`
+and `cinebloom`, with the same custom warmth/size/intensity controls at the
+camera and enlarger. No family keeps or regains a native-radius-quadratic fit.
+
+### Family / placement common-grid matrix
+
+1536-class native vs 3072-class canonical, exact 2x2 area reduction,
+`strength 0.5`, diffusion-only fixture:
+
+| family | camera mean / max | enlarger mean / max |
+| --- | --- | --- |
+| glimmerglass | 0.000093 / 0.041422 | 0.000093 / 0.041422 |
+| black_pro_mist | 0.000073 / 0.033645 | 0.000073 / 0.033645 |
+| pro_mist | 0.000188 / 0.032684 | 0.000188 / 0.032684 |
+| cinebloom | 0.000219 / 0.027925 | 0.000219 / 0.027925 |
+| custom controls | 0.000252 / 0.020779 (pro_mist) | 0.000558 / 0.034745 (cinebloom) |
+
+The frozen `0.005 / 0.05` bounds hold for every family and custom control. The
+enlarger values equal the camera values for the same family, as expected for
+one shared operator.
+
+### Reference agreement and the tiled radius fix
+
+`glimmerglass` matches the unified Reference exactly (0 code values) and
+`black_pro_mist` within mean 0.0044 / max 1 at 257x193. `pro_mist` and
+`cinebloom` remain under the recorded wide-Pro-Mist hierarchical-FFT Reference
+investigation; their evidence is the native/common-grid matrix, the device
+differential, and the exact residual rather than the unreliable Reference.
+
+The full-frame/tiled test exposed a real defect: the tiled simulator recomputed
+the diffusion radius from the expanded tile, so an edge tile could shrink the
+PSF (up to ~1e-6 at f64 on the 96x64 fixture). Tiled execution now passes the
+complete-frame camera/enlarger radius through the simulator and uses
+`apply_diffusion_filter_um_with_radius`; the physical support is no longer
+tile-derived. Full-frame vs tiled f64 now agrees to **~6e-15** for all four
+families at both camera and enlarger placements. Image reflection and physical
+PSF truncation therefore remain separate contracts.
+
+### Combined placements and positive scanning
+
+- A negative plan with both placements runs `camera_diffusion` before
+  `print_expose`, then `enlarger_diffusion`, then `print_develop`, with the
+  camera stage in `FilmExposure` and the enlarger stage in `PrintExposure`.
+  Both stages declare positive finite-support scratch and no frame plane.
+- A full `1536x1024` vs `3072x2048` combined camera+enlarger development
+  (`black_pro_mist`, grain/DIR/glare/halation off) agrees on the common grid at
+  **mean 0.0146 / max 4 code values**. Both camera-only and enlarger-only runs
+  change the image, so neither placement is a no-op or a double application.
+  Frozen combined budget: mean < 0.5, max <= 16 code values.
+- A positive stock with the enlarger filter active plans no
+  `enlarger_diffusion`, `print`, `print_expose` or `print_develop` stage;
+  camera diffusion still precedes development.
+
+### Resource certification
+
+A diffusion-only complete plan at `4096x3072` is admitted at **567,284,224
+bytes** for every family under the 1 GiB adaptive ceiling. `6144x4096` with the
+widest family needs **1,107,998,464 bytes** and is rejected by the resource
+ledger, not the fitted-radius envelope. All families keep the canonical fitted
+radius <= 1024, level radii <= 16 and level grids <= 2048.
+
+Legacy Recipe documents are unchanged: no schema, value, or automatic
+redevelopment change is introduced.

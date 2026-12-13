@@ -585,6 +585,54 @@ mod tests {
     }
 
     #[test]
+    fn every_family_canonical_fit_is_bounded_and_energy_normalized() {
+        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+            for (width, height) in [
+                (2048usize, 1536usize),
+                (3072, 2304),
+                (4096, 3072),
+                (6144, 4096),
+            ] {
+                let pitch = 35_000.0 / width.max(height) as f64;
+                let fit = DiffusionFit::new(&parameters(family), width, height, pitch)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(fit.canonical, width.max(height) > CANONICAL_LONG_EDGE);
+                assert!(
+                    fit.canonical_radius <= MAX_FITTED_RADIUS as u32,
+                    "{family} {width}x{height}: canonical radius {}",
+                    fit.canonical_radius
+                );
+                for level in &fit.levels {
+                    assert!(
+                        level.radius <= 16,
+                        "{family} {width}x{height}: level radius {}",
+                        level.radius
+                    );
+                    assert!(
+                        level.width <= 2048 && level.height <= 2048,
+                        "{family} {width}x{height}: level shape {}x{}",
+                        level.width,
+                        level.height
+                    );
+                }
+                for channel in 0..3 {
+                    assert!(
+                        (fit.channel_energy(channel) - 1.0).abs() < 1.0e-6,
+                        "{family} {width}x{height}: channel {channel} energy"
+                    );
+                }
+                if width.max(height) >= 3072 && matches!(family, "pro_mist" | "cinebloom") {
+                    assert!(
+                        fit.reference_radius > MAX_FITTED_RADIUS as u32,
+                        "{family} {width}x{height}: native radius should exceed the old envelope"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn identity_unknown_and_invalid_requests_are_explicit() {
         let mut identity = parameters("cinebloom");
         identity.strength = 0.0;

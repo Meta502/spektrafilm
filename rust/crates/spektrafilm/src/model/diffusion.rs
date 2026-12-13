@@ -685,20 +685,27 @@ pub fn apply_diffusion_filter_um(
     p: &DiffusionFilterParams,
     pixel_size_um: f64,
 ) -> RgbImage {
-    if !p.active || p.strength <= 0.0 || p.spatial_scale <= 0.0 {
+    let radius = diffusion_filter_halo_px(p, pixel_size_um, image.width, image.height);
+    apply_diffusion_filter_um_with_radius(image, p, pixel_size_um, radius)
+}
+
+/// Same as [`apply_diffusion_filter_um`] but with an explicit full-frame PSF
+/// radius. Tiled execution passes the full-frame radius so an expanded tile
+/// (especially at an image edge) cannot shrink the physical support and change
+/// the filter. Zero or inapplicable requests remain an exact identity.
+pub fn apply_diffusion_filter_um_with_radius(
+    image: &RgbImage,
+    p: &DiffusionFilterParams,
+    pixel_size_um: f64,
+    radius: usize,
+) -> RgbImage {
+    if !p.active || p.strength <= 0.0 || p.spatial_scale <= 0.0 || radius == 0 {
         return image.clone();
     }
-    let Some(f) = resolve_family(&p.filter_family, p) else {
-        return image.clone();
-    };
     let p_s = strength_to_scatter(p.strength, &p.filter_family);
     if p_s <= 0.0 {
         return image.clone();
     }
-    let bloom_max_lambda_px =
-        f.bloom.lambda_um * f.bloom.spread.max(1.0) * p.spatial_scale / pixel_size_um;
-    let mut radius = (8.0 * bloom_max_lambda_px).max(5.0).ceil() as usize;
-    radius = radius.min((image.width.min(image.height) / 2).saturating_sub(1).max(1));
     let Some(psf) = diffusion_psf(radius, p, &p.filter_family, pixel_size_um) else {
         return image.clone();
     };

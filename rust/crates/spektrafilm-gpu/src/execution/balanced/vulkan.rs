@@ -4509,16 +4509,33 @@ mod tests {
         })
     }
 
-    /// Run the camera-diffusion stage on `input` and read the full-frame result.
-    fn run_camera_diffusion(
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum DiffusionPlacement {
+        Camera,
+        Enlarger,
+    }
+
+    /// Run one diffusion placement's stage on `input` and read the full-frame
+    /// result.
+    fn run_diffusion_stage(
         context: &Arc<GpuContext>,
+        placement: DiffusionPlacement,
         diffusion: &spektrafilm::params::DiffusionFilterParams,
         input: &RgbImage,
     ) -> Vec<f64> {
         let mut parameters = super::super::grain_only_fixture();
         parameters.film_render.grain.active = false;
         parameters.film_render.dir_couplers.active = false;
-        parameters.camera.diffusion_filter = diffusion.clone();
+        let stage_name = match placement {
+            DiffusionPlacement::Camera => {
+                parameters.camera.diffusion_filter = diffusion.clone();
+                "camera_diffusion"
+            }
+            DiffusionPlacement::Enlarger => {
+                parameters.enlarger.diffusion_filter = diffusion.clone();
+                "enlarger_diffusion"
+            }
+        };
         let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
         let geometry = super::FrameGeometry::new(input.width, input.height).unwrap();
         let plan = recipe
@@ -4534,6 +4551,18 @@ mod tests {
         adapter.reserve_prepared().unwrap();
         adapter.reserve_spatial_scratch().unwrap();
         adapter.reserve_schedule_metadata().unwrap();
+        let stage = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == stage_name)
+            .unwrap()
+            .clone();
+        // Bind the input and output canvases by the stage's planned epoch so a
+        // later placement (enlarger) reads the producer canvas, not the
+        // destination.
+        let input_index = stage.epoch.saturating_sub(1) % 2;
+        let output_index = stage.epoch % 2;
+        assert_ne!(input_index, output_index, "{stage_name}: same canvas");
         let bytes = (input.data.len() * 4) as u64;
         let source = Arc::new(
             context
@@ -4546,21 +4575,24 @@ mod tests {
                 .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
                 .unwrap(),
         );
-        adapter.canvases[0] = Some(source);
-        adapter.canvases[1] = Some(destination.clone());
-        let stage = plan
-            .stages()
-            .iter()
-            .find(|stage| stage.contract.name == "camera_diffusion")
-            .unwrap()
-            .clone();
+        adapter.canvases[input_index] = Some(source);
+        adapter.canvases[output_index] = Some(destination.clone());
         ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
         adapter
-            .execute_diffusion("camera_diffusion", &stage, destination.clone())
+            .execute_diffusion(stage_name, &stage, destination.clone())
             .unwrap();
         let mut actual = vec![0.0f64; input.data.len()];
         destination.read_f32_as_f64(&mut actual).unwrap();
         actual
+    }
+
+    /// Run the camera-diffusion stage on `input` and read the full-frame result.
+    fn run_camera_diffusion(
+        context: &Arc<GpuContext>,
+        diffusion: &spektrafilm::params::DiffusionFilterParams,
+        input: &RgbImage,
+    ) -> Vec<f64> {
+        run_diffusion_stage(context, DiffusionPlacement::Camera, diffusion, input)
     }
 
     /// 2x2 area reduction of a canonical 2x result onto the native grid.
@@ -4736,6 +4768,254 @@ mod tests {
             assert!(
                 canonical.iter().all(|value| value.is_finite()),
                 "{label}: non-finite output"
+            );
+        }
+    }
+
+    fn canonical_common_grid(
+        context: &Arc<GpuContext>,
+        placement: DiffusionPlacement,
+        diffusion: &spektrafilm::params::DiffusionFilterParams,
+        native_width: usize,
+        native_height: usize,
+    ) -> (f64, f64) {
+        let native = run_diffusion_stage(
+            context,
+            placement,
+            diffusion,
+            &diffusion_scene(native_width, native_height),
+        );
+        assert!(
+            native.iter().all(|value| value.is_finite())
+                && native.iter().any(|value| *value > 0.01),
+            "{placement:?}: diffusion stage produced no usable output"
+        );
+        let canonical = reduce_2x(
+            &run_diffusion_stage(
+                context,
+                placement,
+                diffusion,
+                &diffusion_scene(2 * native_width, 2 * native_height),
+            ),
+            native_width,
+            native_height,
+        );
+        common_grid_delta(&native, &canonical, native_width, native_height)
+    }
+
+    fn family_parameters(
+        family: &str,
+        strength: f64,
+    ) -> spektrafilm::params::DiffusionFilterParams {
+        spektrafilm::params::DiffusionFilterParams {
+            active: true,
+            filter_family: family.to_string(),
+            strength,
+            spatial_scale: 1.0,
+            ..spektrafilm::params::DiffusionFilterParams::default()
+        }
+    }
+
+    #[test]
+    fn canonical_camera_diffusion_all_families_match_native_on_a_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+            let diffusion = family_parameters(family, 0.5);
+            let (mean, maximum) =
+                canonical_common_grid(&context, DiffusionPlacement::Camera, &diffusion, 1536, 512);
+            eprintln!("camera {family}: mean {mean:.6}, max {maximum:.6}");
+            assert!(mean < CANONICAL_MEAN_BUDGET, "camera {family}: mean {mean}");
+            assert!(
+                maximum < CANONICAL_MAX_BUDGET,
+                "camera {family}: max {maximum}"
+            );
+        }
+        let custom = spektrafilm::params::DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 1.4,
+            spatial_scale: 1.0,
+            halo_warmth: 0.8,
+            core_intensity: 0.4,
+            core_size: 1.2,
+            halo_intensity: 0.7,
+            halo_size: 0.9,
+            bloom_intensity: 1.3,
+            bloom_size: 0.8,
+        };
+        let (mean, maximum) =
+            canonical_common_grid(&context, DiffusionPlacement::Camera, &custom, 1536, 512);
+        eprintln!("camera custom pro_mist: mean {mean:.6}, max {maximum:.6}");
+        assert!(mean < CANONICAL_MEAN_BUDGET, "camera custom mean {mean}");
+        assert!(
+            maximum < CANONICAL_MAX_BUDGET,
+            "camera custom max {maximum}"
+        );
+    }
+
+    #[test]
+    fn canonical_enlarger_diffusion_all_families_match_native_on_a_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+            let diffusion = family_parameters(family, 0.5);
+            let (mean, maximum) = canonical_common_grid(
+                &context,
+                DiffusionPlacement::Enlarger,
+                &diffusion,
+                1536,
+                512,
+            );
+            eprintln!("enlarger {family}: mean {mean:.6}, max {maximum:.6}");
+            assert!(
+                mean < CANONICAL_MEAN_BUDGET,
+                "enlarger {family}: mean {mean}"
+            );
+            assert!(
+                maximum < CANONICAL_MAX_BUDGET,
+                "enlarger {family}: max {maximum}"
+            );
+        }
+        let custom = spektrafilm::params::DiffusionFilterParams {
+            active: true,
+            filter_family: "cinebloom".to_string(),
+            strength: 0.75,
+            spatial_scale: 1.0,
+            halo_warmth: -0.6,
+            core_intensity: 1.3,
+            core_size: 0.7,
+            halo_intensity: 0.5,
+            halo_size: 1.4,
+            bloom_intensity: 0.9,
+            bloom_size: 1.1,
+        };
+        let (mean, maximum) =
+            canonical_common_grid(&context, DiffusionPlacement::Enlarger, &custom, 1536, 512);
+        eprintln!("enlarger custom cinebloom: mean {mean:.6}, max {maximum:.6}");
+        assert!(mean < CANONICAL_MEAN_BUDGET, "enlarger custom mean {mean}");
+        assert!(
+            maximum < CANONICAL_MAX_BUDGET,
+            "enlarger custom max {maximum}"
+        );
+    }
+
+    fn reduce_2x_u8(values: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut reduced = vec![0u8; width * height * 3];
+        for y in 0..height {
+            for x in 0..width {
+                for channel in 0..3 {
+                    let mut total = 0u32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            total += u32::from(
+                                values[((2 * y + dy) * 2 * width + 2 * x + dx) * 3 + channel],
+                            );
+                        }
+                    }
+                    reduced[(y * width + x) * 3 + channel] = ((total + 2) / 4) as u8;
+                }
+            }
+        }
+        reduced
+    }
+
+    fn u8_delta(first: &[u8], second: &[u8]) -> (f64, u8) {
+        let mut sum = 0u64;
+        let mut maximum = 0u8;
+        for (a, b) in first.iter().zip(second) {
+            let difference = a.abs_diff(*b);
+            sum += u64::from(difference);
+            maximum = maximum.max(difference);
+        }
+        (sum as f64 / first.len() as f64, maximum)
+    }
+
+    #[test]
+    fn canonical_combined_camera_enlarger_preserves_common_grid_and_both_contributions() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::grain_only_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.film_render.halation.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.camera.diffusion_filter = family_parameters("black_pro_mist", 0.5);
+        parameters.enlarger.diffusion_filter = family_parameters("black_pro_mist", 0.5);
+        let native =
+            simulate(context.clone(), diffusion_scene(1536, 1024), &parameters, 0).unwrap();
+        let canonical =
+            simulate(context.clone(), diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        assert!(native.report.stage_names.contains(&"camera_diffusion"));
+        assert!(native.report.stage_names.contains(&"enlarger_diffusion"));
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("combined camera+enlarger common grid: mean {mean:.4}, max {maximum}");
+        // Frozen combined code-value budget for this intentional arithmetic
+        // revision; measured 0.0146 mean / 4 max.
+        assert!(mean < 0.5, "combined mean {mean}");
+        assert!(maximum <= 16, "combined max {maximum}");
+
+        // Both placements must change the image; neither is a silent no-op or
+        // a double application of one fit.
+        let mut camera_only = parameters.clone();
+        camera_only.enlarger.diffusion_filter.active = false;
+        let mut enlarger_only = parameters.clone();
+        enlarger_only.camera.diffusion_filter.active = false;
+        let camera = simulate(
+            context.clone(),
+            diffusion_scene(1536, 1024),
+            &camera_only,
+            0,
+        )
+        .unwrap();
+        let enlarger = simulate(
+            context.clone(),
+            diffusion_scene(1536, 1024),
+            &enlarger_only,
+            0,
+        )
+        .unwrap();
+        assert!(!camera.report.stage_names.contains(&"enlarger_diffusion"));
+        assert!(!enlarger.report.stage_names.contains(&"camera_diffusion"));
+        let (camera_delta, _) = u8_delta(&native.rgb8, &camera.rgb8);
+        let (enlarger_delta, _) = u8_delta(&native.rgb8, &enlarger.rgb8);
+        assert!(camera_delta > 0.05, "camera-only did not change the image");
+        assert!(
+            enlarger_delta > 0.05,
+            "enlarger-only did not change the image"
+        );
+    }
+
+    #[test]
+    fn narrow_diffusion_families_match_the_unified_reference() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let input = diffusion_scene(257, 193);
+        // The wide Pro-Mist/CineBloom Reference discrepancy is a separate
+        // recorded Reference investigation; these are the families where the
+        // unified Reference is established for this comparison.
+        for family in ["glimmerglass", "black_pro_mist"] {
+            let mut parameters = super::super::grain_only_fixture();
+            parameters.film_render.grain.active = false;
+            parameters.film_render.dir_couplers.active = false;
+            parameters.film_render.halation.active = false;
+            parameters.print_render.glare.active = false;
+            parameters.debug.deactivate_stochastic_effects = true;
+            parameters.camera.diffusion_filter = family_parameters(family, 0.5);
+            spatial_differential(
+                &format!("{family} diffusion"),
+                context.clone(),
+                &parameters,
+                &input,
+                0,
+                2.0,
+                8,
+                32,
             );
         }
     }

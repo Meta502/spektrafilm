@@ -1670,27 +1670,34 @@ mod tests {
             max_workgroup_size: [256, 256, 64],
             max_storage_buffer_range: u32::MAX as u64,
         };
-        let plan = recipe
-            .plan_with_budget(
-                FrameGeometry::new(4096, 3072).unwrap(),
-                device,
-                ResourceBudget::native_working_set(ADAPTIVE_CEILING),
-                1,
-            )
-            .expect("4096 diffusion-only plan must fit the adaptive ceiling");
-        assert!(plan
-            .stages()
-            .iter()
-            .any(|stage| stage.contract.name == "camera_diffusion"));
-        assert!(
-            plan.certificate().total_predicted_bytes <= ADAPTIVE_CEILING,
-            "4096 predicted {} bytes",
-            plan.certificate().total_predicted_bytes
-        );
-        eprintln!(
-            "4096 diffusion plan predicted {} bytes",
-            plan.certificate().total_predicted_bytes
-        );
+        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+            parameters.camera.diffusion_filter.filter_family = family.to_string();
+            let recipe = BalancedRecipe::new(&parameters).unwrap();
+            let plan = recipe
+                .plan_with_budget(
+                    FrameGeometry::new(4096, 3072).unwrap(),
+                    device,
+                    ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+                    1,
+                )
+                .unwrap_or_else(|error| panic!("{family} 4096 plan: {error:?}"));
+            assert!(plan
+                .stages()
+                .iter()
+                .any(|stage| stage.contract.name == "camera_diffusion"));
+            assert!(
+                plan.certificate().total_predicted_bytes <= ADAPTIVE_CEILING,
+                "{family} 4096 predicted {} bytes",
+                plan.certificate().total_predicted_bytes
+            );
+            eprintln!(
+                "{family} 4096 diffusion plan predicted {} bytes",
+                plan.certificate().total_predicted_bytes
+            );
+        }
+        // The widest family drives the 6144 boundary check.
+        parameters.camera.diffusion_filter.filter_family = "cinebloom".to_string();
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
 
         // 6144 is a validation target, not an automatic admission. If the
         // adaptive ceiling rejects it, the failure must be a resource/ledger
@@ -1724,6 +1731,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn positive_scanning_skips_the_enlarger_print_placement() {
+        let mut parameters = positive_fixture();
+        parameters.debug.deactivate_spatial_effects = false;
+        parameters.film_render.halation.active = false;
+        parameters.film_render.grain.active = false;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.camera.lens_blur_um = 0.0;
+        parameters.enlarger.lens_blur = 0.0;
+        parameters.scanner.lens_blur = 0.0;
+        parameters.scanner.unsharp_mask = [0.0, 0.0];
+        parameters.camera.diffusion_filter.active = true;
+        parameters.camera.diffusion_filter.filter_family = "pro_mist".to_string();
+        parameters.enlarger.diffusion_filter.active = true;
+        parameters.enlarger.diffusion_filter.filter_family = "cinebloom".to_string();
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let plan = recipe
+            .plan(
+                FrameGeometry::new(2048, 1536).unwrap(),
+                DeviceFacts {
+                    max_shared_memory_bytes: 64 * 1024,
+                    max_workgroup_invocations: 1024,
+                    max_workgroup_count: [65535, 65535, 1],
+                    max_workgroup_size: [256, 256, 64],
+                    max_storage_buffer_range: u32::MAX as u64,
+                },
+                1,
+            )
+            .unwrap();
+        let names = plan
+            .stages()
+            .iter()
+            .map(|stage| stage.contract.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"camera_diffusion"));
+        assert!(!names.contains(&"enlarger_diffusion"), "{names:?}");
+        assert!(!names.contains(&"print"), "{names:?}");
+        assert!(!names.contains(&"print_expose"), "{names:?}");
+        assert!(!names.contains(&"print_develop"), "{names:?}");
+        let spatial = super::spatial::get(&parameters, "positive", 2048, 1536).unwrap();
+        assert!(spatial.enlarger_diffusion.is_none());
+    }
+
+    #[test]
+    fn combined_camera_and_enlarger_diffusion_preserve_domains_and_order() {
+        let mut parameters = grain_only_fixture();
+        parameters.camera.diffusion_filter.active = true;
+        parameters.camera.diffusion_filter.filter_family = "pro_mist".to_string();
+        parameters.enlarger.diffusion_filter.active = true;
+        parameters.enlarger.diffusion_filter.filter_family = "black_pro_mist".to_string();
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let plan = recipe
+            .plan(
+                FrameGeometry::new(2048, 1536).unwrap(),
+                DeviceFacts {
+                    max_shared_memory_bytes: 64 * 1024,
+                    max_workgroup_invocations: 1024,
+                    max_workgroup_count: [65535, 65535, 1],
+                    max_workgroup_size: [256, 256, 64],
+                    max_storage_buffer_range: u32::MAX as u64,
+                },
+                1,
+            )
+            .unwrap();
+        let names = plan
+            .stages()
+            .iter()
+            .map(|stage| stage.contract.name)
+            .collect::<Vec<_>>();
+        let position = |name: &str| {
+            names
+                .iter()
+                .position(|candidate| *candidate == name)
+                .unwrap()
+        };
+        assert!(
+            position("camera_diffusion") < position("print_expose"),
+            "{names:?}"
+        );
+        assert!(
+            position("print_expose") < position("enlarger_diffusion"),
+            "{names:?}"
+        );
+        assert!(
+            position("enlarger_diffusion") < position("print_develop"),
+            "{names:?}"
+        );
+        let camera = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "camera_diffusion")
+            .unwrap();
+        let enlarger = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "enlarger_diffusion")
+            .unwrap();
+        assert_eq!(
+            camera.contract.input_domain,
+            crate::execution::ImageDomain::FilmExposure
+        );
+        assert_eq!(
+            camera.contract.output_domain,
+            crate::execution::ImageDomain::FilmExposure
+        );
+        assert_eq!(
+            enlarger.contract.input_domain,
+            crate::execution::ImageDomain::PrintExposure
+        );
+        assert_eq!(
+            enlarger.contract.output_domain,
+            crate::execution::ImageDomain::PrintExposure
+        );
+        assert!(camera.contract.finite_support_scratch_bytes.unwrap() > 0);
+        assert!(enlarger.contract.finite_support_scratch_bytes.unwrap() > 0);
+        assert_eq!(camera.contract.frame_planes, 0);
+        assert_eq!(enlarger.contract.frame_planes, 0);
+        // No double application: each placement owns one prepared fit.
+        let spatial = super::spatial::get(&parameters, "combined", 2048, 1536).unwrap();
+        assert!(spatial.camera_diffusion.is_some());
+        assert!(spatial.enlarger_diffusion.is_some());
+        assert_ne!(
+            spatial.camera_diffusion.as_ref().unwrap(),
+            spatial.enlarger_diffusion.as_ref().unwrap()
+        );
     }
 
     #[test]

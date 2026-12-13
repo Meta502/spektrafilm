@@ -153,6 +153,15 @@ persistent full-resolution effect pyramid and no host photographic readback.
 The native path (≤ 2048) is unchanged, so established 2048 gates keep their
 existing arithmetic.
 
+All four admitted families (`glimmerglass`, `black_pro_mist`, `pro_mist`,
+`cinebloom`) and their custom controls use this same fit at both camera and
+enlarger placements; the enlarger stage remains in linear print exposure and is
+skipped entirely for direct positive-film scanning. Tiled scientific execution
+passes the complete-frame PSF radius into each worker
+(`apply_diffusion_filter_um_with_radius`) so an expanded edge tile cannot
+shrink the physical support; full-frame and tiled diffusion agree to f64
+round-off for every family.
+
 ## Grain internals
 
 ```mermaid

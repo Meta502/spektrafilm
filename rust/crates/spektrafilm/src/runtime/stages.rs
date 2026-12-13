@@ -11,8 +11,8 @@ use crate::model::develop::{
     compute_density_spectral, develop, develop_print_morph, develop_simple,
 };
 use crate::model::diffusion::{
-    apply_diffusion_filter_um, apply_gaussian_blur, apply_gaussian_blur_um, apply_halation_um,
-    apply_unsharp_mask, boost_highlights_with_max,
+    apply_diffusion_filter_um, apply_diffusion_filter_um_with_radius, apply_gaussian_blur,
+    apply_gaussian_blur_um, apply_halation_um, apply_unsharp_mask, boost_highlights_with_max,
 };
 use crate::model::glare::add_glare;
 use crate::model::illuminants::standard_illuminant;
@@ -27,6 +27,18 @@ use crate::util::gamut_compression::compress_rgb;
 use crate::util::optical_scale::canonical_pixel_scale;
 use crate::util::spectral_upsampling::{rgb_to_raw_hanatos2025, rgb_to_raw_mallett2019};
 use rayon::prelude::*;
+
+fn apply_diffusion_with_override(
+    image: &RgbImage,
+    params: &DiffusionFilterParams,
+    pixel_size_um: f64,
+    radius: Option<usize>,
+) -> RgbImage {
+    match radius {
+        Some(radius) => apply_diffusion_filter_um_with_radius(image, params, pixel_size_um, radius),
+        None => apply_diffusion_filter_um(image, params, pixel_size_um),
+    }
+}
 
 pub fn nanmax_columns(curves: &[Vec<f64>]) -> [f64; 3] {
     let mut out = [f64::NEG_INFINITY; 3];
@@ -214,7 +226,12 @@ impl FilmingStage {
             self.highlight_max,
         );
         let pixel_size = resize.pixel_size_um.unwrap_or(1.0);
-        raw = apply_diffusion_filter_um(&raw, &self.camera.diffusion_filter, pixel_size);
+        raw = apply_diffusion_with_override(
+            &raw,
+            &self.camera.diffusion_filter,
+            pixel_size,
+            resize.diffusion_radius_override[0],
+        );
         raw = apply_gaussian_blur_um(&raw, self.camera.lens_blur_um, pixel_size);
         raw = apply_halation_um(&raw, &self.film_render.halation, pixel_size);
         let corr = color_ref.black_white_filming_exposure_correction()?;
@@ -334,10 +351,11 @@ impl PrintingStage {
         });
         let corr = color_ref.black_white_printing_exposure_correction()?;
         raw.data.par_iter_mut().for_each(|v| *v *= corr);
-        raw = apply_diffusion_filter_um(
+        raw = apply_diffusion_with_override(
             &raw,
             &self.enlarger.diffusion_filter,
             resize.pixel_size_um.unwrap_or(1.0),
+            resize.diffusion_radius_override[1],
         );
         raw.data
             .par_iter_mut()

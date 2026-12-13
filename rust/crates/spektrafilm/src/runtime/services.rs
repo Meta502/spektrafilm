@@ -21,6 +21,9 @@ pub struct ResizingService {
     /// Absolute position of this frame's first pixel centre in the output
     /// pixel grid, used by absolute-coordinate stochastic fields.
     pub origin_px: [f64; 2],
+    /// Full-frame camera/enlarger diffusion radii, threaded into tiled workers
+    /// so an expanded edge tile cannot shrink the physical PSF.
+    pub diffusion_radius_override: [Option<usize>; 2],
 }
 
 impl ResizingService {
@@ -30,6 +33,7 @@ impl ResizingService {
             film_format_mm,
             pixel_size_um: None,
             origin_px: [0.0, 0.0],
+            diffusion_radius_override: [None, None],
         }
     }
 

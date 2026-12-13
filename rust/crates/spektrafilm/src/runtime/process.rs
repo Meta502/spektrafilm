@@ -73,6 +73,15 @@ impl Simulator {
         self.pipeline.set_origin_px(value);
     }
 
+    pub fn set_diffusion_radius_override(
+        &mut self,
+        camera: Option<usize>,
+        enlarger: Option<usize>,
+    ) {
+        self.pipeline
+            .set_diffusion_radius_override(camera, enlarger);
+    }
+
     pub fn set_rng_seed(&mut self, seed: u64) {
         self.pipeline.set_rng_seed(seed);
     }
