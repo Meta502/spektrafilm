@@ -1657,6 +1657,76 @@ mod tests {
     }
 
     #[test]
+    fn canonical_diffusion_admits_4096_and_bounds_6144_by_resources() {
+        let mut parameters = grain_only_fixture();
+        parameters.camera.diffusion_filter.active = true;
+        parameters.camera.diffusion_filter.filter_family = "pro_mist".to_string();
+        parameters.camera.diffusion_filter.strength = 1.0;
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            max_storage_buffer_range: u32::MAX as u64,
+        };
+        let plan = recipe
+            .plan_with_budget(
+                FrameGeometry::new(4096, 3072).unwrap(),
+                device,
+                ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+                1,
+            )
+            .expect("4096 diffusion-only plan must fit the adaptive ceiling");
+        assert!(plan
+            .stages()
+            .iter()
+            .any(|stage| stage.contract.name == "camera_diffusion"));
+        assert!(
+            plan.certificate().total_predicted_bytes <= ADAPTIVE_CEILING,
+            "4096 predicted {} bytes",
+            plan.certificate().total_predicted_bytes
+        );
+        eprintln!(
+            "4096 diffusion plan predicted {} bytes",
+            plan.certificate().total_predicted_bytes
+        );
+
+        // 6144 is a validation target, not an automatic admission. If the
+        // adaptive ceiling rejects it, the failure must be a resource/ledger
+        // rejection, never the obsolete fitted-radius envelope.
+        match recipe.plan_with_budget(
+            FrameGeometry::new(6144, 4096).unwrap(),
+            device,
+            ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+            1,
+        ) {
+            Ok(plan) => {
+                assert!(plan
+                    .stages()
+                    .iter()
+                    .any(|stage| stage.contract.name == "camera_diffusion"));
+                eprintln!(
+                    "6144 diffusion plan admitted at {} bytes",
+                    plan.certificate().total_predicted_bytes
+                );
+            }
+            Err(error) => {
+                let message = format!("{error:?}");
+                eprintln!("6144 diffusion plan rejected: {message}");
+                assert!(
+                    message.contains("MiB") || message.contains("envelope"),
+                    "unexpected 6144 rejection: {message}"
+                );
+                assert!(
+                    !message.contains("canonical fitted radius"),
+                    "6144 must not fail on the fitted radius: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn highlight_boost_adds_one_pointwise_stage_and_no_plane() {
         let mut parameters = vertical_fixture();
         parameters.film_render.halation.active = false;

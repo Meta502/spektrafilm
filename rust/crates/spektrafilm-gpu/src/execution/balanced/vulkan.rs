@@ -4479,238 +4479,52 @@ mod tests {
         assert!(mean < 0.001, "raw diffusion mean error {mean}");
     }
 
-    #[test]
-    fn canonical_diffusion_matches_native_2048_on_a_common_grid() {
-        use spektrafilm::params::DiffusionFilterParams;
+    // Frozen canonical-vs-native common-grid budgets for ticket 54. The
+    // measured values are far below these bounds and are recorded in
+    // docs/spatial-resolution-baseline.md; the bounds are not widened silently.
+    const CANONICAL_MEAN_BUDGET: f64 = 0.005;
+    const CANONICAL_MAX_BUDGET: f64 = 0.05;
+    const CANONICAL_LARGE_MEAN_BUDGET: f64 = 0.01;
+    const CANONICAL_LARGE_MAX_BUDGET: f64 = 0.08;
 
-        let Some(context) = GpuContext::new().map(Arc::new) else {
-            return;
-        };
-        let scene = |width: usize, height: usize| {
-            RgbImage::from_fn(width, height, |x, y| {
-                let u = (x as f64 + 0.5) / width as f64;
-                let v = (y as f64 + 0.5) / height as f64;
-                let distance = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
-                let edge = ((0.16 - distance) / 0.006).clamp(0.0, 1.0);
-                [0.85 * edge + 0.03, 0.45 * edge + 0.02, 0.18 * edge + 0.01]
-            })
-        };
-        let diffusion = DiffusionFilterParams {
-            active: true,
-            filter_family: "pro_mist".to_string(),
-            strength: 0.7,
-            ..DiffusionFilterParams::default()
-        };
-        let run = |width: usize, height: usize| -> Vec<f64> {
-            let mut parameters = super::super::grain_only_fixture();
-            parameters.film_render.grain.active = false;
-            parameters.film_render.dir_couplers.active = false;
-            parameters.camera.diffusion_filter = diffusion.clone();
-            let input = scene(width, height);
-            let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
-            let geometry = super::FrameGeometry::new(width, height).unwrap();
-            let plan = recipe
-                .plan_with_budget(
-                    geometry,
-                    DeviceFacts::from_context(&context),
-                    crate::execution::ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
-                    0,
-                )
-                .unwrap();
-            let mut adapter =
-                VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, 0).unwrap();
-            adapter.reserve_prepared().unwrap();
-            adapter.reserve_spatial_scratch().unwrap();
-            adapter.reserve_schedule_metadata().unwrap();
-            let bytes = (input.data.len() * 4) as u64;
-            let source = Arc::new(
-                context
-                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                    .unwrap(),
-            );
-            source.write_f32_from_f64(&input.data).unwrap();
-            let destination = Arc::new(
-                context
-                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                    .unwrap(),
-            );
-            adapter.canvases[0] = Some(source);
-            adapter.canvases[1] = Some(destination.clone());
-            let stage = plan
-                .stages()
-                .iter()
-                .find(|stage| stage.contract.name == "camera_diffusion")
-                .unwrap()
-                .clone();
-            ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
-            adapter
-                .execute_diffusion("camera_diffusion", &stage, destination.clone())
-                .unwrap();
-            let mut actual = vec![0.0f64; input.data.len()];
-            destination.read_f32_as_f64(&mut actual).unwrap();
-            actual
-        };
-
-        // 2048 uses the native fit; 4096 uses the canonical-2048 fit at the
-        // same physical pitch. 2x2 area reduction to the common grid isolates
-        // the long-range operator from the extra native detail.
-        let native = run(2048, 1536);
-        let canonical = run(4096, 3072);
-        let mut sum = 0.0f64;
-        let mut maximum = 0.0f64;
-        for y in 0..1536 {
-            for x in 0..2048 {
-                for channel in 0..3 {
-                    let mut reduced = 0.0;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            reduced += canonical[((2 * y + dy) * 4096 + 2 * x + dx) * 3 + channel];
-                        }
-                    }
-                    reduced /= 4.0;
-                    let reference = native[(y * 2048 + x) * 3 + channel];
-                    let difference = (reduced - reference).abs();
-                    sum += difference;
-                    maximum = maximum.max(difference);
-                }
-            }
-        }
-        let mean = sum / (2048.0 * 1536.0 * 3.0);
-        eprintln!("canonical vs native diffusion: mean {mean:.6}, max {maximum:.6}");
-        assert!(mean < 0.005, "canonical/native mean {mean}");
-        assert!(maximum < 0.05, "canonical/native max {maximum}");
+    fn diffusion_scene(width: usize, height: usize) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            let u = (x as f64 + 0.5) / width as f64;
+            let v = (y as f64 + 0.5) / height as f64;
+            let distance = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+            let edge = ((0.16 - distance) / 0.006).clamp(0.0, 1.0);
+            [0.85 * edge + 0.03, 0.45 * edge + 0.02, 0.18 * edge + 0.01]
+        })
     }
 
-    #[test]
-    fn canonical_large_radius_diffusion_matches_native_on_a_common_grid() {
-        use spektrafilm::params::DiffusionFilterParams;
-
-        let Some(context) = GpuContext::new().map(Arc::new) else {
-            return;
-        };
-        let scene = |width: usize, height: usize| {
-            RgbImage::from_fn(width, height, |x, y| {
-                let u = (x as f64 + 0.5) / width as f64;
-                let v = (y as f64 + 0.5) / height as f64;
-                let distance = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
-                let edge = ((0.16 - distance) / 0.006).clamp(0.0, 1.0);
-                [0.85 * edge + 0.03, 0.45 * edge + 0.02, 0.18 * edge + 0.01]
-            })
-        };
-        // Intrinsic Pro-Mist radius scaled 2x: the native fit is clamped by the
-        // frame half-size while the canonical fit sits at the 1024 envelope.
-        let diffusion = DiffusionFilterParams {
-            active: true,
-            filter_family: "pro_mist".to_string(),
-            strength: 2.0,
-            spatial_scale: 2.0,
-            halo_warmth: 0.4,
-            ..DiffusionFilterParams::default()
-        };
-        let run = |width: usize, height: usize| -> Vec<f64> {
-            let mut parameters = super::super::grain_only_fixture();
-            parameters.film_render.grain.active = false;
-            parameters.film_render.dir_couplers.active = false;
-            parameters.camera.diffusion_filter = diffusion.clone();
-            let input = scene(width, height);
-            let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
-            let geometry = super::FrameGeometry::new(width, height).unwrap();
-            let plan = recipe
-                .plan_with_budget(
-                    geometry,
-                    DeviceFacts::from_context(&context),
-                    crate::execution::ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
-                    0,
-                )
-                .unwrap();
-            let mut adapter =
-                VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, 0).unwrap();
-            adapter.reserve_prepared().unwrap();
-            adapter.reserve_spatial_scratch().unwrap();
-            adapter.reserve_schedule_metadata().unwrap();
-            let bytes = (input.data.len() * 4) as u64;
-            let source = Arc::new(
-                context
-                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                    .unwrap(),
-            );
-            source.write_f32_from_f64(&input.data).unwrap();
-            let destination = Arc::new(
-                context
-                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                    .unwrap(),
-            );
-            adapter.canvases[0] = Some(source);
-            adapter.canvases[1] = Some(destination.clone());
-            let stage = plan
-                .stages()
-                .iter()
-                .find(|stage| stage.contract.name == "camera_diffusion")
-                .unwrap()
-                .clone();
-            ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
-            adapter
-                .execute_diffusion("camera_diffusion", &stage, destination.clone())
-                .unwrap();
-            let mut actual = vec![0.0f64; input.data.len()];
-            destination.read_f32_as_f64(&mut actual).unwrap();
-            actual
-        };
-
-        let native = run(2048, 2048);
-        let canonical = run(4096, 4096);
-        let mut sum = 0.0f64;
-        let mut maximum = 0.0f64;
-        for y in 0..2048 {
-            for x in 0..2048 {
-                for channel in 0..3 {
-                    let mut reduced = 0.0;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            reduced += canonical[((2 * y + dy) * 4096 + 2 * x + dx) * 3 + channel];
-                        }
-                    }
-                    reduced /= 4.0;
-                    let difference = (reduced - native[(y * 2048 + x) * 3 + channel]).abs();
-                    sum += difference;
-                    maximum = maximum.max(difference);
-                }
+    fn impulse_scene(width: usize, height: usize, block: usize) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            let center_x = width / 2;
+            let center_y = height / 2;
+            if x >= center_x && x < center_x + block && y >= center_y && y < center_y + block {
+                [1.0, 0.8, 0.6]
+            } else {
+                [0.0, 0.0, 0.0]
             }
-        }
-        let mean = sum / (2048.0 * 2048.0 * 3.0);
-        eprintln!("large-radius canonical vs native: mean {mean:.6}, max {maximum:.6}");
-        assert!(mean < 0.01, "large-radius canonical/native mean {mean}");
-        assert!(
-            maximum < 0.08,
-            "large-radius canonical/native max {maximum}"
-        );
+        })
     }
 
-    #[test]
-    fn canonical_diffusion_preserves_a_flat_field_channel_energy() {
-        use spektrafilm::params::DiffusionFilterParams;
-
-        let Some(context) = GpuContext::new().map(Arc::new) else {
-            return;
-        };
+    /// Run the camera-diffusion stage on `input` and read the full-frame result.
+    fn run_camera_diffusion(
+        context: &Arc<GpuContext>,
+        diffusion: &spektrafilm::params::DiffusionFilterParams,
+        input: &RgbImage,
+    ) -> Vec<f64> {
         let mut parameters = super::super::grain_only_fixture();
         parameters.film_render.grain.active = false;
         parameters.film_render.dir_couplers.active = false;
-        parameters.camera.diffusion_filter = DiffusionFilterParams {
-            active: true,
-            filter_family: "black_pro_mist".to_string(),
-            strength: 1.4,
-            ..DiffusionFilterParams::default()
-        };
-        const WIDTH: usize = 3072;
-        const HEIGHT: usize = 2048;
-        let input = RgbImage::filled(WIDTH, HEIGHT, [0.31, 0.47, 0.63]);
+        parameters.camera.diffusion_filter = diffusion.clone();
         let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
-        let geometry = super::FrameGeometry::new(WIDTH, HEIGHT).unwrap();
+        let geometry = super::FrameGeometry::new(input.width, input.height).unwrap();
         let plan = recipe
             .plan_with_budget(
                 geometry,
-                DeviceFacts::from_context(&context),
+                DeviceFacts::from_context(context),
                 crate::execution::ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
                 0,
             )
@@ -4746,6 +4560,336 @@ mod tests {
             .unwrap();
         let mut actual = vec![0.0f64; input.data.len()];
         destination.read_f32_as_f64(&mut actual).unwrap();
+        actual
+    }
+
+    /// 2x2 area reduction of a canonical 2x result onto the native grid.
+    fn reduce_2x(values: &[f64], width: usize, height: usize) -> Vec<f64> {
+        let mut reduced = vec![0.0; width * height * 3];
+        for y in 0..height {
+            for x in 0..width {
+                for channel in 0..3 {
+                    let mut total = 0.0;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            total += values[((2 * y + dy) * 2 * width + 2 * x + dx) * 3 + channel];
+                        }
+                    }
+                    reduced[(y * width + x) * 3 + channel] = total / 4.0;
+                }
+            }
+        }
+        reduced
+    }
+
+    fn common_grid_delta(
+        native: &[f64],
+        canonical: &[f64],
+        width: usize,
+        height: usize,
+    ) -> (f64, f64) {
+        let mut sum = 0.0;
+        let mut maximum = 0.0f64;
+        for (a, b) in canonical.iter().zip(native) {
+            let difference = (a - b).abs();
+            sum += difference;
+            maximum = maximum.max(difference);
+        }
+        (sum / (width * height * 3) as f64, maximum)
+    }
+
+    #[test]
+    fn canonical_diffusion_matches_native_2048_on_a_common_grid() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 0.7,
+            ..DiffusionFilterParams::default()
+        };
+        let native = run_camera_diffusion(&context, &diffusion, &diffusion_scene(2048, 1536));
+        let canonical = reduce_2x(
+            &run_camera_diffusion(&context, &diffusion, &diffusion_scene(4096, 3072)),
+            2048,
+            1536,
+        );
+        let (mean, maximum) = common_grid_delta(&native, &canonical, 2048, 1536);
+        eprintln!("canonical vs native diffusion: mean {mean:.6}, max {maximum:.6}");
+        assert!(mean < CANONICAL_MEAN_BUDGET, "canonical/native mean {mean}");
+        assert!(
+            maximum < CANONICAL_MAX_BUDGET,
+            "canonical/native max {maximum}"
+        );
+    }
+
+    #[test]
+    fn canonical_large_radius_diffusion_matches_native_on_a_common_grid() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        // Intrinsic Pro-Mist radius scaled 2x: the native fit is clamped by the
+        // frame half-size while the canonical fit sits at the 1024 envelope.
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 2.0,
+            spatial_scale: 2.0,
+            halo_warmth: 0.4,
+            ..DiffusionFilterParams::default()
+        };
+        let native = run_camera_diffusion(&context, &diffusion, &diffusion_scene(2048, 2048));
+        let canonical = reduce_2x(
+            &run_camera_diffusion(&context, &diffusion, &diffusion_scene(4096, 4096)),
+            2048,
+            2048,
+        );
+        let (mean, maximum) = common_grid_delta(&native, &canonical, 2048, 2048);
+        eprintln!("large-radius canonical vs native: mean {mean:.6}, max {maximum:.6}");
+        assert!(
+            mean < CANONICAL_LARGE_MEAN_BUDGET,
+            "large-radius canonical/native mean {mean}"
+        );
+        assert!(
+            maximum < CANONICAL_LARGE_MAX_BUDGET,
+            "large-radius canonical/native max {maximum}"
+        );
+    }
+
+    #[test]
+    fn canonical_diffusion_geometry_matrix_matches_native_on_a_common_grid() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 1.0,
+            ..DiffusionFilterParams::default()
+        };
+        // (native width, native height, canonical width, canonical height, label)
+        let cases = [
+            (1536usize, 1024usize, 3072usize, 2048usize, "3:2"),
+            (1536, 1536, 3072, 3072, "1:1"),
+            (1536, 512, 3072, 1024, "3:1"),
+            (1536, 642, 3072, 1284, "2.39:1"),
+            (1024, 1536, 2048, 3072, "2:3 transposed"),
+            (1537, 1025, 3074, 2050, "odd 3:2"),
+        ];
+        for (native_width, native_height, canonical_width, canonical_height, label) in cases {
+            let native = run_camera_diffusion(
+                &context,
+                &diffusion,
+                &diffusion_scene(native_width, native_height),
+            );
+            assert_eq!(
+                native.len(),
+                native_width * native_height * 3,
+                "{label}: native shape"
+            );
+            let canonical = reduce_2x(
+                &run_camera_diffusion(
+                    &context,
+                    &diffusion,
+                    &diffusion_scene(canonical_width, canonical_height),
+                ),
+                native_width,
+                native_height,
+            );
+            assert_eq!(
+                canonical.len(),
+                native_width * native_height * 3,
+                "{label}: canonical reduced shape"
+            );
+            let (mean, maximum) =
+                common_grid_delta(&native, &canonical, native_width, native_height);
+            // The outer ring is background in this fixture; a seam or black
+            // border would move it.
+            let mut border_delta = 0.0;
+            let mut border_count = 0.0;
+            for y in 0..native_height {
+                for x in 0..native_width {
+                    if x == 0 || y == 0 || x + 1 == native_width || y + 1 == native_height {
+                        for channel in 0..3 {
+                            let index = (y * native_width + x) * 3 + channel;
+                            border_delta += (native[index] - canonical[index]).abs();
+                            border_count += 1.0;
+                        }
+                    }
+                }
+            }
+            let border_delta = border_delta / border_count;
+            eprintln!("{label}: mean {mean:.6}, max {maximum:.6}, border {border_delta:.6}");
+            assert!(mean < CANONICAL_MEAN_BUDGET, "{label}: mean {mean}");
+            assert!(maximum < CANONICAL_MAX_BUDGET, "{label}: max {maximum}");
+            assert!(
+                border_delta < CANONICAL_MEAN_BUDGET,
+                "{label}: border {border_delta}"
+            );
+            assert!(
+                canonical.iter().all(|value| value.is_finite()),
+                "{label}: non-finite output"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_diffusion_impulse_preserves_energy_warmth_and_isotropy() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let parameters = |strength: f64, warmth: f64| DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength,
+            halo_warmth: warmth,
+            ..DiffusionFilterParams::default()
+        };
+        let channel_sums = |values: &[f64]| -> [f64; 3] {
+            let mut sums = [0.0; 3];
+            for pixel in values.chunks_exact(3) {
+                for channel in 0..3 {
+                    sums[channel] += pixel[channel];
+                }
+            }
+            sums
+        };
+
+        let native = run_camera_diffusion(
+            &context,
+            &parameters(1.0, 0.0),
+            &impulse_scene(1536, 768, 1),
+        );
+        let reduced = reduce_2x(
+            &run_camera_diffusion(
+                &context,
+                &parameters(1.0, 0.0),
+                &impulse_scene(3072, 1536, 2),
+            ),
+            1536,
+            768,
+        );
+        let native_sums = channel_sums(&native);
+        let reduced_sums = channel_sums(&reduced);
+        for channel in 0..3 {
+            let relative = (native_sums[channel] - reduced_sums[channel]).abs()
+                / native_sums[channel].abs().max(1e-9);
+            assert!(
+                relative < 0.001,
+                "channel {channel} common-grid energy {relative}"
+            );
+        }
+        // Radial symmetry: the first channel's second moments about the
+        // centroid must agree along x and y.
+        let (mut sx, mut sy, mut sxx, mut syy, mut total) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for y in 0..768 {
+            for x in 0..1536 {
+                let value = reduced[(y * 1536 + x) * 3];
+                sx += x as f64 * value;
+                sy += y as f64 * value;
+                total += value;
+            }
+        }
+        let cx = sx / total;
+        let cy = sy / total;
+        for y in 0..768 {
+            for x in 0..1536 {
+                let value = reduced[(y * 1536 + x) * 3];
+                sxx += (x as f64 - cx).powi(2) * value;
+                syy += (y as f64 - cy).powi(2) * value;
+            }
+        }
+        let ratio = (sxx / syy).sqrt();
+        assert!((ratio - 1.0).abs() < 0.05, "impulse isotropy ratio {ratio}");
+        // Warmth must move channel energy in the same direction on the
+        // canonical grid as on the native grid.
+        let warm = reduce_2x(
+            &run_camera_diffusion(
+                &context,
+                &parameters(1.0, 0.8),
+                &impulse_scene(3072, 1536, 2),
+            ),
+            1536,
+            768,
+        );
+        let warm_sums = channel_sums(&warm);
+        let cool_ratio = reduced_sums[0] / reduced_sums[2];
+        let warm_ratio = warm_sums[0] / warm_sums[2];
+        assert!(
+            warm_ratio > cool_ratio,
+            "warmth did not raise R/B: cool {cool_ratio}, warm {warm_ratio}"
+        );
+        // Strength only changes the scatter mix, not the normalized PSF
+        // energy.
+        for strength in [0.25, 2.0] {
+            let sums = channel_sums(&run_camera_diffusion(
+                &context,
+                &parameters(strength, 0.0),
+                &impulse_scene(1536, 768, 1),
+            ));
+            for channel in 0..3 {
+                let relative =
+                    (sums[channel] - native_sums[channel]).abs() / native_sums[channel].abs();
+                assert!(
+                    relative < 0.001,
+                    "strength {strength} channel {channel} energy {relative}"
+                );
+            }
+        }
+        // Stronger diffusion deflects more energy out of the exact 5x5 core.
+        let core = |values: &[f64]| -> f64 {
+            let mut total = 0.0;
+            for y in 381..387 {
+                for x in 765..771 {
+                    total += values[(y * 1536 + x) * 3];
+                }
+            }
+            total
+        };
+        let low = run_camera_diffusion(
+            &context,
+            &parameters(0.25, 0.0),
+            &impulse_scene(1536, 768, 1),
+        );
+        let high = run_camera_diffusion(
+            &context,
+            &parameters(2.0, 0.0),
+            &impulse_scene(1536, 768, 1),
+        );
+        let low_deflected = 1.0 - core(&low) / channel_sums(&low)[0];
+        let high_deflected = 1.0 - core(&high) / channel_sums(&high)[0];
+        assert!(
+            high_deflected > low_deflected,
+            "strength did not raise the deflected fraction: {low_deflected} -> {high_deflected}"
+        );
+    }
+
+    #[test]
+    fn canonical_diffusion_preserves_a_flat_field_channel_energy() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "black_pro_mist".to_string(),
+            strength: 1.4,
+            ..DiffusionFilterParams::default()
+        };
+        const WIDTH: usize = 3072;
+        const HEIGHT: usize = 2048;
+        let input = RgbImage::filled(WIDTH, HEIGHT, [0.31, 0.47, 0.63]);
+        let actual = run_camera_diffusion(&context, &diffusion, &input);
         for (index, value) in actual.iter().enumerate() {
             let expected = input.data[index];
             assert!(

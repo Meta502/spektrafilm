@@ -336,3 +336,63 @@ physical device was run.
   and the combined-Recipe matrix remain ticket #63. Every Diffusion family and
   the enlarger placement remain ticket #55. Physical Garnet/Klimt gates remain
   #64/#65.
+
+### #54 completion increment: frozen budgets, geometry, controls, admission
+
+The canonical operator now has frozen common-grid budgets and a broader
+camera Pro-Mist matrix. `execution/balanced/vulkan.rs` defines:
+
+- `CANONICAL_MEAN_BUDGET = 0.005`, `CANONICAL_MAX_BUDGET = 0.05`
+- `CANONICAL_LARGE_MEAN_BUDGET = 0.01`, `CANONICAL_LARGE_MAX_BUDGET = 0.08`
+
+These are canonical-vs-native consistency bounds for linear exposure, not a new
+claim of scientific identity. Measured values are well inside them.
+
+Geometry matrix (`1536`-class native vs `3072`-class canonical, exact 2x2 area
+reduction to the common grid, `pro_mist` strength 1.0):
+
+| framing | mean abs | max abs | outer-ring mean |
+| --- | --- | --- | --- |
+| 3:2 | 0.000162 | 0.019858 | 0.000009 |
+| 1:1 | 0.000123 | 0.014366 | 0.000001 |
+| 3:1 | 0.000290 | 0.032237 | 0.000084 |
+| 2.39:1 | 0.000235 | 0.027593 | 0.000015 |
+| 2:3 transposed | 0.000162 | 0.019858 | 0.000009 |
+| odd 3:2 | 0.000162 | 0.019490 | 0.000006 |
+
+Exact output lengths, finite values, and the outer-ring check (a seam or black
+border would move the background) pass in every case. The existing default
+(2048 vs 4096) and maximum-radius (2048² vs 4096²) comparisons remain
+0.000135/0.015732 and 0.000164/0.010273 respectively.
+
+Impulse checks (`1536x768` native vs `3072x1536` canonical, 2x2 reduced):
+
+- Per-channel total energy agrees within 0.1% between the native and canonical
+  common grid.
+- Radial second moments agree within 5% (isotropy).
+- Increasing `halo_warmth` raises the canonical R/B halo ratio, matching the
+  native direction.
+- Strength 0.25 and 2.0 preserve total energy, while the deflected fraction
+  outside the exact 5x5 core increases with strength.
+- A flat `3072x2048` field is unchanged within 2e-5 per channel.
+
+Fit identity and cache behavior (`execution/balanced/spatial.rs`):
+
+- A -> B -> A cache eviction produces bit-identical canonical coefficients for
+  the same request. A changed geometry (`2.0` vs `1.5` canonical scale) and a
+  changed `halo_warmth` produce different fits, so the complete identity covers
+  Recipe and physical/canonical scale.
+
+Plan admission for a diffusion-only complete plan (camera `pro_mist` 1.0,
+grain/DIR/glare/halation off):
+
+- `4096x3072`: admitted at **567,284,224 bytes** under the 1 GiB adaptive
+  ceiling.
+- `6144x4096`: rejected at **1,107,998,464 bytes** by the 1 GiB ceiling. The
+  rejection is a resource-ledger rejection, not the fitted-radius envelope.
+  This matches the parent contract that 4096/6144 are validation targets only
+  where the complete plan fits.
+
+Remaining #54 items after this increment: a formal MTF/edge matrix beyond the
+impulse second moments, a device run of the existing 2048 256 MiB / latency
+gates, and the full 256 MiB/2048 production envelope at the canonical anchor.

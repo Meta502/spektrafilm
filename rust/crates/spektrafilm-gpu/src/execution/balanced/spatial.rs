@@ -124,3 +124,47 @@ pub(super) fn get(
 type SpatialCacheEntry = (String, Arc<SpatialPreparation>);
 
 static CACHE: OnceLock<Mutex<Option<SpatialCacheEntry>>> = OnceLock::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_fit_reuse_and_eviction_are_output_neutral() {
+        let mut parameters = super::super::grain_only_fixture();
+        parameters.camera.diffusion_filter.active = true;
+        parameters.camera.diffusion_filter.filter_family = "pro_mist".to_string();
+        parameters.camera.diffusion_filter.strength = 1.0;
+
+        let first = get(&parameters, "recipe-a", 2048, 1536).unwrap();
+        let first_fit = first.camera_diffusion.clone().unwrap();
+        // Constructing a different request retires the previous cache entry.
+        let _other = get(&parameters, "recipe-b", 2048, 1536).unwrap();
+        let again = get(&parameters, "recipe-a", 2048, 1536).unwrap();
+        let again_fit = again.camera_diffusion.clone().unwrap();
+        assert_eq!(
+            first_fit, again_fit,
+            "cache eviction changed the fitted coefficients"
+        );
+
+        // The complete identity includes geometry: a different canonical scale
+        // is a different fit, not a reused one.
+        let larger = get(&parameters, "recipe-a", 4096, 3072).unwrap();
+        let larger_fit = larger.camera_diffusion.clone().unwrap();
+        assert!(larger_fit.canonical);
+        assert!((larger_fit.canonical_scale - 2.0).abs() < 1e-12);
+        let canonical = get(&parameters, "recipe-a", 3072, 2048).unwrap();
+        assert!((canonical.camera_diffusion.as_ref().unwrap().canonical_scale - 1.5).abs() < 1e-12);
+        assert!(!first_fit.canonical);
+        assert!((first_fit.canonical_scale - 1.0).abs() < 1e-12);
+
+        // A changed Recipe parameter must not reuse the previous coefficients.
+        parameters.camera.diffusion_filter.halo_warmth = 0.6;
+        let warm = get(&parameters, "recipe-a", 2048, 1536).unwrap();
+        let warm_fit = warm.camera_diffusion.clone().unwrap();
+        assert_ne!(
+            first_fit.residual, warm_fit.residual,
+            "warmth did not change the fitted residual"
+        );
+    }
+}
