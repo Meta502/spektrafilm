@@ -24,6 +24,7 @@ use crate::runtime::services::{
 };
 use crate::util::autoexposure::measure_autoexposure_ev;
 use crate::util::gamut_compression::compress_rgb;
+use crate::util::optical_scale::canonical_pixel_scale;
 use crate::util::spectral_upsampling::{rgb_to_raw_hanatos2025, rgb_to_raw_mallett2019};
 use rayon::prelude::*;
 
@@ -236,6 +237,7 @@ impl FilmingStage {
             false,
             self.settings.use_fast_stats,
             self.rng_seed,
+            self.camera.film_format_mm,
         )
     }
 
@@ -479,6 +481,7 @@ pub struct ScanningStage {
     pub io: IOParams,
     pub settings: SettingsParams,
     pub rng_seed: u64,
+    pub film_format_mm: f64,
 }
 
 impl ScanningStage {
@@ -487,9 +490,10 @@ impl ScanningStage {
         density_channels: &RgbImage,
         lut: &mut SpectralLUTService,
         color_ref: &mut ColorReferenceService,
+        pixel_size_um: f64,
     ) -> Result<RgbImage> {
         let mut rgb = self.density_to_rgb(density_channels, lut, color_ref)?;
-        rgb = self.apply_blur_and_unsharp(&rgb);
+        rgb = self.apply_blur_and_unsharp(&rgb, pixel_size_um);
         self.apply_cctf_encoding(&rgb)
     }
 
@@ -564,9 +568,14 @@ impl ScanningStage {
         )
     }
 
-    fn apply_blur_and_unsharp(&self, rgb: &RgbImage) -> RgbImage {
-        let mut out = apply_gaussian_blur(rgb, self.scanner.lens_blur);
+    fn apply_blur_and_unsharp(&self, rgb: &RgbImage, pixel_size_um: f64) -> RgbImage {
+        // Scanner lens blur and unsharp radius are stored as canonical-2048
+        // reference pixels. Convert through the effective physical pitch so the
+        // 2048 response is anchored; the unsharp gain is unchanged.
+        let scale = canonical_pixel_scale(pixel_size_um, self.film_format_mm);
+        let mut out = apply_gaussian_blur(rgb, self.scanner.lens_blur * scale);
         let [sigma, amount] = self.scanner.unsharp_mask;
+        let sigma = sigma * scale;
         if sigma > 0.0 && amount > 0.0 {
             out = apply_unsharp_mask(&out, sigma, amount);
         }

@@ -5,6 +5,7 @@ from spektrafilm.model.density_curves import interp_density_cmy_layers
 from spektrafilm.runtime.params_schema import GrainParams
 from spektrafilm.utils.fast_stats import fast_binomial, fast_poisson, fast_lognormal_from_mean_std
 from spektrafilm.utils.fast_gaussian_filter import fast_gaussian_filter
+from spektrafilm.utils.optical_scale import canonical_pixel_scale
 
 ################################################################################
 # Grain (very simple model)
@@ -73,13 +74,19 @@ def apply_grain_to_density(density_cmy,
                            grain_blur=1.0,
                            n_sub_layers=1,
                            fixed_seed=None,
+                           film_format_mm=35.0,
                            ):
     density_min = np.array(density_min)
     density_max = density_max_curves + density_min
     pixel_area_um2 = pixel_size_um**2
     particle_area_um2 = particle_area_um2*np.array(particle_scale)
     n_particles_per_pixel = pixel_area_um2/particle_area_um2
-    sigma_blur_pixel = grain_blur
+    # Stored grain.blur is a canonical-2048 reference pixel value. Convert it
+    # through the effective physical pitch so the 2048 response is anchored and
+    # other geometries keep the same physical post-blur. There is no hard
+    # subpixel activation gate: the area-integrated Gaussian approaches identity
+    # continuously.
+    sigma_blur_pixel = grain_blur * canonical_pixel_scale(pixel_size_um, film_format_mm)
     
     if fixed_seed is not None:
         seed = None
@@ -101,7 +108,7 @@ def apply_grain_to_density(density_cmy,
     density_cmy_out /= n_sub_layers
     density_cmy_out -= density_min
     
-    if sigma_blur_pixel>0.4:
+    if sigma_blur_pixel>0:
         # density_cmy_out = scipy.ndimage.gaussian_filter(density_cmy_out, (sigma_blur_pixel, sigma_blur_pixel, 0))
         density_cmy_out = fast_gaussian_filter(density_cmy_out, sigma_blur_pixel)
         
@@ -122,6 +129,7 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
                                   grain_micro_structure=(0.1, 30),
                                   fixed_seed=None,
                                   use_fast_stats=False,
+                                  film_format_mm=35.0,
                                   ):
     density_max_total = np.sum(density_max_layers, axis=0) # [sublayers,rgb]
     density_max_fractions = density_max_layers/density_max_total[None,:]
@@ -157,9 +165,10 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
 
     # final
     density_cmy_out -= density_min
-    if grain_blur>0:
-        # density_cmy_out = scipy.ndimage.gaussian_filter(density_cmy_out, (grain_blur, grain_blur, 0))
-        density_cmy_out = fast_gaussian_filter(density_cmy_out, grain_blur)
+    sigma_blur_pixel = grain_blur * canonical_pixel_scale(pixel_size_um, film_format_mm)
+    if sigma_blur_pixel>0:
+        # density_cmy_out = scipy.ndimage.gaussian_filter(density_cmy_out, (sigma_blur_pixel, sigma_blur_pixel, 0))
+        density_cmy_out = fast_gaussian_filter(density_cmy_out, sigma_blur_pixel)
     return density_cmy_out
 
 
@@ -172,6 +181,7 @@ def apply_grain(
     profile_type,
     bypass_grain=False,
     use_fast_stats=False,
+    film_format_mm=35.0,
 ):
     if not grain.active or bypass_grain:
         return density_cmy
@@ -188,6 +198,7 @@ def apply_grain(
             grain_uniformity=grain.uniformity,
             grain_blur=grain.blur,
             n_sub_layers=grain.n_sub_layers,
+            film_format_mm=film_format_mm,
         )
 
     density_cmy_layers = interp_density_cmy_layers(
@@ -210,6 +221,7 @@ def apply_grain(
         grain_blur_dye_clouds_um=grain.blur_dye_clouds_um,
         grain_micro_structure=grain.micro_structure,
         use_fast_stats=use_fast_stats,
+        film_format_mm=film_format_mm,
     )
 
 # TODO: make grain parameter with RMS granularity

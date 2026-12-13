@@ -11,6 +11,7 @@ from spektrafilm.model.glare import add_glare
 from spektrafilm.model.illuminants import standard_illuminant
 from spektrafilm.utils.conversions import density_to_light
 from spektrafilm.utils.gamut_compression import compress_rgb
+from spektrafilm.utils.optical_scale import canonical_pixel_scale
 
 
 class ScanningStage:
@@ -25,6 +26,7 @@ class ScanningStage:
         settings_params,
         lut_service,
         color_reference_service,
+        resize_service,
     ):
         self._film = film
         self._film_render = film_render_params
@@ -35,6 +37,7 @@ class ScanningStage:
         self._settings = settings_params
         self._lut_service = lut_service
         self._color_reference_service = color_reference_service
+        self._resize_service = resize_service
         
         self.cmy_to_log_xyz = self._return_callable_cmy_to_log_xyz()
         
@@ -121,8 +124,17 @@ class ScanningStage:
         return cmy_to_log_xyz
 
     def _apply_blur_and_unsharp(self, rgb: np.ndarray) -> np.ndarray:
-        rgb = apply_gaussian_blur(rgb, self._scanner.lens_blur)
+        # Scanner lens blur and unsharp radius are stored as canonical-2048
+        # reference pixels. Convert through the effective physical pitch so the
+        # 2048 response is anchored and other geometries keep the same physical
+        # optical response. The unsharp gain is dimensionless and unchanged.
+        scale = canonical_pixel_scale(
+            self._resize_service.pixel_size_um,
+            self._resize_service.film_format_mm,
+        )
+        rgb = apply_gaussian_blur(rgb, self._scanner.lens_blur * scale)
         sigma, amount = self._scanner.unsharp_mask
+        sigma = sigma * scale
         if sigma > 0 and amount > 0:
             rgb = apply_unsharp_mask(rgb, sigma=sigma, amount=amount)
         return rgb

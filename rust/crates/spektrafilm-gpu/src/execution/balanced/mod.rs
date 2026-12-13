@@ -86,9 +86,12 @@ impl BalancedRecipe {
         )?;
         let camera_lens =
             filters::camera_lens(&self.parameters, geometry.width(), geometry.height())?;
-        let grain_blur = filters::grain_blur(&self.parameters)?;
-        let scanner_lens = filters::scanner_lens(&self.parameters)?;
-        let scanner_unsharp = filters::scanner_unsharp(&self.parameters)?;
+        let grain_blur =
+            filters::grain_blur(&self.parameters, geometry.width(), geometry.height())?;
+        let scanner_lens =
+            filters::scanner_lens(&self.parameters, geometry.width(), geometry.height())?;
+        let scanner_unsharp =
+            filters::scanner_unsharp(&self.parameters, geometry.width(), geometry.height())?;
         let dir = dir::plan(&self.parameters, geometry.width(), geometry.height())?;
         let mut stages = Vec::new();
         if self.parameters.camera.sensor_chroma_denoise > 0.0 {
@@ -1083,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn grain_blur_keeps_the_scalar_non_layered_threshold() {
+    fn grain_blur_has_a_continuous_positive_blur_gate() {
         let plan = |blur: f64| {
             let mut parameters = vertical_fixture();
             parameters.debug.deactivate_spatial_effects = false;
@@ -1110,7 +1113,18 @@ mod tests {
                 )
                 .unwrap()
         };
-        assert!(!plan(0.4)
+        // Canonical-2048 pixel conversion plus the continuous area-integrated
+        // response: any positive stored blur is planned; only exact zero is a
+        // no-op. The old 0.4 px activation gate is gone.
+        assert!(!plan(0.0)
+            .stages()
+            .iter()
+            .any(|stage| stage.contract.name == "grain_blur"));
+        assert!(plan(0.1)
+            .stages()
+            .iter()
+            .any(|stage| stage.contract.name == "grain_blur"));
+        assert!(plan(0.4)
             .stages()
             .iter()
             .any(|stage| stage.contract.name == "grain_blur"));
@@ -1356,13 +1370,19 @@ mod tests {
             .iter()
             .any(|stage| stage.contract.name == "grain_blur"));
 
-        // The single-layer model keeps no persistent plane and the 0.4 gate.
+        // The single-layer model keeps no persistent plane and uses the same
+        // continuous positive-blur gate (no 0.4 px activation).
         let mut single = grain_only_fixture();
         single.film_render.grain.active = true;
         single.film_render.grain.sublayers_active = false;
-        single.film_render.grain.blur = 0.1;
+        single.film_render.grain.blur = 0.0;
         assert_eq!(grain_planes(&single), 0);
         assert!(!plan(&single)
+            .stages()
+            .iter()
+            .any(|stage| stage.contract.name == "grain_blur"));
+        single.film_render.grain.blur = 0.1;
+        assert!(plan(&single)
             .stages()
             .iter()
             .any(|stage| stage.contract.name == "grain_blur"));

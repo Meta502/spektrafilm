@@ -55,6 +55,7 @@ pub fn develop(
     bypass_grain: bool,
     use_fast_stats: bool,
     rng_seed: u64,
+    film_format_mm: f64,
 ) -> RgbImage {
     let mins = [
         density_curves
@@ -95,6 +96,7 @@ pub fn develop(
         bypass_grain,
         use_fast_stats,
         rng_seed,
+        film_format_mm,
     )
 }
 

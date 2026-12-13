@@ -139,3 +139,25 @@ revision; the non-spatial fixtures were numerically identical and left untouched
 The Microstructure per-channel-independence defect and the Print-glare
 pixel-valued blur remain open for tickets #61 and #62 respectively.
 
+## Post-change result (tickets #58 and #59)
+
+Scanner lens-blur, scanner unsharp radius, and single-layer Grain post-blur are
+now interpreted as **canonical-2048 reference pixels** and converted through the
+effective physical pitch (`canonical_reference_pitch_um / pixel_size_um`). At the
+2048 anchor the stored value is unchanged; at 3072 it scales by 1.5, so the
+physical optical response is preserved. The unsharp gain and the Grain particle
+model are unchanged. The Grain post-blur's hard `> 0.4 px` gate is removed: the
+area-integrated Gaussian approaches identity continuously, so small stored
+values are no longer silently dropped.
+
+Host coverage added in `tests/test_optical_scale.py`,
+`tests/test_scanner_canonical.py`, and `tests/test_grain_canonical.py` verifies
+the 2048 anchor, 3072 scaling, physical scanner MTF/overshoot stability,
+equal-area Grain moments, and the removal of the subpixel gate. The
+`diffusion_gray` and `spatial_gray` parity fixtures were regenerated for the
+scanner-unsharp arithmetic change; non-spatial fixtures were numerically
+identical and left untouched. Rust and Balanced GPU conformance share the same
+canonical scale helper and the lens/scanner differential test now exercises
+meaningful post-scale sigmas on both sides of the old 3-px boundary.
+
+

@@ -63,6 +63,7 @@ impl SimulationPipeline {
             io: params.io.clone(),
             settings: params.settings.clone(),
             rng_seed: 0,
+            film_format_mm: params.camera.film_format_mm,
         };
         let mut pipeline = Self {
             params,
@@ -262,7 +263,12 @@ impl SimulationPipeline {
                 return Ok(cmy);
             }
             if self.params.io.scan_film {
-                return self.scanning.scan(&cmy, &mut self.lut, &mut self.color_ref);
+                return self.scanning.scan(
+                    &cmy,
+                    &mut self.lut,
+                    &mut self.color_ref,
+                    self.resize.pixel_size_um.unwrap_or(1.0),
+                );
             }
             current = self.printing.expose(
                 &cmy,
@@ -278,9 +284,12 @@ impl SimulationPipeline {
             if collect_rank == 5 {
                 return Ok(cmy_print);
             }
-            return self
-                .scanning
-                .scan(&cmy_print, &mut self.lut, &mut self.color_ref);
+            return self.scanning.scan(
+                &cmy_print,
+                &mut self.lut,
+                &mut self.color_ref,
+                self.resize.pixel_size_um.unwrap_or(1.0),
+            );
         }
 
         if inject_rank == 4 {
@@ -291,17 +300,23 @@ impl SimulationPipeline {
             if collect_rank == 5 {
                 return Ok(cmy_print);
             }
-            return self
-                .scanning
-                .scan(&cmy_print, &mut self.lut, &mut self.color_ref);
+            return self.scanning.scan(
+                &cmy_print,
+                &mut self.lut,
+                &mut self.color_ref,
+                self.resize.pixel_size_um.unwrap_or(1.0),
+            );
         }
         if inject_rank == 5 {
             if collect_rank == 5 {
                 return Ok(current);
             }
-            return self
-                .scanning
-                .scan(&current, &mut self.lut, &mut self.color_ref);
+            return self.scanning.scan(
+                &current,
+                &mut self.lut,
+                &mut self.color_ref,
+                self.resize.pixel_size_um.unwrap_or(1.0),
+            );
         }
         Ok(current)
     }

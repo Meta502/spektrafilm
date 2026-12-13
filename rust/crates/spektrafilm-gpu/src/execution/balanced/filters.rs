@@ -3,6 +3,7 @@
 use spektrafilm::error::Result;
 use spektrafilm::params::RuntimePhotoParams;
 use spektrafilm::util::fast_gaussian_filter::{gaussian_kernel_area, GAUSSIAN_SUPPORT_TRUNCATE};
+use spektrafilm::util::optical_scale::canonical_pixel_scale;
 
 use super::require;
 
@@ -75,6 +76,12 @@ fn pixel_size_um(parameters: &RuntimePhotoParams, width: usize, height: usize) -
     parameters.camera.film_format_mm * 1000.0 / width.max(height) as f64
 }
 
+/// Convert a stored canonical-2048 pixel value to current pixel units.
+fn canonical(parameters: &RuntimePhotoParams, value: f64, width: usize, height: usize) -> f64 {
+    let pixel = pixel_size_um(parameters, width, height);
+    value * canonical_pixel_scale(pixel, parameters.camera.film_format_mm)
+}
+
 pub(super) fn camera_lens(
     parameters: &RuntimePhotoParams,
     width: usize,
@@ -87,35 +94,46 @@ pub(super) fn camera_lens(
     FilterSpec::new(sigma)
 }
 
-/// Scanner blur is expressed in pixels, exactly like the scalar model.
-pub(super) fn scanner_lens(parameters: &RuntimePhotoParams) -> Result<Option<FilterSpec>> {
-    FilterSpec::new(parameters.scanner.lens_blur)
+/// Scanner blur is stored as canonical-2048 reference pixels.
+pub(super) fn scanner_lens(
+    parameters: &RuntimePhotoParams,
+    width: usize,
+    height: usize,
+) -> Result<Option<FilterSpec>> {
+    FilterSpec::new(canonical(
+        parameters,
+        parameters.scanner.lens_blur,
+        width,
+        height,
+    ))
 }
 
 pub(super) fn scanner_unsharp(
     parameters: &RuntimePhotoParams,
+    width: usize,
+    height: usize,
 ) -> Result<Option<(FilterSpec, f64)>> {
     let [sigma, amount] = parameters.scanner.unsharp_mask;
     if !(sigma > 0.0 && amount > 0.0) {
         return Ok(None);
     }
+    let sigma = canonical(parameters, sigma, width, height);
     Ok(FilterSpec::new(sigma)?.map(|spec| (spec, amount)))
 }
 
-/// The scalar grain blur gate depends on the model: the layered path blurs the
-/// developed density for any positive `grain.blur`, while the single-layer path
-/// keeps the historical `> 0.4` pixels gate. Layered dye-cloud and
-/// microstructure filters are owned by the grain stage itself.
-pub(super) fn grain_blur(parameters: &RuntimePhotoParams) -> Result<Option<FilterSpec>> {
+/// Grain post-blur is stored as canonical-2048 reference pixels; there is no
+/// hard subpixel activation gate (the area-integrated Gaussian approaches
+/// identity continuously).
+pub(super) fn grain_blur(
+    parameters: &RuntimePhotoParams,
+    width: usize,
+    height: usize,
+) -> Result<Option<FilterSpec>> {
     let grain = &parameters.film_render.grain;
-    if !grain.active {
+    if !grain.active || !(grain.blur > 0.0) {
         return Ok(None);
     }
-    let threshold = if grain.sublayers_active { 0.0 } else { 0.4 };
-    if !(grain.blur > threshold) {
-        return Ok(None);
-    }
-    FilterSpec::new(grain.blur)
+    FilterSpec::new(canonical(parameters, grain.blur, width, height))
 }
 
 /// Print glare uses the same scalar/Reference filter once the field exists.

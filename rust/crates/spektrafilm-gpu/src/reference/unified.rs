@@ -39,6 +39,7 @@ use spektrafilm::model::color_filters::{compute_band_pass_filter, DichroicFilter
 use spektrafilm::model::diffusion::{diffusion_filter_halo_px, diffusion_filter_scatter};
 use spektrafilm::params::DiffusionFilterParams;
 use spektrafilm::runtime::stages::{nanmax_columns, nanmin_columns};
+use spektrafilm::util::optical_scale::canonical_pixel_scale;
 use spektrafilm::{
     RuntimePhotoParams, Simulator, TAP_CMY_FILM, TAP_CMY_PRINT, TAP_LOG_E_FILM, TAP_LOG_E_PRINT,
     TAP_RGB_IN, TAP_RGB_OUT, TAP_RGB_PRE,
@@ -3642,8 +3643,17 @@ impl UnifiedPreparedSimulation {
                 &output,
                 &curves,
             )?;
-            return if grain.blur > 0.4 {
-                self.gaussian(frame, &output, [grain.blur; 3])
+            return if grain.blur > 0.0 {
+                let scale = canonical_pixel_scale(
+                    self.pixel_size_um(frame),
+                    self.state.parameters.camera.film_format_mm,
+                );
+                let sigma = grain.blur * scale;
+                if sigma > 0.0 {
+                    self.gaussian(frame, &output, [sigma; 3])
+                } else {
+                    Ok(output)
+                }
             } else {
                 Ok(output)
             };
@@ -3786,7 +3796,16 @@ impl UnifiedPreparedSimulation {
             &curves,
         )?;
         if grain.blur > 0.0 {
-            self.gaussian(frame, &output, [grain.blur; 3])
+            let scale = canonical_pixel_scale(
+                self.pixel_size_um(frame),
+                self.state.parameters.camera.film_format_mm,
+            );
+            let sigma = grain.blur * scale;
+            if sigma > 0.0 {
+                self.gaussian(frame, &output, [sigma; 3])
+            } else {
+                Ok(output)
+            }
         } else {
             Ok(output)
         }
@@ -4707,15 +4726,20 @@ impl UnifiedPreparedSimulation {
             current = compressed;
         }
 
+        let scanner_scale = canonical_pixel_scale(
+            self.pixel_size_um(&frame),
+            self.state.parameters.camera.film_format_mm,
+        );
         if self.state.parameters.scanner.lens_blur > 0.0 {
             current = self.gaussian(
                 &mut frame,
                 &current,
-                [self.state.parameters.scanner.lens_blur; 3],
+                [self.state.parameters.scanner.lens_blur * scanner_scale; 3],
             )?;
         }
         frame.mark("scanner linear-RGB lens blur");
         let [unsharp_sigma, unsharp_amount] = self.state.parameters.scanner.unsharp_mask;
+        let unsharp_sigma = unsharp_sigma * scanner_scale;
         if unsharp_sigma > 0.0 && unsharp_amount > 0.0 {
             let blurred = self.gaussian(&mut frame, &current, [unsharp_sigma; 3])?;
             let sharpened = frame.allocate()?;

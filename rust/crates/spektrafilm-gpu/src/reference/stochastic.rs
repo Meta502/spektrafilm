@@ -389,7 +389,7 @@ fn run_single(harness: &Harness, image: &RgbImage, config: &SingleConfig) -> Vec
     parameters.particle_scale = xyz4(config.particle_scale);
     parameters.uniformity = xyz4(config.uniformity);
 
-    let final_blur = config.grain_blur > 0.4;
+    let final_blur = config.grain_blur > 0.0;
     let mut graph = ComputeGraph::new(&harness.context, 1 + usize::from(final_blur) * 5).unwrap();
     harness.dispatch(&mut graph, &buffers, parameters);
     if final_blur {
@@ -1172,7 +1172,7 @@ fn expected_single_value(density: f64, channel: usize, config: &SingleConfig) ->
 }
 
 #[test]
-fn single_density_grain_averages_repetitions_and_honors_area_saturation_and_blur_threshold() {
+fn single_density_grain_averages_repetitions_and_honors_area_saturation_and_continuous_blur() {
     let Some(harness) = Harness::new() else {
         eprintln!("no Vulkan 1.1 compute adapter; skipping single-density grain test");
         return;
@@ -1257,14 +1257,26 @@ fn single_density_grain_averages_repetitions_and_honors_area_saturation_and_blur
             ..config.clone()
         },
     );
-    assert_eq!(
+    assert_ne!(
         unblurred, at_threshold,
-        "single-density Gaussian must require blur > 0.4"
+        "any positive single-density blur must be applied continuously"
     );
     assert_ne!(unblurred, blurred);
     let before = high_frequency_energy(&unblurred, constant.width, constant.height);
+    let at_threshold_energy = high_frequency_energy(&at_threshold, constant.width, constant.height);
     let after = high_frequency_energy(&blurred, constant.width, constant.height);
-    eprintln!("single grain high-frequency energy before={before:.6e}, after={after:.6e}");
+    eprintln!(
+        "single grain high-frequency energy before={before:.6e}, \
+         at 0.4={at_threshold_energy:.6e}, after={after:.6e}"
+    );
+    assert!(
+        at_threshold_energy < before * 0.999,
+        "the 0.4 px case must no longer be an exact bypass"
+    );
+    assert!(
+        at_threshold_energy > after,
+        "the 0.4 px case must be weaker than the 0.85 px case"
+    );
     assert!(
         after < before * 0.7,
         "final grain blur did not use the Gaussian stage"

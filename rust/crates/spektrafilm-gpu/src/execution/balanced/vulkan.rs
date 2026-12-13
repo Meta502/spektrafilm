@@ -599,8 +599,15 @@ impl VulkanAdapter {
         let geometry = plan.geometry();
         let host_tables = super::layout::tables(&recipe.parameters)?;
         let calibration = super::calibration::compute(&recipe.parameters)?;
-        let scanner_spatial = super::filters::scanner_lens(&recipe.parameters)?.is_some()
-            || super::filters::scanner_unsharp(&recipe.parameters)?.is_some();
+        let scanner_spatial =
+            super::filters::scanner_lens(&recipe.parameters, geometry.width(), geometry.height())?
+                .is_some()
+                || super::filters::scanner_unsharp(
+                    &recipe.parameters,
+                    geometry.width(),
+                    geometry.height(),
+                )?
+                .is_some();
         let spatial = super::spatial::get(
             &recipe.parameters,
             &recipe.sha256,
@@ -1365,22 +1372,34 @@ impl VulkanAdapter {
             actual += bytes;
             self.camera_lens_blur = Some(filter);
         }
-        if let Some(spec) =
-            super::filters::grain_blur(&self.recipe.parameters).map_err(shell_error)?
+        if let Some(spec) = super::filters::grain_blur(
+            &self.recipe.parameters,
+            self.geometry.width(),
+            self.geometry.height(),
+        )
+        .map_err(shell_error)?
         {
             let (filter, bytes) = self.build_filter(&spec, None)?;
             actual += bytes;
             self.grain_blur = Some(filter);
         }
-        if let Some(spec) =
-            super::filters::scanner_lens(&self.recipe.parameters).map_err(shell_error)?
+        if let Some(spec) = super::filters::scanner_lens(
+            &self.recipe.parameters,
+            self.geometry.width(),
+            self.geometry.height(),
+        )
+        .map_err(shell_error)?
         {
             let (filter, bytes) = self.build_filter(&spec, None)?;
             actual += bytes;
             self.scanner_lens_blur = Some(filter);
         }
-        if let Some((spec, amount)) =
-            super::filters::scanner_unsharp(&self.recipe.parameters).map_err(shell_error)?
+        if let Some((spec, amount)) = super::filters::scanner_unsharp(
+            &self.recipe.parameters,
+            self.geometry.width(),
+            self.geometry.height(),
+        )
+        .map_err(shell_error)?
         {
             let (filter, bytes) = self.build_filter(&spec, Some(amount as f32))?;
             actual += bytes;
@@ -3479,14 +3498,14 @@ mod tests {
         let mut scanner = super::super::vertical_fixture();
         isolate(&mut scanner);
         for (label, blur, unsharp) in [
-            ("scanner lens blur small sigma", 0.8, [0.0, 0.0]),
+            ("scanner lens blur small sigma", 20.0, [0.0, 0.0]),
             (
                 "scanner lens blur across the old 3 px boundary",
-                4.0,
+                85.0,
                 [0.0, 0.0],
             ),
-            ("scanner unsharp", 0.0, [0.5, 0.4]),
-            ("scanner blur and unsharp", 0.8, [0.5, 0.4]),
+            ("scanner unsharp", 0.0, [10.0, 0.4]),
+            ("scanner blur and unsharp", 20.0, [10.0, 0.4]),
         ] {
             scanner.scanner.lens_blur = blur;
             scanner.scanner.unsharp_mask = unsharp;
@@ -3495,8 +3514,8 @@ mod tests {
 
         let mut positive = super::super::positive_fixture();
         isolate(&mut positive);
-        positive.scanner.lens_blur = 0.7;
-        positive.scanner.unsharp_mask = [0.45, 0.35];
+        positive.scanner.lens_blur = 20.0;
+        positive.scanner.unsharp_mask = [10.0, 0.35];
         spatial_differential(
             "positive scanner blur and unsharp",
             context.clone(),

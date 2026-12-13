@@ -89,6 +89,7 @@ class SimulationPipeline:
             self.settings,
             self._lut_service,
             self._color_reference_service,
+            self._resize_service,
         )
 
         # timing communication

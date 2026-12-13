@@ -5,6 +5,7 @@ use crate::util::fast_gaussian_filter::gaussian_filter_channel;
 use crate::util::fast_stats::{
     fast_binomial_in_place, fast_lognormal_from_mean_std, fast_poisson, seeded, Rng64,
 };
+use crate::util::optical_scale::canonical_pixels_to_current;
 use rayon::prelude::*;
 
 fn nanmax(values: &[f64]) -> f64 {
@@ -133,7 +134,7 @@ pub fn apply_grain_to_density(
         }
         out.set_channel(ch, &acc);
     }
-    if grain_blur > 0.4 {
+    if grain_blur > 0.0 {
         out = fast_blur(&out, grain_blur);
     }
     out
@@ -421,10 +422,14 @@ pub fn apply_grain(
     bypass_grain: bool,
     use_fast_stats: bool,
     rng_seed: u64,
+    film_format_mm: f64,
 ) -> RgbImage {
     if !grain.active || bypass_grain {
         return density_cmy.clone();
     }
+    // Stored grain.blur is a canonical-2048 reference pixel value. Convert it
+    // through the effective physical pitch so the 2048 response is anchored.
+    let grain_blur = canonical_pixels_to_current(grain.blur, pixel_size_um, film_format_mm);
     if !grain.sublayers_active {
         let density_max = [
             nanmax(&density_curves.iter().map(|r| r[0]).collect::<Vec<_>>()),
@@ -439,7 +444,7 @@ pub fn apply_grain(
             grain.density_min,
             density_max,
             grain.uniformity,
-            grain.blur,
+            grain_blur,
             grain.n_sub_layers,
             Some(rng_seed),
         );
@@ -466,7 +471,7 @@ pub fn apply_grain(
         grain.particle_scale_layers,
         grain.density_min,
         grain.uniformity,
-        grain.blur,
+        grain_blur,
         grain.blur_dye_clouds_um,
         grain.micro_structure,
         use_fast_stats,

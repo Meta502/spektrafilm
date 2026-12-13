@@ -7,3 +7,5 @@ pub mod fast_stats;
 pub mod gamut_compression;
 pub mod lut;
 pub mod spectral_upsampling;
+
+pub mod optical_scale;
