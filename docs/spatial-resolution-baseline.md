@@ -428,3 +428,13 @@ host MobileBalanced artifact was used deliberately as the differential.
 Evidence: `out/garnet-gate-54/` (3072 maximum-radius case) and
 `out/garnet-gate-54/2048-native/` (256 MiB / 4 s case), including verdict,
 report, provenance, device log and cold/warm artifacts.
+
+### #54 edge-response check
+
+A narrow vertical step driven through the camera-diffusion stage at
+`1536x768` (native) and `3072x1536` (canonical, 2x2 reduced) gives a 10-90
+edge width of **20.836 px** native versus **21.446 px** canonical (relative
+difference **2.93%**), inside the 5% frozen check. The canonical edge response
+is monotonic, so the reflected reconstruction does not introduce ringing. This
+is the physical-MTF proxy for the camera Pro-Mist tracer; a full radial MTF
+sweep remains in the broader #63 matrix.

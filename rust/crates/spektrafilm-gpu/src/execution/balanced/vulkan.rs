@@ -4874,6 +4874,77 @@ mod tests {
     }
 
     #[test]
+    fn canonical_diffusion_edge_width_matches_native() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        // A narrow vertical step keeps the physical edge frequency above the
+        // diffusion cutoff while avoiding a hard-pixel alias.
+        let scene = |width: usize, height: usize| {
+            RgbImage::from_fn(width, height, |x, _| {
+                let u = (x as f64 + 0.5) / width as f64;
+                let t = ((u - 0.5) * width as f64).clamp(-1.0, 1.0);
+                let s = 0.5 + 0.5 * t;
+                let s = s * s * (3.0 - 2.0 * s);
+                [0.05 + 0.8 * s, 0.03 + 0.6 * s, 0.02 + 0.4 * s]
+            })
+        };
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 1.0,
+            ..DiffusionFilterParams::default()
+        };
+        let edge_width = |profile: &[f64]| -> f64 {
+            let low = profile.iter().copied().fold(f64::INFINITY, f64::min);
+            let high = profile.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let level = |fraction: f64| -> f64 {
+                let target = low + (high - low) * fraction;
+                for index in 1..profile.len() {
+                    let a = profile[index - 1];
+                    let b = profile[index];
+                    if (a - target) * (b - target) <= 0.0 && a != b {
+                        return index as f64 - 1.0 + (target - a) / (b - a);
+                    }
+                }
+                f64::NAN
+            };
+            level(0.9) - level(0.1)
+        };
+        let row_profile = |values: &[f64], width: usize, height: usize| -> Vec<f64> {
+            (0..width)
+                .map(|x| values[((height / 2) * width + x) * 3])
+                .collect()
+        };
+
+        let native = run_camera_diffusion(&context, &diffusion, &scene(1536, 768));
+        let canonical = reduce_2x(
+            &run_camera_diffusion(&context, &diffusion, &scene(3072, 1536)),
+            1536,
+            768,
+        );
+        let native_width = edge_width(&row_profile(&native, 1536, 768));
+        let canonical_width = edge_width(&row_profile(&canonical, 1536, 768));
+        let relative = (native_width - canonical_width).abs() / native_width;
+        eprintln!(
+            "edge 10-90 width: native {native_width:.3} px, canonical {canonical_width:.3} px, relative {relative:.4}"
+        );
+        assert!(relative < 0.05, "edge width relative difference {relative}");
+        // The positive PSF must not introduce edge ringing.
+        let profile = row_profile(&canonical, 1536, 768);
+        for window in profile.windows(2) {
+            assert!(
+                window[1] >= window[0] - 1.0e-4,
+                "edge response is not monotonic: {} -> {}",
+                window[0],
+                window[1]
+            );
+        }
+    }
+
+    #[test]
     fn canonical_diffusion_preserves_a_flat_field_channel_energy() {
         use spektrafilm::params::DiffusionFilterParams;
 
