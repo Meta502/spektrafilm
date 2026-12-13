@@ -561,3 +561,26 @@ Reference -> native Balanced -> canonical Balanced -> tiled Balanced.
 - The tiled scalar Reference rebuilds the PSF per tile; it is a validation
   oracle, not the production MobileBalanced path, whose fitted coefficients are
   request-scoped and bounded by the canonical envelope.
+
+## Partial progress (ticket #56): canonical halation fit layer
+
+The fitted halation layer now accepts an explicit pitch and a bounded native
+residual:
+
+- `HalationFit::new_with_pitch(parameters, pixel_size, limit, truncate)` builds
+  the exact separable scatter/bounce components at any pitch. `truncate`
+  cuts a kernel whose 4.5-sigma support exceeds `limit` and renormalizes its
+  mass; without truncation the request is rejected.
+- At `6144x4096` with `halation_spatial_scale = 2.0`, the native fit rejects
+  because the bounce support exceeds 128 pixels. The canonical-2048 equivalent
+  fit (factor 3) is admitted with radius <=128, and the 16-pixel native
+  residual is admitted and preserves the normalized flat response.
+- Fixed a latent zero-sigma channel defect: the old padded kernel produced a
+  **constant** kernel for a zero-sigma channel instead of a delta. Tests now
+  cover zero-sigma scatter and disabled bounce channels.
+
+Not yet wired: the canonical execution path (canonical separable passes on a
+minified buffer plus a bounded native residual on the high-pass, with its
+resource certificate). The current saved-frame halation stage still runs the
+native full-resolution fit, so this section records fit-preparation progress,
+not canonical halation acceptance.

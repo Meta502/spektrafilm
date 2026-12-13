@@ -4,6 +4,8 @@ use spektrafilm::params::RuntimePhotoParams;
 use super::require;
 
 pub(super) const MAX_RADIUS: usize = 128;
+/// Bounded native core for the canonical halation residual above 2048.
+pub(super) const NATIVE_CORE_RADIUS: usize = 16;
 const EXPONENTIAL_FIT: [(f64, f64); 3] = [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
 
 /// One rank-one 2D response: the same one-dimensional Gaussian is used for
@@ -53,7 +55,7 @@ impl AxisFit {
     }
 }
 
-fn gaussian(sigma: f64) -> Result<Vec<(f64, usize)>> {
+fn gaussian(sigma: f64, limit: usize, truncate: bool) -> Result<Vec<(f64, usize)>> {
     use spektrafilm::util::fast_gaussian_filter::{
         gaussian_kernel_area, GAUSSIAN_SUPPORT_TRUNCATE,
     };
@@ -63,27 +65,48 @@ fn gaussian(sigma: f64) -> Result<Vec<(f64, usize)>> {
         "halation Gaussian sigmas must be finite and nonnegative",
     )?;
     if sigma == 0.0 {
-        return Ok(vec![(1.0, 0); MAX_RADIUS + 1]);
+        // A delta at zero. The old padded-vector form silently produced a
+        // constant kernel for a zero-sigma channel.
+        let mut result = vec![(0.0, 0); limit + 1];
+        result[0] = (1.0, 0);
+        return Ok(result);
     }
     // One continuous area-integrated Gaussian, shared with the scalar
     // Reference: no FIR/YVV switch and a fixed 4.5-sigma support.
     let (kernel, radius) = gaussian_kernel_area(sigma, GAUSSIAN_SUPPORT_TRUNCATE);
-    require(
-        radius <= MAX_RADIUS,
-        "halation 4.5-sigma support exceeds the 128-pixel fitted envelope",
-    )?;
-    let mut result = vec![(0.0, 0); MAX_RADIUS + 1];
+    if radius > limit {
+        let reason = if limit == MAX_RADIUS {
+            "halation 4.5-sigma support exceeds the 128-pixel fitted envelope"
+        } else {
+            "halation 4.5-sigma support exceeds the bounded native residual envelope"
+        };
+        require(truncate, reason)?;
+        let mut taps: Vec<(f64, usize)> = vec![(0.0, 0); limit + 1];
+        for offset in 0..=limit {
+            taps[offset] = (kernel[radius + offset], offset);
+        }
+        let total = taps[0].0 + 2.0 * taps[1..].iter().map(|(tap, _)| tap).sum::<f64>();
+        require(
+            total.is_finite() && total > 0.0,
+            "halation truncated Gaussian must have positive mass",
+        )?;
+        for (tap, _) in &mut taps {
+            *tap /= total;
+        }
+        return Ok(taps);
+    }
+    let mut result = vec![(0.0, 0); limit + 1];
     for offset in 0..=radius {
         result[offset] = (kernel[radius + offset], offset);
     }
     Ok(result)
 }
 
-fn component(sigmas: [f64; 3], weights: [f64; 3]) -> Result<AxisFit> {
+fn component(sigmas: [f64; 3], weights: [f64; 3], limit: usize, truncate: bool) -> Result<AxisFit> {
     let mut components: [Vec<(usize, f64)>; 3] = std::array::from_fn(|_| Vec::new());
     for channel in 0..3 {
-        let kernel = gaussian(sigmas[channel])?;
-        for (offset, &(tap, _)) in kernel.iter().enumerate().take(MAX_RADIUS + 1) {
+        let kernel = gaussian(sigmas[channel], limit, truncate)?;
+        for (offset, &(tap, _)) in kernel.iter().enumerate() {
             if tap != 0.0 {
                 components[channel].push((offset, tap));
             }
@@ -185,7 +208,13 @@ fn rank_one_components(components: [ChannelComponents; 3]) -> Result<AxisFit> {
     Ok(AxisFit::from_components(&fitted))
 }
 
-fn rank_one_bounce(sigma_first: [f64; 3], amount: [f64; 3], decay: &[f64]) -> Result<AxisFit> {
+fn rank_one_bounce(
+    sigma_first: [f64; 3],
+    amount: [f64; 3],
+    decay: &[f64],
+    limit: usize,
+    truncate: bool,
+) -> Result<AxisFit> {
     let mut components: [ChannelComponents; 3] = std::array::from_fn(|_| Vec::new());
     for channel in 0..3 {
         if amount[channel] == 0.0 {
@@ -193,7 +222,7 @@ fn rank_one_bounce(sigma_first: [f64; 3], amount: [f64; 3], decay: &[f64]) -> Re
         }
         for (index, weight) in decay.iter().copied().enumerate() {
             let sigma = (sigma_first[channel] * ((index + 1) as f64).sqrt()).max(1.0e-6);
-            components[channel].push((weight, gaussian(sigma)?));
+            components[channel].push((weight, gaussian(sigma, limit, truncate)?));
         }
     }
     rank_one_components(components)
@@ -212,8 +241,20 @@ pub(super) struct HalationFit {
 
 impl HalationFit {
     pub fn new(parameters: &RuntimePhotoParams, width: usize, height: usize) -> Result<Self> {
-        let h = &parameters.film_render.halation;
         let pixel_size = parameters.camera.film_format_mm * 1000.0 / width.max(height) as f64;
+        Self::new_with_pitch(parameters, pixel_size, MAX_RADIUS, false)
+    }
+
+    /// Build the fitted components at an explicit pitch. Tiled/canonical
+    /// execution uses a bounded native residual (`truncate = true`) and the
+    /// canonical full response (`truncate = false`).
+    pub fn new_with_pitch(
+        parameters: &RuntimePhotoParams,
+        pixel_size: f64,
+        limit: usize,
+        truncate: bool,
+    ) -> Result<Self> {
+        let h = &parameters.film_render.halation;
         require(
             pixel_size.is_finite() && pixel_size > 0.0,
             "halation requires a finite positive pixel size",
@@ -258,6 +299,8 @@ impl HalationFit {
                 std::array::from_fn(|channel| {
                     h.scatter_amount * (1.0 - h.scatter_tail_weight[channel])
                 }),
+                limit,
+                truncate,
             )?);
             for &(amplitude, ratio) in &EXPONENTIAL_FIT {
                 scatter_components.push(component(
@@ -265,6 +308,8 @@ impl HalationFit {
                     std::array::from_fn(|channel| {
                         amplitude * h.scatter_amount * h.scatter_tail_weight[channel]
                     }),
+                    limit,
+                    truncate,
                 )?);
             }
         }
@@ -292,7 +337,13 @@ impl HalationFit {
             // Fit one genuine rank-one 2D operator to the complete normalized
             // multi-bounce response. It preserves the dominant response shape
             // without N recurrences or artificial cross-component products.
-            bounce_components.push(rank_one_bounce(sigma_first, amount, &decay)?);
+            bounce_components.push(rank_one_bounce(
+                sigma_first,
+                amount,
+                &decay,
+                limit,
+                truncate,
+            )?);
         }
         let divisor = if bounce_active && h.halation_renormalize {
             amount.map(|value| 1.0 + value)
@@ -514,6 +565,54 @@ mod tests {
             .map(|(actual, expected)| (actual - expected).abs())
             .fold(0.0f64, f64::max);
         assert!(maximum < 2.0e-5, "maximum scatter discrepancy {maximum}");
+    }
+
+    #[test]
+    fn zero_sigma_channels_are_exact_deltas_not_constant_kernels() {
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.halation.scatter_core_um = [0.0, 2.0, 1.6];
+        parameters.film_render.halation.scatter_tail_um = [0.0, 9.7, 9.1];
+        parameters.film_render.halation.scatter_tail_weight = [0.0, 0.65, 0.67];
+        parameters.film_render.halation.halation_first_sigma_um = [0.0, 65.0, 65.0];
+        parameters.film_render.halation.halation_strength = [0.0, 0.015, 0.0];
+        let fit = HalationFit::new(&parameters, 2048, 1536).unwrap();
+        for component in &fit.scatter_components {
+            assert_eq!(component.taps[0][0], 1.0);
+            for offset in 1..=component.radii[0] as usize {
+                assert_eq!(
+                    component.taps[offset][0], 0.0,
+                    "zero-sigma channel produced a constant kernel at offset {offset}"
+                );
+            }
+        }
+        for component in &fit.bounce_components {
+            assert_eq!(component.taps[0][0], 0.0);
+        }
+    }
+
+    #[test]
+    fn canonical_halation_fit_admits_strong_high_resolution_where_native_rejects() {
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.halation.halation_spatial_scale = 2.0;
+        let width = 6144usize;
+        let height = 4096usize;
+        let pitch = 35_000.0 / width as f64;
+        assert!(
+            HalationFit::new(&parameters, width, height).is_err(),
+            "native halation should exceed the 128-pixel envelope at this scale"
+        );
+        let factor = width.div_ceil(2048);
+        let canonical =
+            HalationFit::new_with_pitch(&parameters, pitch * factor as f64, MAX_RADIUS, false)
+                .unwrap();
+        assert!(canonical.maximum_radius() <= MAX_RADIUS as u32);
+        let residual =
+            HalationFit::new_with_pitch(&parameters, pitch, NATIVE_CORE_RADIUS, true).unwrap();
+        assert!(residual.maximum_radius() <= NATIVE_CORE_RADIUS as u32);
+        for channel in 0..3 {
+            assert!((canonical.flat_response(channel) - 1.0).abs() < 1.0e-4);
+            assert!((residual.flat_response(channel) - 1.0).abs() < 1.0e-4);
+        }
     }
 
     #[test]
