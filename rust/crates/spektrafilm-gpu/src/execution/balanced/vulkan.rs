@@ -36,6 +36,7 @@ const HALATION_SHADER: &str = concat!(
     "\n",
     include_str!("halation.wgsl")
 );
+const HALATION_RESAMPLE_SHADER: &str = include_str!("halation_resample.wgsl");
 const BOOST_SHADER: &str = include_str!("../../reference/halation_boost.wgsl");
 const DIFFUSION_SHADER: &str = concat!(
     include_str!("tile.wgsl"),
@@ -146,13 +147,26 @@ struct HalationPassParams {
     bounce: u32,
     compose: u32,
     pad0: u32,
-    pad1: u32,
+    kernel_offset: u32,
     pad2: u32,
     scatter_radii: [u32; 4],
     weights: [f32; 4],
     amount: [f32; 4],
     divisor: [f32; 4],
     identity: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct HalationResampleParams {
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+    factor: u32,
+    mode: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 #[repr(C)]
@@ -318,18 +332,21 @@ fn halation_pass_params(
     fit: &HalationFit,
     component: &AxisFit,
     component_index: u32,
-    geometry: FrameGeometry,
+    width: u32,
+    height: u32,
+    kernel_offset: u32,
     axis: u32,
     compose: u32,
     weighted: bool,
 ) -> HalationPassParams {
     HalationPassParams {
-        width: geometry.width() as u32,
-        height: geometry.height() as u32,
+        width,
+        height,
         axis,
         bounce: component_index,
         compose,
         pad0: u32::from(weighted),
+        kernel_offset,
         scatter_radii: [
             component.radii[0],
             component.radii[1],
@@ -398,6 +415,25 @@ struct PreparedDiffusionPass {
     parameters: Arc<GpuBuffer>,
     operation: u32,
     level_index: Option<usize>,
+}
+
+#[derive(Clone)]
+struct PreparedCanonicalHalation {
+    full: Arc<HalationFit>,
+    residual: Arc<HalationFit>,
+    factor: usize,
+    width: usize,
+    height: usize,
+    full_passes: Vec<Arc<GpuBuffer>>,
+    residual_passes: Vec<Arc<GpuBuffer>>,
+    source: Arc<GpuBuffer>,
+    scratch: Arc<GpuBuffer>,
+    result: Arc<GpuBuffer>,
+    minify: Arc<GpuBuffer>,
+    lowpass: Arc<GpuBuffer>,
+    highpass: Arc<GpuBuffer>,
+    base: Arc<GpuBuffer>,
+    add: Arc<GpuBuffer>,
 }
 
 #[derive(Clone)]
@@ -512,6 +548,8 @@ struct VulkanAdapter {
     base_setup: Option<Arc<GpuBuffer>>,
     chroma_denoise: Option<Arc<GpuBuffer>>,
     halation_fit: Option<Arc<HalationFit>>,
+    halation_canonical: Option<super::spatial::CanonicalHalation>,
+    halation_canonical_prepared: Option<PreparedCanonicalHalation>,
     halation_taps: Option<Arc<GpuBuffer>>,
     halation_passes: Vec<Arc<GpuBuffer>>,
     boost_reduce_params: Option<Arc<GpuBuffer>>,
@@ -630,6 +668,7 @@ impl VulkanAdapter {
                 passes: Vec::new(),
             });
         let halation_fit = spatial.halation.clone();
+        let halation_canonical = spatial.halation_canonical.clone();
         let persistent_planes = plan
             .stages()
             .iter()
@@ -662,6 +701,8 @@ impl VulkanAdapter {
             base_setup: None,
             chroma_denoise: None,
             halation_fit,
+            halation_canonical,
+            halation_canonical_prepared: None,
             halation_taps: None,
             halation_passes: Vec::new(),
             boost_reduce_params: None,
@@ -922,6 +963,115 @@ impl VulkanAdapter {
                 destination,
             });
         }
+        if let Some(canonical) = self.halation_canonical.clone() {
+            let mut taps = Vec::new();
+            let full_passes = self.build_halation_passes(
+                &canonical.full,
+                canonical.width as u32,
+                canonical.height as u32,
+                0,
+                &mut taps,
+                &mut actual,
+            )?;
+            let residual_offset = taps.len() as u32;
+            let residual_passes = self.build_halation_passes(
+                &canonical.residual,
+                self.geometry.width() as u32,
+                self.geometry.height() as u32,
+                residual_offset,
+                &mut taps,
+                &mut actual,
+            )?;
+            if !taps.is_empty() {
+                let (taps, bytes) =
+                    self.host_buffer(&taps, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+                actual += bytes;
+                self.halation_taps = Some(taps);
+            }
+            let canonical_bytes = (canonical.width * canonical.height * 12) as u64;
+            let mut canonical_buffers = Vec::new();
+            for _ in 0..3 {
+                let buffer = self
+                    .context
+                    .device_buffer(canonical_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .map_err(shell_error)?;
+                let (buffer, bytes) = self.own(buffer)?;
+                actual += bytes;
+                canonical_buffers.push(buffer);
+            }
+            let width = self.geometry.width() as u32;
+            let height = self.geometry.height() as u32;
+            let canonical_width = canonical.width as u32;
+            let canonical_height = canonical.height as u32;
+            let factor = canonical.factor as u32;
+            let mut uniform = |params: HalationResampleParams| -> std::result::Result<Arc<GpuBuffer>, ShellError> {
+                let (buffer, bytes) = self.uniform(&params)?;
+                actual += bytes;
+                Ok(buffer)
+            };
+            let minify = uniform(HalationResampleParams {
+                width: canonical_width,
+                height: canonical_height,
+                source_width: width,
+                source_height: height,
+                factor,
+                mode: 0,
+                ..HalationResampleParams::default()
+            })?;
+            let lowpass = uniform(HalationResampleParams {
+                width,
+                height,
+                source_width: canonical_width,
+                source_height: canonical_height,
+                factor,
+                mode: 1,
+                ..HalationResampleParams::default()
+            })?;
+            let highpass = uniform(HalationResampleParams {
+                width,
+                height,
+                source_width: width,
+                source_height: height,
+                factor,
+                mode: 2,
+                ..HalationResampleParams::default()
+            })?;
+            let base = uniform(HalationResampleParams {
+                width,
+                height,
+                source_width: canonical_width,
+                source_height: canonical_height,
+                factor,
+                mode: 1,
+                ..HalationResampleParams::default()
+            })?;
+            let add = uniform(HalationResampleParams {
+                width,
+                height,
+                source_width: width,
+                source_height: height,
+                factor,
+                mode: 3,
+                ..HalationResampleParams::default()
+            })?;
+            self.halation_canonical_prepared = Some(PreparedCanonicalHalation {
+                full: canonical.full.clone(),
+                residual: canonical.residual.clone(),
+                factor: canonical.factor,
+                width: canonical.width,
+                height: canonical.height,
+                full_passes,
+                residual_passes,
+                source: canonical_buffers[0].clone(),
+                scratch: canonical_buffers[1].clone(),
+                result: canonical_buffers[2].clone(),
+                minify,
+                lowpass,
+                highpass,
+                base,
+                add,
+            });
+        }
         Ok(actual)
     }
 
@@ -1155,6 +1305,65 @@ impl VulkanAdapter {
         Ok(actual)
     }
 
+    fn build_halation_passes(
+        &mut self,
+        fit: &HalationFit,
+        width: u32,
+        height: u32,
+        kernel_offset: u32,
+        taps: &mut Vec<[f32; 4]>,
+        actual: &mut u64,
+    ) -> std::result::Result<Vec<Arc<GpuBuffer>>, ShellError> {
+        let mut passes = Vec::new();
+        let mut component_index = 0u32;
+        for (bounce, components) in [
+            (false, &fit.scatter_components),
+            (true, &fit.bounce_components),
+        ] {
+            for (index, component) in components.iter().enumerate() {
+                taps.extend_from_slice(&component.taps);
+                let axes = if bounce { [0, 1] } else { [1, 0] };
+                for axis in axes {
+                    let second = if bounce { axis == 1 } else { axis == 0 };
+                    let compose = if !second {
+                        0
+                    } else if !bounce {
+                        if index == 0 {
+                            2
+                        } else {
+                            1
+                        }
+                    } else if index + 1 == components.len() {
+                        if index == 0 {
+                            3
+                        } else {
+                            4
+                        }
+                    } else if index == 0 {
+                        0
+                    } else {
+                        1
+                    };
+                    let (pass, bytes) = self.uniform(&halation_pass_params(
+                        fit,
+                        component,
+                        component_index,
+                        width,
+                        height,
+                        kernel_offset,
+                        axis,
+                        compose,
+                        second,
+                    ))?;
+                    *actual += bytes;
+                    passes.push(pass);
+                }
+                component_index += 1;
+            }
+        }
+        Ok(passes)
+    }
+
     fn reserve_prepared(&mut self) -> std::result::Result<u64, ShellError> {
         let mut actual = self.host_tables.frame_bytes() + self.spatial.construction_reserve_bytes();
         let table = self
@@ -1170,7 +1379,7 @@ impl VulkanAdapter {
         let (table, bytes) = self.own(table)?;
         actual += bytes;
         self.table = Some(table);
-        let camera_spatial = self.spatial.halation.is_some()
+        let camera_spatial = self.spatial.has_halation()
             || self.spatial.camera_diffusion.is_some()
             || super::filters::camera_lens(
                 &self.recipe.parameters,
@@ -1249,63 +1458,20 @@ impl VulkanAdapter {
             self.boost_state = Some(state);
         }
         if let Some(fit) = self.halation_fit.clone() {
-            let all_components = fit
-                .scatter_components
-                .iter()
-                .chain(&fit.bounce_components)
-                .collect::<Vec<_>>();
             let mut taps = Vec::new();
-            for component in &all_components {
-                taps.extend_from_slice(&component.taps);
-            }
+            let passes = self.build_halation_passes(
+                &fit,
+                self.geometry.width() as u32,
+                self.geometry.height() as u32,
+                0,
+                &mut taps,
+                &mut actual,
+            )?;
             if !taps.is_empty() {
                 let (taps, bytes) =
                     self.host_buffer(&taps, vk::BufferUsageFlags::STORAGE_BUFFER)?;
                 actual += bytes;
                 self.halation_taps = Some(taps);
-            }
-            let mut passes = Vec::new();
-            for (bounce, components) in [
-                (false, &fit.scatter_components),
-                (true, &fit.bounce_components),
-            ] {
-                for (index, component) in components.iter().enumerate() {
-                    let axes = if bounce { [0, 1] } else { [1, 0] };
-                    for axis in axes {
-                        let second = if bounce { axis == 1 } else { axis == 0 };
-                        let compose = if !second {
-                            0
-                        } else if !bounce {
-                            if index == 0 {
-                                2
-                            } else {
-                                1
-                            }
-                        } else if index + 1 == components.len() {
-                            if index == 0 {
-                                3
-                            } else {
-                                4
-                            }
-                        } else if index == 0 {
-                            0
-                        } else {
-                            1
-                        };
-                        let component_index = passes.len() / 2;
-                        let (pass, bytes) = self.uniform(&halation_pass_params(
-                            &fit,
-                            component,
-                            component_index as u32,
-                            self.geometry,
-                            axis,
-                            compose,
-                            second,
-                        ))?;
-                        actual += bytes;
-                        passes.push(pass);
-                    }
-                }
             }
             self.halation_passes = passes;
         }
@@ -1858,6 +2024,188 @@ impl VulkanAdapter {
         graph.finish().map_err(shell_error)?;
         self.base_prepared = true;
         Ok(())
+    }
+
+    fn dispatch_halation_sequence(
+        &self,
+        graph: &mut ComputeGraph,
+        fit: &HalationFit,
+        passes: &[Arc<GpuBuffer>],
+        taps: &Arc<GpuBuffer>,
+        source_buffer: &Arc<GpuBuffer>,
+        scratch_buffer: &Arc<GpuBuffer>,
+        output_buffer: &Arc<GpuBuffer>,
+        width: usize,
+        height: usize,
+        origin: &Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
+        let scatter_passes = fit.scatter_components.len() * 2;
+        for (index, pass) in passes.iter().enumerate() {
+            let second = index % 2 == 1;
+            let (source, target, compose_source, accumulation_source) = if index < scatter_passes {
+                let source = if second {
+                    scratch_buffer
+                } else {
+                    source_buffer
+                };
+                let target = if second {
+                    output_buffer
+                } else {
+                    scratch_buffer
+                };
+                (source, target, source_buffer, output_buffer)
+            } else {
+                let bounce_index = (index - scatter_passes) / 2;
+                let e1 = if fit.scatter_active {
+                    output_buffer
+                } else {
+                    source_buffer
+                };
+                let accumulated = if fit.scatter_active {
+                    source_buffer
+                } else {
+                    output_buffer
+                };
+                let final_pass = second && bounce_index + 1 == fit.bounce_components.len();
+                let source = if second { scratch_buffer } else { e1 };
+                let target = if final_pass {
+                    output_buffer
+                } else if second {
+                    accumulated
+                } else {
+                    scratch_buffer
+                };
+                (source, target, e1, accumulated)
+            };
+            graph
+                .dispatch(
+                    &self.kernels["halation"],
+                    &[
+                        pass,
+                        source,
+                        target,
+                        taps,
+                        compose_source,
+                        accumulation_source,
+                        origin,
+                    ],
+                    width,
+                    height,
+                )
+                .map_err(shell_error)?;
+        }
+        Ok(())
+    }
+
+    fn execute_canonical_halation(
+        &mut self,
+        stage: &PlannedStage,
+        destination: Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
+        let canonical = required(
+            self.halation_canonical_prepared.clone(),
+            "canonical halation preparation",
+        )?;
+        let input = self.input_canvas(stage.epoch)?;
+        if canonical.full_passes.is_empty() && canonical.residual_passes.is_empty() {
+            let mut graph = ComputeGraph::new(&self.context, 1).map_err(shell_error)?;
+            graph
+                .copy(&input, &destination, (self.geometry.pixels() * 12) as u64)
+                .map_err(shell_error)?;
+            return graph.finish().map(|_| ()).map_err(shell_error);
+        }
+        let upload = required(self.input.clone(), "halation upload scratch")?;
+        let taps = required(self.halation_taps.clone(), "halation taps")?;
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let width = self.geometry.width();
+        let height = self.geometry.height();
+        let mut graph = ComputeGraph::new(
+            &self.context,
+            canonical.full_passes.len() + canonical.residual_passes.len() + 5,
+        )
+        .map_err(shell_error)?;
+        // 1. Minify the native input onto the canonical grid.
+        graph
+            .dispatch(
+                &self.kernels["halation_resample"],
+                &[&canonical.minify, &input, &canonical.source, &input],
+                canonical.width,
+                canonical.height,
+            )
+            .map_err(shell_error)?;
+        // 2. Complete scatter/bounce response on the canonical grid.
+        self.dispatch_halation_sequence(
+            &mut graph,
+            &canonical.full,
+            &canonical.full_passes,
+            &taps,
+            &canonical.source,
+            &canonical.scratch,
+            &canonical.result,
+            canonical.width,
+            canonical.height,
+            &origin,
+        )?;
+        // 3. Low-pass reference = upsampled minified input.
+        graph
+            .dispatch(
+                &self.kernels["halation_resample"],
+                &[
+                    &canonical.lowpass,
+                    &canonical.source,
+                    &destination,
+                    &canonical.source,
+                ],
+                width,
+                height,
+            )
+            .map_err(shell_error)?;
+        // 4. Native high-pass residual.
+        graph
+            .dispatch(
+                &self.kernels["halation_resample"],
+                &[&canonical.highpass, &input, &upload, &destination],
+                width,
+                height,
+            )
+            .map_err(shell_error)?;
+        // 5. Bounded native residual on the high-pass.
+        self.dispatch_halation_sequence(
+            &mut graph,
+            &canonical.residual,
+            &canonical.residual_passes,
+            &taps,
+            &upload,
+            &input,
+            &destination,
+            width,
+            height,
+            &origin,
+        )?;
+        // 6. Upsampled canonical base.
+        graph
+            .dispatch(
+                &self.kernels["halation_resample"],
+                &[
+                    &canonical.base,
+                    &canonical.result,
+                    &upload,
+                    &canonical.result,
+                ],
+                width,
+                height,
+            )
+            .map_err(shell_error)?;
+        // 7. Base + native detail.
+        graph
+            .dispatch(
+                &self.kernels["halation_resample"],
+                &[&canonical.add, &upload, &destination, &destination],
+                width,
+                height,
+            )
+            .map_err(shell_error)?;
+        graph.finish().map(|_| ()).map_err(shell_error)
     }
 
     fn execute_diffusion(
@@ -2415,6 +2763,18 @@ impl ExecutionAdapter for VulkanAdapter {
                     Kernel::new(&self.context, "balanced-halation", HALATION_SHADER, 7)
                         .map_err(shell_error)?,
                 );
+                if self.halation_canonical.is_some() {
+                    self.kernels.insert(
+                        "halation_resample",
+                        Kernel::new(
+                            &self.context,
+                            "balanced-halation-resample",
+                            HALATION_RESAMPLE_SHADER,
+                            4,
+                        )
+                        .map_err(shell_error)?,
+                    );
+                }
                 Ok(())
             }
             "boost" => {
@@ -2753,6 +3113,9 @@ impl ExecutionAdapter for VulkanAdapter {
                 graph.finish().map(|_| ()).map_err(shell_error)
             }
             "halation" => {
+                if self.halation_canonical_prepared.is_some() {
+                    return self.execute_canonical_halation(stage, destination);
+                }
                 let fit = required(self.halation_fit.clone(), "halation fit")?;
                 let input = self.input_canvas(stage.epoch)?;
                 if self.halation_passes.is_empty() {
@@ -2768,55 +3131,18 @@ impl ExecutionAdapter for VulkanAdapter {
                         required(self.tile_origin_views.first().cloned(), "first tile origin")?;
                     let mut graph = ComputeGraph::new(&self.context, self.halation_passes.len())
                         .map_err(shell_error)?;
-                    let scatter_passes = fit.scatter_components.len() * 2;
-                    for (index, pass) in self.halation_passes.clone().iter().enumerate() {
-                        let second = index % 2 == 1;
-                        let (source, target, compose_source, accumulation_source) =
-                            if index < scatter_passes {
-                                let source = if second { &scratch } else { &input };
-                                let target = if second { &destination } else { &scratch };
-                                (source, target, &input, &destination)
-                            } else {
-                                let bounce_index = (index - scatter_passes) / 2;
-                                let e1 = if fit.scatter_active {
-                                    &destination
-                                } else {
-                                    &input
-                                };
-                                let accumulated = if fit.scatter_active {
-                                    &input
-                                } else {
-                                    &destination
-                                };
-                                let final_pass =
-                                    second && bounce_index + 1 == fit.bounce_components.len();
-                                let source = if second { &scratch } else { e1 };
-                                let target = if final_pass {
-                                    &destination
-                                } else if second {
-                                    accumulated
-                                } else {
-                                    &scratch
-                                };
-                                (source, target, e1, accumulated)
-                            };
-                        graph
-                            .dispatch(
-                                &self.kernels["halation"],
-                                &[
-                                    pass,
-                                    source,
-                                    target,
-                                    &taps,
-                                    compose_source,
-                                    accumulation_source,
-                                    &origin,
-                                ],
-                                self.geometry.width(),
-                                self.geometry.height(),
-                            )
-                            .map_err(shell_error)?;
-                    }
+                    self.dispatch_halation_sequence(
+                        &mut graph,
+                        &fit,
+                        &self.halation_passes,
+                        &taps,
+                        &input,
+                        &scratch,
+                        &destination,
+                        self.geometry.width(),
+                        self.geometry.height(),
+                        &origin,
+                    )?;
                     graph.finish().map(|_| ()).map_err(shell_error)
                 }
             }
@@ -4814,6 +5140,93 @@ mod tests {
             spatial_scale: 1.0,
             ..spektrafilm::params::DiffusionFilterParams::default()
         }
+    }
+
+    #[test]
+    fn canonical_halation_matches_native_on_a_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        let native =
+            simulate(context.clone(), diffusion_scene(1536, 1024), &parameters, 0).unwrap();
+        let canonical =
+            simulate(context.clone(), diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        assert!(native.report.stage_names.contains(&"halation"));
+        let repeat =
+            simulate(context.clone(), diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        assert_eq!(
+            canonical.rgb8, repeat.rgb8,
+            "canonical halation repetition drift"
+        );
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("canonical halation common grid: mean {mean:.4}, max {maximum}");
+        assert!(mean < 0.5, "canonical halation mean {mean}");
+        assert!(maximum <= 16, "canonical halation max {maximum}");
+    }
+
+    #[test]
+    fn canonical_halation_admits_strong_scale_above_the_native_envelope() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.film_render.halation.halation_spatial_scale = 2.0;
+        // The native 4.5-sigma support at this geometry exceeds 128 px; the
+        // canonical long-range path must execute instead of rejecting.
+        assert!(super::super::halation::HalationFit::new(&parameters, 4608, 3072).is_err());
+        let output = simulate(context, diffusion_scene(4608, 3072), &parameters, 0).unwrap();
+        assert_eq!((output.width, output.height), (4608, 3072));
+        assert!(output.report.stage_names.contains(&"halation"));
+        assert!(output.rgb8.iter().any(|value| *value > 0));
+    }
+
+    #[test]
+    fn combined_canonical_diffusion_and_halation_execute_at_3072() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::spatial_envelope_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        let output = simulate(context, diffusion_scene(3072, 2304), &parameters, 0).unwrap();
+        assert_eq!((output.width, output.height), (3072, 2304));
+        for stage in ["camera_diffusion", "halation", "enlarger_diffusion"] {
+            assert!(
+                output.report.stage_names.contains(&stage),
+                "missing {stage} in {:?}",
+                output.report.stage_names
+            );
+        }
+        assert!(output.rgb8.iter().any(|value| *value > 0));
+    }
+
+    #[test]
+    fn canonical_halation_runs_on_positive_film_without_print_stages() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::positive_halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        let output = simulate(context, diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        assert!(output.report.stage_names.contains(&"halation"));
+        assert!(!output.report.stage_names.contains(&"print"));
+        assert!(!output.report.stage_names.contains(&"enlarger_diffusion"));
+        assert!(output.rgb8.iter().any(|value| *value > 0));
     }
 
     #[test]

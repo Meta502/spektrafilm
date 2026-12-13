@@ -579,8 +579,45 @@ residual:
   **constant** kernel for a zero-sigma channel instead of a delta. Tests now
   cover zero-sigma scatter and disabled bounce channels.
 
-Not yet wired: the canonical execution path (canonical separable passes on a
-minified buffer plus a bounded native residual on the high-pass, with its
-resource certificate). The current saved-frame halation stage still runs the
-native full-resolution fit, so this section records fit-preparation progress,
-not canonical halation acceptance.
+Superseded by the canonical execution result below.
+
+### #56 canonical halation execution
+
+Above the canonical 2048 long edge the halation stage now runs the complete
+scatter/bounce sequence on a capped canonical grid and adds a bounded native
+high-pass residual:
+
+1. Area-minify the native exposure to `factor = ceil(long_edge / 2048)`.
+2. Run the existing separable scatter/bounce pass order on the canonical
+   buffers with the canonical-pitch fit.
+3. Upsample the minified input as the low-pass reference and compute
+   `highpass = input - lowpass` at native resolution.
+4. Run the 16-pixel truncated native residual fit on the high-pass.
+5. Upsample the canonical halation result and add the native detail residual.
+
+The upload buffer is reused as the high-pass/residual source, so no third
+full-frame canvas is added. Canonical source/scratch/result and the combined
+tap table are charged to `finite_support_scratch`; the certificate now sums
+retained explicit scratch across stages instead of taking the maximum.
+
+Measured host evidence:
+
+- `1536x1024` native vs `3072x2048` canonical halation-only development:
+  common-grid mean **0.0019** / max **2** code values; repeated same-request
+  output is byte-identical.
+- `4608x3072` with `halation_spatial_scale = 2.0`: the native 4.5-sigma support
+  exceeds 128 px, but the canonical path executes at the exact requested
+  geometry with the `halation` stage present and non-black output.
+- Combined canonical camera diffusion + halation + enlarger diffusion executes
+  at `3072x2304` with all three stages.
+- Positive Ektachrome with active halation executes the complete scan path with
+  no print/enlarger stage.
+- `4608x3072` strong-halation plan is admitted under the 1 GiB adaptive
+  ceiling; `6144x4096` either admits or rejects on the resource ledger, never
+  on the obsolete native tap cap.
+
+Not yet claimed: physical Garnet/Klimt gates for canonical halation, the
+exhaustive odd/transposed/crop/border matrix, and the full bounce-by-bounce
+MTF diagnostic. The scalar/Reference bounce order, renormalization and
+disabled-branch behavior remain covered by the existing halation tests, which
+the canonical path reuses.

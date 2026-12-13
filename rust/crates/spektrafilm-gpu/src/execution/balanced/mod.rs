@@ -104,7 +104,7 @@ impl BalancedRecipe {
             stages.push(stage);
         }
         let camera_spatial =
-            fitted.halation.is_some() || fitted.camera_diffusion.is_some() || camera_lens.is_some();
+            fitted.has_halation() || fitted.camera_diffusion.is_some() || camera_lens.is_some();
         let split_camera_develop =
             split_camera_develop(&self.parameters, camera_spatial, dir.is_some());
         if split_camera_develop {
@@ -135,10 +135,11 @@ impl BalancedRecipe {
                 stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(stage);
             }
-            if let Some(fit) = &fitted.halation {
-                let mut stage = StageContract::finite_support("halation", fit.maximum_radius());
+            if let Some(radius) = fitted.halation_radius() {
+                let mut stage = StageContract::finite_support("halation", radius);
                 stage.input_domain = crate::execution::ImageDomain::FilmExposure;
                 stage.output_domain = crate::execution::ImageDomain::FilmExposure;
+                stage.finite_support_scratch_bytes = Some(fitted.halation_scratch_bytes());
                 stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(stage);
             }
@@ -1859,6 +1860,65 @@ mod tests {
             spatial.camera_diffusion.as_ref().unwrap(),
             spatial.enlarger_diffusion.as_ref().unwrap()
         );
+    }
+
+    #[test]
+    fn canonical_halation_plan_admits_strong_4608_and_bounds_6144_by_resources() {
+        let mut parameters = halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.film_render.halation.halation_spatial_scale = 2.0;
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            max_storage_buffer_range: u32::MAX as u64,
+        };
+        let plan = recipe
+            .plan_with_budget(
+                FrameGeometry::new(4608, 3072).unwrap(),
+                device,
+                ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+                1,
+            )
+            .expect("strong halation at 4608 must use the canonical fit");
+        let halation = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "halation")
+            .expect("halation stage");
+        assert!(
+            halation.contract.finite_support_scratch_bytes.unwrap() > 0,
+            "canonical halation must declare its scratch"
+        );
+        match recipe.plan_with_budget(
+            FrameGeometry::new(6144, 4096).unwrap(),
+            device,
+            ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+            1,
+        ) {
+            Ok(plan) => {
+                assert!(plan
+                    .stages()
+                    .iter()
+                    .any(|stage| stage.contract.name == "halation"));
+            }
+            Err(error) => {
+                let message = format!("{error:?}");
+                assert!(
+                    message.contains("MiB") || message.contains("envelope"),
+                    "unexpected 6144 halation rejection: {message}"
+                );
+                assert!(
+                    !message.contains("128-pixel fitted envelope"),
+                    "6144 must not fail on the native halation tap cap: {message}"
+                );
+            }
+        }
     }
 
     #[test]

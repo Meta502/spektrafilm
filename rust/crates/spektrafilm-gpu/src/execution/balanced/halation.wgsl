@@ -5,7 +5,7 @@ struct HalationPassParams {
     bounce: u32,
     compose: u32,
     pad0: u32,
-    pad1: u32,
+    kernel_offset: u32,
     pad2: u32,
     scatter_radii: vec4<u32>,
     weights: vec4<f32>,
@@ -45,7 +45,7 @@ fn main(
     if (absolute.x >= params.width || absolute.y >= params.height) { return; }
     let base = (absolute.y * params.width + absolute.x) * 3u;
     let radii = params.scatter_radii;
-    let table_base = params.bounce * AXIS_STRIDE;
+    let table_base = params.kernel_offset + params.bounce * AXIS_STRIDE;
     for (var channel = 0u; channel < 3u; channel += 1u) {
         var filtered = fitted_taps[table_base][channel] * sample(absolute, channel);
         for (var offset = 1u; offset <= MAX_RADIUS; offset += 1u) {

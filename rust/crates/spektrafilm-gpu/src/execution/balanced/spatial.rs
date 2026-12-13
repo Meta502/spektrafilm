@@ -2,27 +2,82 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use spektrafilm::error::{Error, Result};
 use spektrafilm::params::RuntimePhotoParams;
+use spektrafilm::util::optical_scale::CANONICAL_LONG_EDGE;
 
 use super::{
     diffusion::DiffusionFit,
-    halation::{HalationFit, MAX_RADIUS},
+    halation::{HalationFit, MAX_RADIUS, NATIVE_CORE_RADIUS},
 };
 
 const FIT_REVISION: u32 = 1;
 
+/// Canonical long-range halation above 2048: the complete response on the
+/// capped 2048-equivalent grid plus a bounded native residual for high-pass
+/// detail.
+#[derive(Clone, Debug)]
+pub(super) struct CanonicalHalation {
+    pub full: Arc<HalationFit>,
+    pub residual: Arc<HalationFit>,
+    pub factor: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl CanonicalHalation {
+    pub fn scratch_bytes(&self) -> u64 {
+        // Source, axis scratch and result on the canonical grid, plus the
+        // combined fitted tap table and resample uniforms.
+        let components = self.full.scatter_components.len()
+            + self.full.bounce_components.len()
+            + self.residual.scatter_components.len()
+            + self.residual.bounce_components.len();
+        let taps = components as u64 * 129 * 16;
+        3 * (self.width as u64 * self.height as u64 * 12).div_ceil(256) * 256
+            + taps
+            + 5 * 256
+            + 4096
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SpatialPreparation {
     pub halation: Option<Arc<HalationFit>>,
+    pub halation_canonical: Option<CanonicalHalation>,
     pub camera_diffusion: Option<Arc<DiffusionFit>>,
     pub enlarger_diffusion: Option<Arc<DiffusionFit>>,
 }
 
 impl SpatialPreparation {
+    pub fn has_halation(&self) -> bool {
+        self.halation.is_some() || self.halation_canonical.is_some()
+    }
+
+    pub fn halation_radius(&self) -> Option<u32> {
+        self.halation_canonical
+            .as_ref()
+            .map(|canonical| canonical.residual.maximum_radius())
+            .or_else(|| self.halation.as_ref().map(|fit| fit.maximum_radius()))
+    }
+
+    pub fn halation_scratch_bytes(&self) -> u64 {
+        self.halation_canonical
+            .as_ref()
+            .map(CanonicalHalation::scratch_bytes)
+            .unwrap_or(0)
+    }
+
     pub fn heap_bytes(&self) -> u64 {
         self.halation
             .as_ref()
             .map(|fit| fit.heap_bytes() + 64)
             .unwrap_or(0)
+            + self
+                .halation_canonical
+                .as_ref()
+                .map(|canonical| {
+                    canonical.full.heap_bytes() + canonical.residual.heap_bytes() + 128
+                })
+                .unwrap_or(0)
             + self
                 .camera_diffusion
                 .as_ref()
@@ -41,8 +96,13 @@ impl SpatialPreparation {
     pub fn construction_reserve_bytes(&self) -> u64 {
         let rank_one_matrix = if self
             .halation
-            .as_ref()
-            .is_some_and(|fit| !fit.bounce_components.is_empty())
+            .iter()
+            .chain(
+                self.halation_canonical
+                    .iter()
+                    .map(|canonical| &canonical.full),
+            )
+            .any(|fit| !fit.bounce_components.is_empty())
         {
             let axis = (2 * MAX_RADIUS + 1) as u64;
             axis * axis * std::mem::size_of::<f64>() as u64
@@ -66,12 +126,39 @@ fn build(
     height: usize,
 ) -> Result<SpatialPreparation> {
     let pixel_size_um = parameters.camera.film_format_mm * 1000.0 / width.max(height) as f64;
-    Ok(SpatialPreparation {
-        halation: if parameters.film_render.halation.active {
-            Some(Arc::new(HalationFit::new(parameters, width, height)?))
+    let (halation, halation_canonical) = if parameters.film_render.halation.active {
+        if width.max(height) <= CANONICAL_LONG_EDGE {
+            (
+                Some(Arc::new(HalationFit::new(parameters, width, height)?)),
+                None,
+            )
         } else {
-            None
-        },
+            let factor = width.max(height).div_ceil(CANONICAL_LONG_EDGE);
+            let full = HalationFit::new_with_pitch(
+                parameters,
+                pixel_size_um * factor as f64,
+                MAX_RADIUS,
+                false,
+            )?;
+            let residual =
+                HalationFit::new_with_pitch(parameters, pixel_size_um, NATIVE_CORE_RADIUS, true)?;
+            (
+                None,
+                Some(CanonicalHalation {
+                    full: Arc::new(full),
+                    residual: Arc::new(residual),
+                    factor,
+                    width: width.div_ceil(factor),
+                    height: height.div_ceil(factor),
+                }),
+            )
+        }
+    } else {
+        (None, None)
+    };
+    Ok(SpatialPreparation {
+        halation,
+        halation_canonical,
         camera_diffusion: DiffusionFit::new(
             &parameters.camera.diffusion_filter,
             width,

@@ -874,11 +874,18 @@ fn add_owner_bytes(
 }
 
 fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<u64, PlanError> {
-    let mut maximum = 0u64;
+    // Explicit scratch is retained for the whole invocation by the Balanced
+    // adapter, so every declared owner must be summed even when stages have
+    // disjoint lifetimes. Generic expanded-tile halo workspaces are transient
+    // per stage and only need the maximum.
+    let mut retained = 0u64;
+    let mut halo_maximum = 0u64;
     for stage in stages {
         if let Some(halo) = stage.finite_support_halo {
             if let Some(bytes) = stage.finite_support_scratch_bytes {
-                maximum = maximum.max(checked_align(bytes, 256)?);
+                retained = retained
+                    .checked_add(checked_align(bytes, 256)?)
+                    .ok_or(PlanError::AddressOverflow)?;
                 continue;
             }
             let padding = u64::from(halo)
@@ -894,10 +901,10 @@ fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<u64, PlanE
                 .checked_mul(height)
                 .and_then(|pixels| pixels.checked_mul(12))
                 .ok_or(PlanError::AddressOverflow)?;
-            maximum = maximum.max(checked_align(bytes, 256)?);
+            halo_maximum = halo_maximum.max(checked_align(bytes, 256)?);
         }
     }
-    Ok(maximum)
+    Ok(retained.max(halo_maximum))
 }
 
 fn resource_certificate(
