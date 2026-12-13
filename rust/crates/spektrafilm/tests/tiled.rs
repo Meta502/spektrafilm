@@ -233,29 +233,27 @@ fn diffusion_params(family: &str) -> RuntimePhotoParams {
     params
 }
 
-#[test]
-fn f64_tiled_diffusion_matches_full_frame_for_every_family() {
-    let image = test_image(96, 64);
-    for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
-        let params = diffusion_params(family);
-        let full = simulate(&image, &params).unwrap();
-        let tiled = simulate_tiled(
-            &image,
-            &params,
-            &TiledOptions::default()
-                .with_precision(Precision::F64)
-                .with_tile_size(16),
-        )
-        .unwrap();
-        assert_eq!(full.width, tiled.width, "{family}");
-        assert_eq!(full.height, tiled.height, "{family}");
-        let mut max_abs = 0.0f64;
-        for (a, b) in full.data.iter().zip(&tiled.data) {
-            max_abs = max_abs.max((a - b).abs());
-        }
-        eprintln!("tiled diffusion {family}: max abs {max_abs:.3e}");
-        assert!(max_abs <= 1e-7, "{family}: max abs diff {max_abs}");
+fn compare_tiled_diffusion(image: &RgbImage, params: &RuntimePhotoParams, label: &str) {
+    let full = simulate(image, params).unwrap();
+    let tiled = simulate_tiled(
+        image,
+        params,
+        &TiledOptions::default()
+            .with_precision(Precision::F64)
+            .with_tile_size(16),
+    )
+    .unwrap();
+    assert_eq!(full.width, tiled.width, "{label}");
+    assert_eq!(full.height, tiled.height, "{label}");
+    let mut max_abs = 0.0f64;
+    for (a, b) in full.data.iter().zip(&tiled.data) {
+        max_abs = max_abs.max((a - b).abs());
     }
+    eprintln!("{label}: max abs {max_abs:.3e}");
+    // Tiling is a scheduling-only change on the same arithmetic path. The
+    // measured residual is FFT summation order (~6e-15), not an operator
+    // difference.
+    assert!(max_abs <= 1e-12, "{label}: max abs diff {max_abs}");
 }
 
 fn enlarger_diffusion_params(family: &str) -> RuntimePhotoParams {
@@ -269,24 +267,18 @@ fn enlarger_diffusion_params(family: &str) -> RuntimePhotoParams {
 }
 
 #[test]
-fn f64_tiled_enlarger_diffusion_matches_full_frame_for_every_family() {
+fn f64_tiled_diffusion_matches_full_frame_for_every_family_and_placement() {
     let image = test_image(96, 64);
-    for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
-        let params = enlarger_diffusion_params(family);
-        let full = simulate(&image, &params).unwrap();
-        let tiled = simulate_tiled(
+    for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
+        compare_tiled_diffusion(
             &image,
-            &params,
-            &TiledOptions::default()
-                .with_precision(Precision::F64)
-                .with_tile_size(16),
-        )
-        .unwrap();
-        let mut max_abs = 0.0f64;
-        for (a, b) in full.data.iter().zip(&tiled.data) {
-            max_abs = max_abs.max((a - b).abs());
-        }
-        eprintln!("tiled enlarger diffusion {family}: max abs {max_abs:.3e}");
-        assert!(max_abs <= 1e-7, "{family}: max abs diff {max_abs}");
+            &diffusion_params(family),
+            &format!("camera {family}"),
+        );
+        compare_tiled_diffusion(
+            &image,
+            &enlarger_diffusion_params(family),
+            &format!("enlarger {family}"),
+        );
     }
 }

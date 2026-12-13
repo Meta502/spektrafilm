@@ -1670,7 +1670,7 @@ mod tests {
             max_workgroup_size: [256, 256, 64],
             max_storage_buffer_range: u32::MAX as u64,
         };
-        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+        for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
             parameters.camera.diffusion_filter.filter_family = family.to_string();
             let recipe = BalancedRecipe::new(&parameters).unwrap();
             let plan = recipe

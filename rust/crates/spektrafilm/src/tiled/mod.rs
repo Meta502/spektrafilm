@@ -560,8 +560,13 @@ fn auto_halo(
         .max(7.0 * params.scanner.unsharp_mask[0]);
     halo = halo
         .max(diffusion_filter_halo_px(&params.camera.diffusion_filter, px, width, height) as f64);
-    halo = halo
-        .max(diffusion_filter_halo_px(&params.enlarger.diffusion_filter, px, width, height) as f64);
+    if !params.io.scan_film {
+        halo =
+            halo.max(
+                diffusion_filter_halo_px(&params.enlarger.diffusion_filter, px, width, height)
+                    as f64,
+            );
+    }
     halo.ceil() as usize
 }
 

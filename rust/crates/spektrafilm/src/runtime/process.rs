@@ -73,7 +73,7 @@ impl Simulator {
         self.pipeline.set_origin_px(value);
     }
 
-    pub fn set_diffusion_radius_override(
+    pub(crate) fn set_diffusion_radius_override(
         &mut self,
         camera: Option<usize>,
         enlarger: Option<usize>,

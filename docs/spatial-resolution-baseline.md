@@ -505,3 +505,59 @@ radius <= 1024, level radii <= 16 and level grids <= 2048.
 
 Legacy Recipe documents are unchanged: no schema, value, or automatic
 redevelopment change is introduced.
+
+### #55 review follow-up: support accounting, scalar parity, positive/ enlarger pipelines
+
+**Support/error accounting (the documented small-image cap is the scientific
+target contract).** The fit partitions and normalizes the complete target
+within the scalar Reference's small-image cap; the retained fraction relative
+to the uncapped 8-lambda support is now measured rather than assumed:
+
+| family | 1536x512 (3:1) retained | 3072x1024 retained |
+| --- | --- | --- |
+| glimmerglass | 100% | 100% |
+| black_pro_mist | 99.997% | 99.996% |
+| pro_mist | 99.80% | 99.73% |
+| cinebloom | 97.86% | 97.61% |
+
+The canonical fit's physical support covers the native fit's support within one
+canonical pixel for every case, so the common-grid matrix never compares two
+different targets. Removing the frame cap itself would be a different
+Reference-support revision and is not silently introduced here.
+
+**Scalar scientific operator parity for every family.** The camera stage on a
+257x259 impulse matches `apply_diffusion_filter_um` to mean absolute error:
+glimmerglass `3.95e-9`, black_pro_mist `5.46e-8`, pro_mist `1.39e-7`,
+cinebloom `3.30e-7`, with per-channel energy within 0.5%. The chain is scalar
+Reference -> native Balanced -> canonical Balanced -> tiled Balanced.
+
+**Enlarger and positive-stock full pipelines.**
+- Enlarger-only `black_pro_mist` full development, `1536x1024` vs
+  `3072x2048`, agrees at mean **0.0161** / max **5** code values.
+- Positive Ektachrome with camera `pro_mist` and an active enlarger
+  `cinebloom` filter runs the complete scan path, plans no
+  `enlarger_diffusion`/`print` stage, and agrees at mean **0.0225** / max **4**
+  code values. Positive-scan tiling also no longer charges the unused enlarger
+  radius in `auto_halo`.
+
+**Aspect matrix for every family.** `pro_mist`-equivalent 3:2 and transposed
+2:3 cases at strength 1.0:
+
+| family | 3:2 mean / max | 2:3 transposed mean / max |
+| --- | --- | --- |
+| glimmerglass | 0.000069 / 0.026701 | 0.000069 / 0.026701 |
+| black_pro_mist | 0.000053 / 0.018860 | 0.000053 / 0.018860 |
+| pro_mist | 0.000162 / 0.019858 | 0.000162 / 0.019858 |
+| cinebloom | 0.000197 / 0.013390 | 0.000197 / 0.013390 |
+
+**Other review fixes.**
+- Tiled/full-frame diffusion now asserts `<= 1e-12`; measured residual is
+  `~6e-15` (FFT summation order, scheduling-only change).
+- The full-frame radius override on `Simulator`/`SimulationPipeline` is
+  `pub(crate)`: it is an internal tiled-execution fact, not a new public recipe
+  knob.
+- The enlarger fit participates in the same cache identity/eviction test as the
+  camera fit, including geometry and warmth changes.
+- The tiled scalar Reference rebuilds the PSF per tile; it is a validation
+  oracle, not the production MobileBalanced path, whose fitted coefficients are
+  request-scoped and bounded by the canonical envelope.

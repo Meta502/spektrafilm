@@ -5,7 +5,8 @@ use crate::error::Result;
 use crate::image::RgbImage;
 use crate::params::*;
 use crate::runtime::services::{
-    ColorReferenceService, EnlargerService, ResizingService, SpectralLUTService,
+    ColorReferenceService, DiffusionRadiusOverride, EnlargerService, ResizingService,
+    SpectralLUTService,
 };
 use crate::runtime::stages::{FilmingStage, PrintingStage, ScanningStage};
 
@@ -176,12 +177,12 @@ impl SimulationPipeline {
 
     /// Pass the full-frame diffusion radii into a tiled worker. `None` keeps
     /// the historical image-derived radius.
-    pub fn set_diffusion_radius_override(
+    pub(crate) fn set_diffusion_radius_override(
         &mut self,
         camera: Option<usize>,
         enlarger: Option<usize>,
     ) {
-        self.resize.diffusion_radius_override = [camera, enlarger];
+        self.resize.diffusion_radius_override = DiffusionRadiusOverride { camera, enlarger };
     }
 
     /// Offset the deterministic stochastic streams.  The tiled engine sets a

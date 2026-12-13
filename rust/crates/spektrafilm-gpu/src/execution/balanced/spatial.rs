@@ -160,11 +160,35 @@ mod tests {
 
         // A changed Recipe parameter must not reuse the previous coefficients.
         parameters.camera.diffusion_filter.halo_warmth = 0.6;
-        let warm = get(&parameters, "recipe-a", 2048, 1536).unwrap();
+        let warm = get(&parameters, "recipe-warm", 2048, 1536).unwrap();
         let warm_fit = warm.camera_diffusion.clone().unwrap();
         assert_ne!(
             first_fit.residual, warm_fit.residual,
             "warmth did not change the fitted residual"
+        );
+
+        // The enlarger fit participates in the same identity and eviction
+        // contract as the camera fit.
+        parameters.camera.diffusion_filter.halo_warmth = 0.0;
+        parameters.enlarger.diffusion_filter.active = true;
+        parameters.enlarger.diffusion_filter.filter_family = "cinebloom".to_string();
+        let combined = get(&parameters, "recipe-a", 3072, 2048).unwrap();
+        let camera_fit = combined.camera_diffusion.clone().unwrap();
+        let enlarger_fit = combined.enlarger_diffusion.clone().unwrap();
+        assert_ne!(camera_fit, enlarger_fit);
+        let _other = get(&parameters, "recipe-b", 3072, 2048).unwrap();
+        let again = get(&parameters, "recipe-a", 3072, 2048).unwrap();
+        assert_eq!(
+            enlarger_fit,
+            again.enlarger_diffusion.clone().unwrap(),
+            "cache eviction changed the enlarger coefficients"
+        );
+        parameters.enlarger.diffusion_filter.halo_warmth = -0.6;
+        let warm_enlarger = get(&parameters, "recipe-warm-enlarger", 3072, 2048).unwrap();
+        assert_ne!(
+            enlarger_fit.residual,
+            warm_enlarger.enlarger_diffusion.clone().unwrap().residual,
+            "enlarger warmth did not change the fitted residual"
         );
     }
 }

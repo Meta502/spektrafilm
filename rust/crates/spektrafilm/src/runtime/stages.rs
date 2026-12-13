@@ -28,7 +28,7 @@ use crate::util::optical_scale::canonical_pixel_scale;
 use crate::util::spectral_upsampling::{rgb_to_raw_hanatos2025, rgb_to_raw_mallett2019};
 use rayon::prelude::*;
 
-fn apply_diffusion_with_override(
+fn apply_diffusion_at_full_frame_radius(
     image: &RgbImage,
     params: &DiffusionFilterParams,
     pixel_size_um: f64,
@@ -226,11 +226,11 @@ impl FilmingStage {
             self.highlight_max,
         );
         let pixel_size = resize.pixel_size_um.unwrap_or(1.0);
-        raw = apply_diffusion_with_override(
+        raw = apply_diffusion_at_full_frame_radius(
             &raw,
             &self.camera.diffusion_filter,
             pixel_size,
-            resize.diffusion_radius_override[0],
+            resize.diffusion_radius_override.camera,
         );
         raw = apply_gaussian_blur_um(&raw, self.camera.lens_blur_um, pixel_size);
         raw = apply_halation_um(&raw, &self.film_render.halation, pixel_size);
@@ -351,11 +351,11 @@ impl PrintingStage {
         });
         let corr = color_ref.black_white_printing_exposure_correction()?;
         raw.data.par_iter_mut().for_each(|v| *v *= corr);
-        raw = apply_diffusion_with_override(
+        raw = apply_diffusion_at_full_frame_radius(
             &raw,
             &self.enlarger.diffusion_filter,
             resize.pixel_size_um.unwrap_or(1.0),
-            resize.diffusion_radius_override[1],
+            resize.diffusion_radius_override.enlarger,
         );
         raw.data
             .par_iter_mut()

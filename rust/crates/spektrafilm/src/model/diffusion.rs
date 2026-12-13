@@ -205,6 +205,15 @@ struct Family {
     warmth_base: f64,
 }
 
+/// The closed set of admitted Diffusion families, in validation order.
+pub const DIFFUSION_FAMILIES: [&str; 4] =
+    ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"];
+
+/// Whether `name` is an admitted Diffusion family.
+pub fn is_diffusion_family(name: &str) -> bool {
+    family(name).is_some()
+}
+
 fn family(name: &str) -> Option<Family> {
     let (core, halo, bloom, w_c, w_h, w_b, warmth) = match name {
         "glimmerglass" => (
@@ -633,14 +642,11 @@ fn reflect_index(i: isize, n: usize) -> usize {
     i as usize
 }
 
-/// Radius in pixels of the diffusion PSF, or 0 when the filter is inactive.
-/// The tiled engine uses this to size overlap halos without duplicating the
-/// family/bloom calculations.
-pub fn diffusion_filter_halo_px(
+/// Intrinsic 8-lambda PSF radius in pixels, before the documented small-image
+/// support cap. Returns 0 when the filter is inactive.
+pub fn diffusion_filter_intrinsic_radius_px(
     p: &DiffusionFilterParams,
     pixel_size_um: f64,
-    width: usize,
-    height: usize,
 ) -> usize {
     if !p.active || p.strength <= 0.0 || p.spatial_scale <= 0.0 {
         return 0;
@@ -653,7 +659,24 @@ pub fn diffusion_filter_halo_px(
     }
     let bloom_max_lambda_px =
         f.bloom.lambda_um * f.bloom.spread.max(1.0) * p.spatial_scale / pixel_size_um;
-    let radius = (8.0 * bloom_max_lambda_px).max(5.0).ceil() as usize;
+    (8.0 * bloom_max_lambda_px).max(5.0).ceil() as usize
+}
+
+/// Radius in pixels of the diffusion PSF, or 0 when the filter is inactive.
+/// The tiled engine uses this to size overlap halos without duplicating the
+/// family/bloom calculations. The small-image cap keeps the retained target
+/// consistent with the scalar Reference; tiled execution forwards this
+/// complete-frame radius so an expanded tile cannot shrink it further.
+pub fn diffusion_filter_halo_px(
+    p: &DiffusionFilterParams,
+    pixel_size_um: f64,
+    width: usize,
+    height: usize,
+) -> usize {
+    let radius = diffusion_filter_intrinsic_radius_px(p, pixel_size_um);
+    if radius == 0 {
+        return 0;
+    }
     radius.min((width.min(height) / 2).saturating_sub(1).max(1))
 }
 

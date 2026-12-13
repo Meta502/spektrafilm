@@ -14,6 +14,12 @@ use crate::util::lut::compute_with_lut;
 use crate::util::spectral_upsampling::{compute_hanatos2025_tc_lut, HanatosAdaptation};
 use rayon::prelude::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffusionRadiusOverride {
+    pub camera: Option<usize>,
+    pub enlarger: Option<usize>,
+}
+
 pub struct ResizingService {
     pub io: IOParams,
     pub film_format_mm: f64,
@@ -23,7 +29,7 @@ pub struct ResizingService {
     pub origin_px: [f64; 2],
     /// Full-frame camera/enlarger diffusion radii, threaded into tiled workers
     /// so an expanded edge tile cannot shrink the physical PSF.
-    pub diffusion_radius_override: [Option<usize>; 2],
+    pub diffusion_radius_override: DiffusionRadiusOverride,
 }
 
 impl ResizingService {
@@ -33,7 +39,7 @@ impl ResizingService {
             film_format_mm,
             pixel_size_um: None,
             origin_px: [0.0, 0.0],
-            diffusion_radius_override: [None, None],
+            diffusion_radius_override: DiffusionRadiusOverride::default(),
         }
     }
 

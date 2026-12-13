@@ -4817,89 +4817,106 @@ mod tests {
     }
 
     #[test]
-    fn canonical_camera_diffusion_all_families_match_native_on_a_common_grid() {
+    fn canonical_diffusion_family_aspect_matrix_matches_native() {
         let Some(context) = GpuContext::new().map(Arc::new) else {
             return;
         };
-        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
-            let diffusion = family_parameters(family, 0.5);
-            let (mean, maximum) =
-                canonical_common_grid(&context, DiffusionPlacement::Camera, &diffusion, 1536, 512);
-            eprintln!("camera {family}: mean {mean:.6}, max {maximum:.6}");
-            assert!(mean < CANONICAL_MEAN_BUDGET, "camera {family}: mean {mean}");
-            assert!(
-                maximum < CANONICAL_MAX_BUDGET,
-                "camera {family}: max {maximum}"
-            );
+        for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
+            let diffusion = family_parameters(family, 1.0);
+            for (native_width, native_height, label) in [
+                (1536usize, 1024usize, "3:2"),
+                (1024, 1536, "2:3 transposed"),
+            ] {
+                let (mean, maximum) = canonical_common_grid(
+                    &context,
+                    DiffusionPlacement::Camera,
+                    &diffusion,
+                    native_width,
+                    native_height,
+                );
+                eprintln!("{family} {label}: mean {mean:.6}, max {maximum:.6}");
+                assert!(
+                    mean < CANONICAL_MEAN_BUDGET,
+                    "{family} {label}: mean {mean}"
+                );
+                assert!(
+                    maximum < CANONICAL_MAX_BUDGET,
+                    "{family} {label}: max {maximum}"
+                );
+            }
         }
-        let custom = spektrafilm::params::DiffusionFilterParams {
-            active: true,
-            filter_family: "pro_mist".to_string(),
-            strength: 1.4,
-            spatial_scale: 1.0,
-            halo_warmth: 0.8,
-            core_intensity: 0.4,
-            core_size: 1.2,
-            halo_intensity: 0.7,
-            halo_size: 0.9,
-            bloom_intensity: 1.3,
-            bloom_size: 0.8,
-        };
-        let (mean, maximum) =
-            canonical_common_grid(&context, DiffusionPlacement::Camera, &custom, 1536, 512);
-        eprintln!("camera custom pro_mist: mean {mean:.6}, max {maximum:.6}");
-        assert!(mean < CANONICAL_MEAN_BUDGET, "camera custom mean {mean}");
-        assert!(
-            maximum < CANONICAL_MAX_BUDGET,
-            "camera custom max {maximum}"
-        );
     }
 
     #[test]
-    fn canonical_enlarger_diffusion_all_families_match_native_on_a_common_grid() {
+    fn canonical_diffusion_all_families_and_placements_match_native_on_a_common_grid() {
         let Some(context) = GpuContext::new().map(Arc::new) else {
             return;
         };
-        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
-            let diffusion = family_parameters(family, 0.5);
-            let (mean, maximum) = canonical_common_grid(
-                &context,
+        let custom_cases = [
+            (
+                DiffusionPlacement::Camera,
+                spektrafilm::params::DiffusionFilterParams {
+                    active: true,
+                    filter_family: "pro_mist".to_string(),
+                    strength: 1.4,
+                    spatial_scale: 1.0,
+                    halo_warmth: 0.8,
+                    core_intensity: 0.4,
+                    core_size: 1.2,
+                    halo_intensity: 0.7,
+                    halo_size: 0.9,
+                    bloom_intensity: 1.3,
+                    bloom_size: 0.8,
+                },
+            ),
+            (
                 DiffusionPlacement::Enlarger,
-                &diffusion,
-                1536,
-                512,
-            );
-            eprintln!("enlarger {family}: mean {mean:.6}, max {maximum:.6}");
+                spektrafilm::params::DiffusionFilterParams {
+                    active: true,
+                    filter_family: "cinebloom".to_string(),
+                    strength: 0.75,
+                    spatial_scale: 1.0,
+                    halo_warmth: -0.6,
+                    core_intensity: 1.3,
+                    core_size: 0.7,
+                    halo_intensity: 0.5,
+                    halo_size: 1.4,
+                    bloom_intensity: 0.9,
+                    bloom_size: 1.1,
+                },
+            ),
+        ];
+        for placement in [DiffusionPlacement::Camera, DiffusionPlacement::Enlarger] {
+            for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
+                let diffusion = family_parameters(family, 0.5);
+                let (mean, maximum) =
+                    canonical_common_grid(&context, placement, &diffusion, 1536, 512);
+                eprintln!("{placement:?} {family}: mean {mean:.6}, max {maximum:.6}");
+                assert!(
+                    mean < CANONICAL_MEAN_BUDGET,
+                    "{placement:?} {family}: mean {mean}"
+                );
+                assert!(
+                    maximum < CANONICAL_MAX_BUDGET,
+                    "{placement:?} {family}: max {maximum}"
+                );
+            }
+            let custom = custom_cases
+                .iter()
+                .find(|(case, _)| *case == placement)
+                .map(|(_, params)| params.clone())
+                .unwrap();
+            let (mean, maximum) = canonical_common_grid(&context, placement, &custom, 1536, 512);
+            eprintln!("{placement:?} custom: mean {mean:.6}, max {maximum:.6}");
             assert!(
                 mean < CANONICAL_MEAN_BUDGET,
-                "enlarger {family}: mean {mean}"
+                "{placement:?} custom mean {mean}"
             );
             assert!(
                 maximum < CANONICAL_MAX_BUDGET,
-                "enlarger {family}: max {maximum}"
+                "{placement:?} custom max {maximum}"
             );
         }
-        let custom = spektrafilm::params::DiffusionFilterParams {
-            active: true,
-            filter_family: "cinebloom".to_string(),
-            strength: 0.75,
-            spatial_scale: 1.0,
-            halo_warmth: -0.6,
-            core_intensity: 1.3,
-            core_size: 0.7,
-            halo_intensity: 0.5,
-            halo_size: 1.4,
-            bloom_intensity: 0.9,
-            bloom_size: 1.1,
-        };
-        let (mean, maximum) =
-            canonical_common_grid(&context, DiffusionPlacement::Enlarger, &custom, 1536, 512);
-        eprintln!("enlarger custom cinebloom: mean {mean:.6}, max {maximum:.6}");
-        assert!(mean < CANONICAL_MEAN_BUDGET, "enlarger custom mean {mean}");
-        assert!(
-            maximum < CANONICAL_MAX_BUDGET,
-            "enlarger custom max {maximum}"
-        );
     }
 
     fn reduce_2x_u8(values: &[u8], width: usize, height: usize) -> Vec<u8> {
@@ -4941,8 +4958,6 @@ mod tests {
         let mut parameters = super::super::grain_only_fixture();
         parameters.film_render.grain.active = false;
         parameters.film_render.dir_couplers.active = false;
-        parameters.film_render.halation.active = false;
-        parameters.print_render.glare.active = false;
         parameters.camera.diffusion_filter = family_parameters("black_pro_mist", 0.5);
         parameters.enlarger.diffusion_filter = family_parameters("black_pro_mist", 0.5);
         let native =
@@ -4991,6 +5006,104 @@ mod tests {
     }
 
     #[test]
+    fn every_family_stage_matches_the_scalar_scientific_operator() {
+        use spektrafilm::model::diffusion::apply_diffusion_filter_um;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        const WIDTH: usize = 257;
+        const HEIGHT: usize = 259;
+        let input = RgbImage::from_fn(WIDTH, HEIGHT, |x, y| {
+            if x == WIDTH / 2 && y == HEIGHT / 2 {
+                [1.0, 0.8, 0.6]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        });
+        let pitch = 35_000.0 / WIDTH.max(HEIGHT) as f64;
+        for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
+            let mut diffusion = family_parameters(family, 0.5);
+            diffusion.halo_warmth = 0.2;
+            let actual = run_camera_diffusion(&context, &diffusion, &input);
+            let expected = apply_diffusion_filter_um(&input, &diffusion, pitch);
+            let mean = actual
+                .iter()
+                .zip(&expected.data)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .sum::<f64>()
+                / actual.len() as f64;
+            eprintln!("{family} scalar operator mean abs {mean:.3e}");
+            assert!(mean < 1.0e-5, "{family} scalar operator mean {mean}");
+            for channel in 0..3 {
+                let actual_energy = actual.iter().skip(channel).step_by(3).sum::<f64>();
+                let expected_energy = expected.data.iter().skip(channel).step_by(3).sum::<f64>();
+                let relative =
+                    (actual_energy - expected_energy).abs() / expected_energy.abs().max(1e-9);
+                assert!(
+                    relative < 0.005,
+                    "{family} channel {channel} energy {relative}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_enlarger_only_pipeline_matches_native_on_a_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::grain_only_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.camera.diffusion_filter.active = false;
+        parameters.enlarger.diffusion_filter = family_parameters("black_pro_mist", 0.5);
+        let native =
+            simulate(context.clone(), diffusion_scene(1536, 1024), &parameters, 0).unwrap();
+        let canonical =
+            simulate(context.clone(), diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        assert!(native.report.stage_names.contains(&"enlarger_diffusion"));
+        assert!(!native.report.stage_names.contains(&"camera_diffusion"));
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("enlarger-only common grid: mean {mean:.4}, max {maximum}");
+        assert!(mean < 0.5, "enlarger-only mean {mean}");
+        assert!(maximum <= 16, "enlarger-only max {maximum}");
+    }
+
+    #[test]
+    fn positive_scan_with_camera_diffusion_skips_print_and_matches_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::positive_fixture();
+        parameters.debug.deactivate_spatial_effects = false;
+        parameters.film_render.halation.active = false;
+        parameters.film_render.grain.active = false;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.camera.lens_blur_um = 0.0;
+        parameters.enlarger.lens_blur = 0.0;
+        parameters.scanner.lens_blur = 0.0;
+        parameters.scanner.unsharp_mask = [0.0, 0.0];
+        parameters.camera.diffusion_filter = family_parameters("pro_mist", 0.5);
+        parameters.enlarger.diffusion_filter = family_parameters("cinebloom", 0.5);
+        let native =
+            simulate(context.clone(), diffusion_scene(1536, 1024), &parameters, 0).unwrap();
+        let canonical =
+            simulate(context.clone(), diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        assert!(native.report.stage_names.contains(&"camera_diffusion"));
+        assert!(!native.report.stage_names.contains(&"enlarger_diffusion"));
+        assert!(!native.report.stage_names.contains(&"print"));
+        assert!(native.rgb8.iter().any(|value| *value > 0));
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("positive scan common grid: mean {mean:.4}, max {maximum}");
+        assert!(mean < 0.5, "positive scan mean {mean}");
+        assert!(maximum <= 16, "positive scan max {maximum}");
+    }
+
+    #[test]
     fn narrow_diffusion_families_match_the_unified_reference() {
         let Some(context) = GpuContext::new().map(Arc::new) else {
             return;
@@ -5007,15 +5120,19 @@ mod tests {
             parameters.print_render.glare.active = false;
             parameters.debug.deactivate_stochastic_effects = true;
             parameters.camera.diffusion_filter = family_parameters(family, 0.5);
+            let (mean_limit, p99_limit, max_limit) = match family {
+                "glimmerglass" => (0.01, 0, 1),
+                _ => (0.05, 1, 2),
+            };
             spatial_differential(
                 &format!("{family} diffusion"),
                 context.clone(),
                 &parameters,
                 &input,
                 0,
-                2.0,
-                8,
-                32,
+                mean_limit,
+                p99_limit,
+                max_limit,
             );
         }
     }

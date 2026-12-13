@@ -1,6 +1,7 @@
 use spektrafilm::error::Result;
 use spektrafilm::model::diffusion::{
-    diffusion_filter_halo_px, diffusion_filter_scatter, DiffusionPsfSampler,
+    diffusion_filter_halo_px, diffusion_filter_intrinsic_radius_px, diffusion_filter_scatter,
+    is_diffusion_family, DiffusionPsfSampler,
 };
 use spektrafilm::params::DiffusionFilterParams;
 use spektrafilm::util::optical_scale::CANONICAL_LONG_EDGE;
@@ -71,10 +72,7 @@ impl DiffusionFit {
             return Ok(None);
         }
         require(
-            matches!(
-                parameters.filter_family.as_str(),
-                "glimmerglass" | "black_pro_mist" | "pro_mist" | "cinebloom"
-            ),
+            is_diffusion_family(&parameters.filter_family),
             "diffusion family is outside the fitted revision 1 envelope",
         )?;
         require(
@@ -469,7 +467,7 @@ mod tests {
 
     #[test]
     fn all_families_partition_complete_normalized_target_energy() {
-        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+        for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
             let fitted = DiffusionFit::new(&parameters(family), 37, 19, 5000.0)
                 .unwrap()
                 .unwrap();
@@ -586,7 +584,7 @@ mod tests {
 
     #[test]
     fn every_family_canonical_fit_is_bounded_and_energy_normalized() {
-        for family in ["glimmerglass", "black_pro_mist", "pro_mist", "cinebloom"] {
+        for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
             for (width, height) in [
                 (2048usize, 1536usize),
                 (3072, 2304),
@@ -708,6 +706,72 @@ mod tests {
                 // the 2048-equivalent level size plus rounding.
                 assert!(level.width <= 2048, "level width {}", level.width);
                 assert!(level.height <= 2048, "level height {}", level.height);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_fit_does_not_drop_tail_beyond_the_documented_support_cap() {
+        // A quadrant stride-2 lattice estimate keeps support accounting cheap
+        // while always including the PSF centre. The capped and intrinsic sums
+        // share the same inner lattice, so their ratio is the retained fraction.
+        const STRIDE: isize = 2;
+        let mass = |sampler: &DiffusionPsfSampler, radius: usize| -> [f64; 3] {
+            let limit = radius as isize;
+            let mut total = [0.0; 3];
+            let mut y = 0;
+            while y <= limit {
+                let mut x = 0;
+                while x <= limit {
+                    let samples = sampler.sample(x as f64, y as f64);
+                    let multiplicity = if x == 0 && y == 0 {
+                        1.0
+                    } else if x == 0 || y == 0 {
+                        2.0
+                    } else {
+                        4.0
+                    };
+                    for channel in 0..3 {
+                        total[channel] += samples[channel] * multiplicity;
+                    }
+                    x += STRIDE;
+                }
+                y += STRIDE;
+            }
+            for value in &mut total {
+                *value *= (STRIDE * STRIDE) as f64;
+            }
+            total
+        };
+        for family in spektrafilm::model::diffusion::DIFFUSION_FAMILIES {
+            for (width, height) in [(1536usize, 512usize), (3072, 1024)] {
+                let params = parameters(family);
+                let pitch = 35_000.0 / width.max(height) as f64;
+                let fit = DiffusionFit::new(&params, width, height, pitch)
+                    .unwrap()
+                    .unwrap();
+                let intrinsic = diffusion_filter_intrinsic_radius_px(&params, pitch);
+                let native_sampler = DiffusionPsfSampler::new(&params, family, pitch).unwrap();
+                let native_capped = mass(&native_sampler, fit.reference_radius as usize);
+                let native_total = mass(&native_sampler, intrinsic);
+                let native_retained: Vec<f64> = (0..3)
+                    .map(|channel| native_capped[channel] / native_total[channel])
+                    .collect();
+
+                // The canonical fit must cover the same physical support as
+                // the native fit, within one canonical pixel. If it did not,
+                // the common-grid matrix would compare two different targets.
+                let fit_pitch = pitch * fit.canonical_scale;
+                let canonical_physical = fit.canonical_radius as f64 * fit_pitch;
+                let native_physical = fit.reference_radius as f64 * pitch;
+                assert!(
+                    canonical_physical + fit_pitch >= native_physical - 1.0e-9,
+                    "{family} {width}x{height}: canonical support {canonical_physical} um < native {native_physical} um"
+                );
+                eprintln!(
+                    "{family} {width}x{height}: intrinsic {intrinsic} px, capped {} px, retained {native_retained:?}, canonical/native support {canonical_physical:.3}/{native_physical:.3} um",
+                    fit.reference_radius
+                );
             }
         }
     }
