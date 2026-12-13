@@ -1533,15 +1533,19 @@ mod tests {
             halation.maximum_radius()
         );
 
-        // At 3072 the strong camera Pro-Mist reference kernel grows past the
-        // 1024-pixel fitted construction envelope. The enlarger kernel and the
+        // At 3072 the native-pitch camera Pro-Mist halo grows past the
+        // 1024-pixel construction envelope, but the canonical-2048 long-range
+        // fit is admitted and remains bounded. The enlarger kernel and the
         // 128-pixel halation support still fit.
-        let error = fit_diffusion(&parameters.camera.diffusion_filter, 3072, 2304)
-            .expect_err("3072 camera diffusion must leave the fitted envelope");
-        assert!(
-            format!("{error:?}").contains("1024-pixel fitted radius envelope"),
-            "unexpected 3072 rejection: {error:?}"
-        );
+        let camera_3072 = fit_diffusion(&parameters.camera.diffusion_filter, 3072, 2304)
+            .unwrap()
+            .expect("3072 camera diffusion is admitted by the canonical fit");
+        assert!(camera_3072.reference_radius > MAX_FITTED_RADIUS as u32);
+        assert!(camera_3072.canonical);
+        assert!(camera_3072.canonical_radius <= MAX_FITTED_RADIUS as u32);
+        for channel in 0..3 {
+            assert!((camera_3072.channel_energy(channel) - 1.0).abs() < 1.0e-6);
+        }
         fit_diffusion(&parameters.enlarger.diffusion_filter, 3072, 2304)
             .unwrap()
             .expect("3072 enlarger diffusion fits");
@@ -1595,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn full_spatial_3072_is_still_rejected_by_the_diffusion_envelope() {
+    fn full_spatial_3072_is_admitted_by_the_canonical_diffusion_fit() {
         let parameters = spatial_envelope_fixture();
         let recipe = BalancedRecipe::new(&parameters).unwrap();
         let device = DeviceFacts {
@@ -1605,11 +1609,49 @@ mod tests {
             max_workgroup_size: [256, 256, 64],
             max_storage_buffer_range: u32::MAX as u64,
         };
+        // The fixed 256 MiB test/fallback budget still rejects this heavy
+        // combined recipe for a genuine resource reason, not the obsolete
+        // native-radius fit envelope.
         let error = recipe
             .plan(FrameGeometry::new(3072, 2304).unwrap(), device, 1)
-            .expect_err("full spatial 3072 must leave the diffusion envelope");
+            .expect_err("full spatial 3072 exceeds the fixed 256 MiB envelope");
+        let message = format!("{error:?}");
         assert!(
-            format!("{error:?}").contains("1024-pixel fitted radius envelope"),
+            message.contains("256 MiB"),
+            "expected a resource-budget rejection, got: {message}"
+        );
+        assert!(!message.contains("fitted radius envelope"), "{message}");
+
+        // An adaptive device budget that fits admits the same complete plan
+        // with every diffusion/halation stage present.
+        let plan = recipe
+            .plan_with_budget(
+                FrameGeometry::new(3072, 2304).unwrap(),
+                device,
+                ResourceBudget::native_working_set(512 * 1024 * 1024),
+                1,
+            )
+            .expect("full spatial 3072 must fit an admitting device budget");
+        assert!(
+            plan.certificate().total_predicted_bytes <= 512 * 1024 * 1024,
+            "3072 predicted {} bytes",
+            plan.certificate().total_predicted_bytes
+        );
+        let names = plan
+            .stages()
+            .iter()
+            .map(|stage| stage.contract.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"camera_diffusion"));
+        assert!(names.contains(&"enlarger_diffusion"));
+        assert!(names.contains(&"halation"));
+
+        // A genuinely over-budget geometry still rejects before submission.
+        let error = recipe
+            .plan(FrameGeometry::new(16320, 12240).unwrap(), device, 1)
+            .expect_err("200 MP must exceed the fixed Balanced envelope");
+        assert!(
+            format!("{error:?}").contains("256 MiB") || format!("{error:?}").contains("halation"),
             "unexpected rejection: {error:?}"
         );
     }

@@ -4480,6 +4480,283 @@ mod tests {
     }
 
     #[test]
+    fn canonical_diffusion_matches_native_2048_on_a_common_grid() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let scene = |width: usize, height: usize| {
+            RgbImage::from_fn(width, height, |x, y| {
+                let u = (x as f64 + 0.5) / width as f64;
+                let v = (y as f64 + 0.5) / height as f64;
+                let distance = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+                let edge = ((0.16 - distance) / 0.006).clamp(0.0, 1.0);
+                [0.85 * edge + 0.03, 0.45 * edge + 0.02, 0.18 * edge + 0.01]
+            })
+        };
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 0.7,
+            ..DiffusionFilterParams::default()
+        };
+        let run = |width: usize, height: usize| -> Vec<f64> {
+            let mut parameters = super::super::grain_only_fixture();
+            parameters.film_render.grain.active = false;
+            parameters.film_render.dir_couplers.active = false;
+            parameters.camera.diffusion_filter = diffusion.clone();
+            let input = scene(width, height);
+            let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
+            let geometry = super::FrameGeometry::new(width, height).unwrap();
+            let plan = recipe
+                .plan_with_budget(
+                    geometry,
+                    DeviceFacts::from_context(&context),
+                    crate::execution::ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
+                    0,
+                )
+                .unwrap();
+            let mut adapter =
+                VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, 0).unwrap();
+            adapter.reserve_prepared().unwrap();
+            adapter.reserve_spatial_scratch().unwrap();
+            adapter.reserve_schedule_metadata().unwrap();
+            let bytes = (input.data.len() * 4) as u64;
+            let source = Arc::new(
+                context
+                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .unwrap(),
+            );
+            source.write_f32_from_f64(&input.data).unwrap();
+            let destination = Arc::new(
+                context
+                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .unwrap(),
+            );
+            adapter.canvases[0] = Some(source);
+            adapter.canvases[1] = Some(destination.clone());
+            let stage = plan
+                .stages()
+                .iter()
+                .find(|stage| stage.contract.name == "camera_diffusion")
+                .unwrap()
+                .clone();
+            ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
+            adapter
+                .execute_diffusion("camera_diffusion", &stage, destination.clone())
+                .unwrap();
+            let mut actual = vec![0.0f64; input.data.len()];
+            destination.read_f32_as_f64(&mut actual).unwrap();
+            actual
+        };
+
+        // 2048 uses the native fit; 4096 uses the canonical-2048 fit at the
+        // same physical pitch. 2x2 area reduction to the common grid isolates
+        // the long-range operator from the extra native detail.
+        let native = run(2048, 1536);
+        let canonical = run(4096, 3072);
+        let mut sum = 0.0f64;
+        let mut maximum = 0.0f64;
+        for y in 0..1536 {
+            for x in 0..2048 {
+                for channel in 0..3 {
+                    let mut reduced = 0.0;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            reduced += canonical[((2 * y + dy) * 4096 + 2 * x + dx) * 3 + channel];
+                        }
+                    }
+                    reduced /= 4.0;
+                    let reference = native[(y * 2048 + x) * 3 + channel];
+                    let difference = (reduced - reference).abs();
+                    sum += difference;
+                    maximum = maximum.max(difference);
+                }
+            }
+        }
+        let mean = sum / (2048.0 * 1536.0 * 3.0);
+        eprintln!("canonical vs native diffusion: mean {mean:.6}, max {maximum:.6}");
+        assert!(mean < 0.005, "canonical/native mean {mean}");
+        assert!(maximum < 0.05, "canonical/native max {maximum}");
+    }
+
+    #[test]
+    fn canonical_large_radius_diffusion_matches_native_on_a_common_grid() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let scene = |width: usize, height: usize| {
+            RgbImage::from_fn(width, height, |x, y| {
+                let u = (x as f64 + 0.5) / width as f64;
+                let v = (y as f64 + 0.5) / height as f64;
+                let distance = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+                let edge = ((0.16 - distance) / 0.006).clamp(0.0, 1.0);
+                [0.85 * edge + 0.03, 0.45 * edge + 0.02, 0.18 * edge + 0.01]
+            })
+        };
+        // Intrinsic Pro-Mist radius scaled 2x: the native fit is clamped by the
+        // frame half-size while the canonical fit sits at the 1024 envelope.
+        let diffusion = DiffusionFilterParams {
+            active: true,
+            filter_family: "pro_mist".to_string(),
+            strength: 2.0,
+            spatial_scale: 2.0,
+            halo_warmth: 0.4,
+            ..DiffusionFilterParams::default()
+        };
+        let run = |width: usize, height: usize| -> Vec<f64> {
+            let mut parameters = super::super::grain_only_fixture();
+            parameters.film_render.grain.active = false;
+            parameters.film_render.dir_couplers.active = false;
+            parameters.camera.diffusion_filter = diffusion.clone();
+            let input = scene(width, height);
+            let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
+            let geometry = super::FrameGeometry::new(width, height).unwrap();
+            let plan = recipe
+                .plan_with_budget(
+                    geometry,
+                    DeviceFacts::from_context(&context),
+                    crate::execution::ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
+                    0,
+                )
+                .unwrap();
+            let mut adapter =
+                VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, 0).unwrap();
+            adapter.reserve_prepared().unwrap();
+            adapter.reserve_spatial_scratch().unwrap();
+            adapter.reserve_schedule_metadata().unwrap();
+            let bytes = (input.data.len() * 4) as u64;
+            let source = Arc::new(
+                context
+                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .unwrap(),
+            );
+            source.write_f32_from_f64(&input.data).unwrap();
+            let destination = Arc::new(
+                context
+                    .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .unwrap(),
+            );
+            adapter.canvases[0] = Some(source);
+            adapter.canvases[1] = Some(destination.clone());
+            let stage = plan
+                .stages()
+                .iter()
+                .find(|stage| stage.contract.name == "camera_diffusion")
+                .unwrap()
+                .clone();
+            ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
+            adapter
+                .execute_diffusion("camera_diffusion", &stage, destination.clone())
+                .unwrap();
+            let mut actual = vec![0.0f64; input.data.len()];
+            destination.read_f32_as_f64(&mut actual).unwrap();
+            actual
+        };
+
+        let native = run(2048, 2048);
+        let canonical = run(4096, 4096);
+        let mut sum = 0.0f64;
+        let mut maximum = 0.0f64;
+        for y in 0..2048 {
+            for x in 0..2048 {
+                for channel in 0..3 {
+                    let mut reduced = 0.0;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            reduced += canonical[((2 * y + dy) * 4096 + 2 * x + dx) * 3 + channel];
+                        }
+                    }
+                    reduced /= 4.0;
+                    let difference = (reduced - native[(y * 2048 + x) * 3 + channel]).abs();
+                    sum += difference;
+                    maximum = maximum.max(difference);
+                }
+            }
+        }
+        let mean = sum / (2048.0 * 2048.0 * 3.0);
+        eprintln!("large-radius canonical vs native: mean {mean:.6}, max {maximum:.6}");
+        assert!(mean < 0.01, "large-radius canonical/native mean {mean}");
+        assert!(
+            maximum < 0.08,
+            "large-radius canonical/native max {maximum}"
+        );
+    }
+
+    #[test]
+    fn canonical_diffusion_preserves_a_flat_field_channel_energy() {
+        use spektrafilm::params::DiffusionFilterParams;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::grain_only_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.camera.diffusion_filter = DiffusionFilterParams {
+            active: true,
+            filter_family: "black_pro_mist".to_string(),
+            strength: 1.4,
+            ..DiffusionFilterParams::default()
+        };
+        const WIDTH: usize = 3072;
+        const HEIGHT: usize = 2048;
+        let input = RgbImage::filled(WIDTH, HEIGHT, [0.31, 0.47, 0.63]);
+        let recipe = super::super::BalancedRecipe::new(&parameters).unwrap();
+        let geometry = super::FrameGeometry::new(WIDTH, HEIGHT).unwrap();
+        let plan = recipe
+            .plan_with_budget(
+                geometry,
+                DeviceFacts::from_context(&context),
+                crate::execution::ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
+                0,
+            )
+            .unwrap();
+        let mut adapter =
+            VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, 0).unwrap();
+        adapter.reserve_prepared().unwrap();
+        adapter.reserve_spatial_scratch().unwrap();
+        adapter.reserve_schedule_metadata().unwrap();
+        let bytes = (input.data.len() * 4) as u64;
+        let source = Arc::new(
+            context
+                .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        source.write_f32_from_f64(&input.data).unwrap();
+        let destination = Arc::new(
+            context
+                .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .unwrap(),
+        );
+        adapter.canvases[0] = Some(source);
+        adapter.canvases[1] = Some(destination.clone());
+        let stage = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "camera_diffusion")
+            .unwrap()
+            .clone();
+        ExecutionAdapter::prepare(&mut adapter, &stage.contract).unwrap();
+        adapter
+            .execute_diffusion("camera_diffusion", &stage, destination.clone())
+            .unwrap();
+        let mut actual = vec![0.0f64; input.data.len()];
+        destination.read_f32_as_f64(&mut actual).unwrap();
+        for (index, value) in actual.iter().enumerate() {
+            let expected = input.data[index];
+            assert!(
+                (value - expected).abs() < 2.0e-5,
+                "flat-field channel {} at {index}: {value} versus {expected}",
+                index % 3
+            );
+        }
+    }
+
+    #[test]
     fn nonfinite_values_cannot_become_valid_development_pixels() {
         let configured = super::super::halation_fixture();
         let tables = super::super::layout::tables(&configured).unwrap();

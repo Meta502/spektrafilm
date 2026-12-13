@@ -128,6 +128,31 @@ flowchart TD
   `output`.
 - `output` is always the final stage.
 
+## Diffusion internals
+
+Camera and enlarger diffusion share one fitted operator. At or below the
+canonical 2048 long edge it is fitted on the native grid: an exact normalized
+5×5 full-resolution residual (`r <= 2`) plus target-PSF-binned levels at
+decimations 4/16/64/256 covering annuli through 16/64/256/the complete native
+radius.
+
+Above 2048 the long-range target is fitted on the **canonical-2048-equivalent
+physical grid** instead of the native grid. The 5×5 residual remains an exact
+native-pitch sample, preserving full-resolution core detail; the tail is
+sampled at the 2048-equivalent pitch and binned into native-pitch level grids
+whose factors (4/16/64/256 multiplied by `long_edge / 2048`) keep the level
+dimensions and kernel radii canonical-sized. Fit construction therefore stops
+growing with output radius: the fitted radius is the 2048 radius regardless of
+3072/4096/6144, and level radii remain within the fixed 16-tap kernel envelope.
+Source minification is area averaging, convolution uses whole-image reflection
+at each level, and low-frequency contributions are reconstructed with
+normalized reflected bilinear sampling before one scatter mix.
+
+Every level's source/destination pair is transient scratch; there is no
+persistent full-resolution effect pyramid and no host photographic readback.
+The native path (≤ 2048) is unchanged, so established 2048 gates keep their
+existing arithmetic.
+
 ## Grain internals
 
 ```mermaid
@@ -181,8 +206,8 @@ maximum persistent-plane count, finite-support scratch, prepared recipe, final
 readback, runtime reserve and schedule metadata.
 
 Production uses a 256 MiB planner budget. The default pointwise recipe admits
-3072×2304 under that budget; 3072 full-spatial is rejected by the fitted
-diffusion envelope and full sensor by the ledger. The 2048 DIR/layered-grain
-plans are admitted by the decoder/GPU split but exceed the 4 s warm target. A
-test APK can raise only the budget without changing arithmetic or the stage
-graph.
+3072×2304 under that budget; the heavy combined 3072 spatial recipe still
+exceeds 256 MiB for a genuine resource reason (not the diffusion fit), and full
+sensor is rejected by the ledger. The 2048 DIR/layered-grain plans are admitted
+by the decoder/GPU split but exceed the 4 s warm target. A test APK can raise
+only the budget without changing arithmetic or the stage graph.

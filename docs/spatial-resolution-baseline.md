@@ -270,3 +270,69 @@ hardware is attached here, so this is host and available-Garnet evidence, not a
 full physical parity pass. The legacy pre-unified `full.rs`/`micro.wgsl` effects backend now consumes the
 same shared band plan as well; it is not the unified Reference or the app's
 saved-frame path.
+
+## Post-change result (ticket #54, first canonical diffusion path)
+
+Camera (and enlarger) Diffusion above the canonical 2048 long edge now fits its
+**long-range tail on the 2048-equivalent physical grid** while keeping an exact
+5x5 native-pitch residual. At and below 2048 the previously accepted native fit
+is retained verbatim, so established 2048 arithmetic and gates are unchanged.
+
+### Boundedness
+
+- The fitted tail radius is the 2048-equivalent radius: about 761 px at
+  `2048x1536` and 683-762 px at `3072x2304`, `4096x3072` and `6144x4096` (the
+  same small-image cap applied by `diffusion_filter_halo_px` limits the largest
+  frames). It no longer grows with the native output radius, which reached
+  1142/1521/2282 px before the small-image cap.
+- Level decimations scale with `long_edge / 2048` (4/16/64/256 become
+  6/24/96/384 at 3072, 8/32/128/512 at 4096, 12/48/192/768 at 6144), so level
+  grids stay canonical-sized (512/128/32/8) and every level kernel radius stays
+  within the fixed 16-tap envelope.
+- The 5x5 residual is the exact native core and the level weights plus residual
+  normalize to one per channel (within 1e-6). Each level's source/destination
+  pair remains transient scratch; no persistent full-resolution pyramid is
+  added.
+
+### Host evidence
+
+Rust unit tests in `execution/balanced/diffusion.rs`:
+
+- `canonical_fit_admits_strong_3072_pro_mist_and_stays_bounded` proves the
+  3072 Pro-Mist native radius exceeds 1024 px while the canonical fit is
+  admitted, that 4096/6144 stay bounded, that all level radii <= 16 and level
+  grids <= 2048, and that the residual is exactly 25 native taps.
+- `canonical_residual_is_the_exact_native_core` compares the residual shape to
+  the native-pitch scalar sampler.
+
+GPU stage tests in `execution/balanced/vulkan.rs`:
+
+- `canonical_diffusion_matches_native_2048_on_a_common_grid` runs camera
+  Pro-Mist at `2048x1536` (native) and `4096x3072` (canonical, 2x2 area-reduced
+  to the common grid). Mean absolute channel delta **0.000135** and maximum
+  **0.015732** on linear exposure.
+- `canonical_diffusion_preserves_a_flat_field_channel_energy` confirms a flat
+  `3072x2048` field is unchanged within 2e-5 per channel.
+
+Planner tests in `execution/balanced/mod.rs`:
+
+- `full_spatial_3072_is_admitted_by_the_canonical_diffusion_fit` shows the
+  heavy combined spatial recipe still rejects under the fixed 256 MiB budget
+  with an explicit resource message (not the old fitted-radius envelope), and
+  is admitted by a 512 MiB device budget with camera/enlarger diffusion and
+  halation present.
+
+Gate status on this host: Python 706 passed / 1 skipped, Rust core+CLI pass,
+GPU serial suite green (287 lib tests plus the 21/1/2 integration groups). No
+physical device was run.
+
+### Open / not claimed
+
+- A full-effects `3072x2048` end-to-end render exceeded this desktop's 10 s
+  `BALANCED_WAIT_TIMEOUT` execution guard. That is an honest desktop-host
+  observation, not mobile acceptance, and not a diffusion-operator failure; the
+  operator-level tests above run at 3072 and 4096.
+- 4096/6144 complete-plan admission, exhaustive aspect/odd/transposed geometry,
+  and the combined-Recipe matrix remain ticket #63. Every Diffusion family and
+  the enlarger placement remain ticket #55. Physical Garnet/Klimt gates remain
+  #64/#65.
