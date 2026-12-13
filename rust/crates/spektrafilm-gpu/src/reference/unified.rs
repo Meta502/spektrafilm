@@ -3746,8 +3746,8 @@ impl UnifiedPreparedSimulation {
                 }
             }
         }
-        let micro_active = grain.micro_structure[1] * 0.001 / f64::from(pixel_size) > 0.05;
-        let micro_blurred = micro_active && grain.micro_structure[0] / f64::from(pixel_size) > 0.4;
+        let micro_active = grain.micro_structure[1] * 0.001 / f64::from(pixel_size) > 0.0;
+        let micro_blurred = micro_active && grain.micro_structure[0] / f64::from(pixel_size) > 0.0;
         let mut filtered_micro = None;
         if micro_active {
             params.operation = OP_MICRO;

@@ -3,7 +3,7 @@ import scipy
 import scipy.ndimage
 from spektrafilm.model.density_curves import interp_density_cmy_layers
 from spektrafilm.runtime.params_schema import GrainParams
-from spektrafilm.utils.fast_stats import fast_binomial, fast_poisson, fast_lognormal_from_mean_std
+from spektrafilm.utils.fast_stats import fast_binomial, fast_poisson
 from spektrafilm.utils.fast_gaussian_filter import fast_gaussian_filter
 from spektrafilm.utils.optical_scale import canonical_pixel_scale
 
@@ -51,17 +51,37 @@ def layer_particle_model(density,
         grain = fast_gaussian_filter(grain, blur_particle*np.sqrt(od_particle))
     return grain
 
-def add_micro_structure(density_cmy_out, micro_structure, pixel_size_um):
+def _shared_microstructure_field(shape, sigma, seed=0):
+    """One scalar lognormal clumping field shared by every density channel.
+
+    The scientific contract is a single Microstructure field whose cross-channel
+    correlation is unity. It is generated from an explicit seed so identical
+    requests repeat and independent seeds differ. ``mean`` is 1 and the
+    linear-space standard deviation is ``sigma``.
+    """
+    if sigma <= 0:
+        return np.ones(shape, dtype=np.float64)
+    rng = np.random.default_rng(int(seed))
+    normal = rng.standard_normal(shape)
+    sigma2 = np.log1p(sigma * sigma)
+    mu = -0.5 * sigma2
+    return np.exp(mu + np.sqrt(sigma2) * normal)
+
+
+def add_micro_structure(density_cmy_out, micro_structure, pixel_size_um, seed=0):
     grain_micro_structure_blur_pixel = micro_structure[0]/pixel_size_um
     grain_micro_structure_sigma = micro_structure[1]*0.001/pixel_size_um  # grain microstructure[1] is in nm
-    if grain_micro_structure_sigma > 0.05:
-        clumping = fast_lognormal_from_mean_std(np.ones_like(density_cmy_out),
-                                                np.ones_like(density_cmy_out)*grain_micro_structure_sigma)
-        if grain_micro_structure_blur_pixel>0.4:
-            # clumping = scipy.ndimage.gaussian_filter(clumping, (grain_micro_structure_blur_pixel,
-            #                                                     grain_micro_structure_blur_pixel, 0))
-            clumping = fast_gaussian_filter(clumping, grain_micro_structure_blur_pixel)
-        density_cmy_out *= clumping
+    if grain_micro_structure_sigma <= 0:
+        return density_cmy_out
+    # One shared scalar field, applied identically to all three density
+    # channels. There is no hard subpixel activation gate: tiny sigmas approach
+    # identity continuously through the lognormal amplitude.
+    clumping = _shared_microstructure_field(
+        density_cmy_out.shape[:2], grain_micro_structure_sigma, seed=seed
+    )
+    if grain_micro_structure_blur_pixel > 0:
+        clumping = fast_gaussian_filter(clumping, grain_micro_structure_blur_pixel)
+    density_cmy_out *= clumping[:, :, None]
     return density_cmy_out
 
 def apply_grain_to_density(density_cmy,
@@ -161,7 +181,9 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
                                                             use_fast_stats=use_fast_stats)
     
     # micro-structure
-    density_cmy_out = add_micro_structure(density_cmy_out, grain_micro_structure, pixel_size_um)
+    density_cmy_out = add_micro_structure(
+        density_cmy_out, grain_micro_structure, pixel_size_um, seed=fixed_seed or 0
+    )
 
     # final
     density_cmy_out -= density_min

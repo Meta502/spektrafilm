@@ -150,22 +150,29 @@ fn fast_blur(image: &RgbImage, sigma: f64) -> RgbImage {
     out
 }
 
-fn add_micro_structure(density: &mut RgbImage, micro_structure: [f64; 2], pixel_size_um: f64) {
+fn add_micro_structure(
+    density: &mut RgbImage,
+    micro_structure: [f64; 2],
+    pixel_size_um: f64,
+    seed: u64,
+) {
     let blur_px = micro_structure[0] / pixel_size_um;
     let sigma = micro_structure[1] * 0.001 / pixel_size_um;
-    if sigma > 0.05 {
-        let n = density.data.len();
-        let mean = vec![1.0; n];
-        let std = vec![sigma; n];
-        let mut rng = seeded(0);
-        let mut clumping = fast_lognormal_from_mean_std(&mean, &std, &mut rng);
-        if blur_px > 0.4 {
-            clumping =
-                gaussian_filter_channel(&clumping, density.width, density.height, blur_px, 3.0);
-        }
-        for (d, c) in density.data.iter_mut().zip(clumping) {
-            *d *= c;
-        }
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return;
+    }
+    // One shared scalar lognormal field for every density channel. There is no
+    // hard subpixel activation gate: tiny sigmas approach identity continuously.
+    let pixels = density.width * density.height;
+    let mean = vec![1.0; pixels];
+    let std = vec![sigma; pixels];
+    let mut rng = seeded(seed);
+    let mut clumping = fast_lognormal_from_mean_std(&mean, &std, &mut rng);
+    if blur_px > 0.0 {
+        clumping = gaussian_filter_channel(&clumping, density.width, density.height, blur_px, 3.0);
+    }
+    for (index, value) in density.data.iter_mut().enumerate() {
+        *value *= clumping[index / 3];
     }
 }
 
@@ -248,7 +255,7 @@ pub fn apply_grain_to_density_layers(
         }
         out.set_channel(ch, &acc);
     }
-    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um);
+    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um, 0);
     for i in 0..out.data.len() {
         out.data[i] -= density_min[i % 3];
     }
@@ -400,7 +407,7 @@ fn apply_grain_to_density_layers_streamed(
     for (ch, values) in channels.iter().enumerate() {
         out.set_channel(ch, values);
     }
-    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um);
+    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um, rng_seed);
     out.data.par_chunks_exact_mut(3).for_each(|px| {
         px[0] -= density_min[0];
         px[1] -= density_min[1];
@@ -587,5 +594,32 @@ mod tests {
         grain.blur_dye_clouds_um = 1.0;
         grain.sublayers_active = false;
         assert_eq!(max_dye_cloud_sigma_px(&grain, 1.0, &curves), 0.0);
+    }
+
+    #[test]
+    fn micro_structure_is_one_shared_scalar_field() {
+        let mut density = RgbImage::filled(32, 32, [0.6, 0.6, 0.6]);
+        add_micro_structure(&mut density, [0.5, 2000.0], 4.0, 7);
+        for pixel in density.data.chunks_exact(3) {
+            assert!((pixel[0] - pixel[1]).abs() < 1e-12);
+            assert!((pixel[1] - pixel[2]).abs() < 1e-12);
+        }
+        assert!(density.data.iter().any(|value| (*value - 0.6).abs() > 1e-9));
+    }
+
+    #[test]
+    fn micro_structure_seed_is_configured_and_zero_is_bypass() {
+        let base = RgbImage::filled(24, 24, [0.5, 0.5, 0.5]);
+        let mut a = base.clone();
+        add_micro_structure(&mut a, [0.5, 2000.0], 4.0, 1);
+        let mut b = base.clone();
+        add_micro_structure(&mut b, [0.5, 2000.0], 4.0, 1);
+        let mut c = base.clone();
+        add_micro_structure(&mut c, [0.5, 2000.0], 4.0, 2);
+        assert_eq!(a.data, b.data);
+        assert_ne!(a.data, c.data);
+        let mut zero = base.clone();
+        add_micro_structure(&mut zero, [0.5, 0.0], 4.0, 1);
+        assert_eq!(zero.data, base.data);
     }
 }

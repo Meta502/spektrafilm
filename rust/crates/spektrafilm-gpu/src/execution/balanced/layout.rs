@@ -772,9 +772,12 @@ pub(super) fn layered_grain(
     }
 
     let micro_sigma = grain.micro_structure[1] * 0.001 / pixel_size;
-    let micro_active = micro_sigma > 0.05;
+    // Continuous contract: no hard subpixel or blur activation gate. A tiny
+    // native amplitude approaches identity, and the shared scalar field is
+    // never silently disabled.
+    let micro_active = micro_sigma > 0.0;
     let micro_blur_px = grain.micro_structure[0] / pixel_size;
-    let micro_blurred = micro_active && micro_blur_px > 0.4;
+    let micro_blurred = micro_active && micro_blur_px > 0.0;
     let micro = GrainLayerParams {
         width: width as u32,
         height: height as u32,

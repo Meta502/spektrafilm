@@ -172,5 +172,22 @@ constant across sampling densities. The Balanced planner already derived
 halo. Microstructure is intentionally untouched and remains distinguishable
 (its physical-band revision is ticket #61).
 
+## Partial progress (ticket #61, not complete)
+
+Python and the scalar Rust Reference now generate **one shared scalar** lognormal
+Microstructure field applied identically to all three density channels
+(cross-channel correlation 1), matching the GPU's existing shared field. The
+hard 0.05 px amplitude and 0.4 px clumping-blur activation gates are removed in
+Python, Rust core, the Balanced layout and the unified Reference; tiny native
+amplitudes approach identity continuously and the field is no longer silently
+disabled. A configured seed is honoured and repeats deterministically.
+
+Still open before #61 can close: absolute-film-coordinate **physical-band**
+synthesis (canonical low frequencies plus native detail bands) so the field
+nests across resolution, crop and tile origin; lag-resolved covariance/spectrum
+conformance; and crop/tile-invariance tests. The fields are still generated in
+native pixel coordinates, so the nesting requirement is not yet met.
+
+
 
 
