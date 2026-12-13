@@ -163,10 +163,10 @@ struct HalationResampleParams {
     height: u32,
     source_width: u32,
     source_height: u32,
-    factor: u32,
     mode: u32,
     pad0: u32,
     pad1: u32,
+    pad2: u32,
 }
 
 #[repr(C)]
@@ -421,7 +421,6 @@ struct PreparedDiffusionPass {
 struct PreparedCanonicalHalation {
     full: Arc<HalationFit>,
     residual: Arc<HalationFit>,
-    factor: usize,
     width: usize,
     height: usize,
     full_passes: Vec<Arc<GpuBuffer>>,
@@ -432,7 +431,6 @@ struct PreparedCanonicalHalation {
     minify: Arc<GpuBuffer>,
     lowpass: Arc<GpuBuffer>,
     highpass: Arc<GpuBuffer>,
-    base: Arc<GpuBuffer>,
     add: Arc<GpuBuffer>,
 }
 
@@ -1003,61 +1001,46 @@ impl VulkanAdapter {
             let height = self.geometry.height() as u32;
             let canonical_width = canonical.width as u32;
             let canonical_height = canonical.height as u32;
-            let factor = canonical.factor as u32;
-            let mut uniform = |params: HalationResampleParams| -> std::result::Result<Arc<GpuBuffer>, ShellError> {
+            let mut resample_uniform = |params: HalationResampleParams| -> std::result::Result<Arc<GpuBuffer>, ShellError> {
                 let (buffer, bytes) = self.uniform(&params)?;
                 actual += bytes;
                 Ok(buffer)
             };
-            let minify = uniform(HalationResampleParams {
+            let minify = resample_uniform(HalationResampleParams {
                 width: canonical_width,
                 height: canonical_height,
                 source_width: width,
                 source_height: height,
-                factor,
                 mode: 0,
                 ..HalationResampleParams::default()
             })?;
-            let lowpass = uniform(HalationResampleParams {
+            let lowpass = resample_uniform(HalationResampleParams {
                 width,
                 height,
                 source_width: canonical_width,
                 source_height: canonical_height,
-                factor,
                 mode: 1,
                 ..HalationResampleParams::default()
             })?;
-            let highpass = uniform(HalationResampleParams {
+            let highpass = resample_uniform(HalationResampleParams {
                 width,
                 height,
                 source_width: width,
                 source_height: height,
-                factor,
                 mode: 2,
                 ..HalationResampleParams::default()
             })?;
-            let base = uniform(HalationResampleParams {
-                width,
-                height,
-                source_width: canonical_width,
-                source_height: canonical_height,
-                factor,
-                mode: 1,
-                ..HalationResampleParams::default()
-            })?;
-            let add = uniform(HalationResampleParams {
+            let add = resample_uniform(HalationResampleParams {
                 width,
                 height,
                 source_width: width,
                 source_height: height,
-                factor,
                 mode: 3,
                 ..HalationResampleParams::default()
             })?;
             self.halation_canonical_prepared = Some(PreparedCanonicalHalation {
                 full: canonical.full.clone(),
                 residual: canonical.residual.clone(),
-                factor: canonical.factor,
                 width: canonical.width,
                 height: canonical.height,
                 full_passes,
@@ -1068,7 +1051,6 @@ impl VulkanAdapter {
                 minify,
                 lowpass,
                 highpass,
-                base,
                 add,
             });
         }
@@ -2187,7 +2169,7 @@ impl VulkanAdapter {
             .dispatch(
                 &self.kernels["halation_resample"],
                 &[
-                    &canonical.base,
+                    &canonical.lowpass,
                     &canonical.result,
                     &upload,
                     &canonical.result,
@@ -5166,8 +5148,9 @@ mod tests {
         let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
         let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
         eprintln!("canonical halation common grid: mean {mean:.4}, max {maximum}");
-        assert!(mean < 0.5, "canonical halation mean {mean}");
-        assert!(maximum <= 16, "canonical halation max {maximum}");
+        // Frozen common-grid budget; measured 0.0019 mean / 2 max.
+        assert!(mean < 0.01, "canonical halation mean {mean}");
+        assert!(maximum <= 4, "canonical halation max {maximum}");
     }
 
     #[test]
@@ -5227,6 +5210,99 @@ mod tests {
         assert!(!output.report.stage_names.contains(&"print"));
         assert!(!output.report.stage_names.contains(&"enlarger_diffusion"));
         assert!(output.rgb8.iter().any(|value| *value > 0));
+    }
+
+    #[test]
+    fn canonical_halation_bounce_only_matches_native_on_a_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.film_render.halation.scatter_amount = 0.0;
+        let native =
+            simulate(context.clone(), diffusion_scene(1536, 1024), &parameters, 0).unwrap();
+        let canonical =
+            simulate(context.clone(), diffusion_scene(3072, 2048), &parameters, 0).unwrap();
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("canonical bounce-only halation: mean {mean:.4}, max {maximum}");
+        assert!(mean < 0.01, "bounce-only halation mean {mean}");
+        assert!(maximum <= 4, "bounce-only halation max {maximum}");
+    }
+
+    #[test]
+    fn canonical_halation_highlight_impulse_matches_native() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let scene = |width: usize, height: usize| {
+            RgbImage::from_fn(width, height, |x, y| {
+                let u = (x as f64 + 0.5) / width as f64;
+                let v = (y as f64 + 0.5) / height as f64;
+                let distance = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+                let spot = 6.0 * (-(distance / 0.02).powi(2)).exp();
+                [0.05 + spot, 0.04 + 0.8 * spot, 0.03 + 0.6 * spot]
+            })
+        };
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        let native = simulate(context.clone(), scene(1536, 1024), &parameters, 0).unwrap();
+        let canonical = simulate(context.clone(), scene(3072, 2048), &parameters, 0).unwrap();
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1024);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("canonical halation highlight: mean {mean:.4}, max {maximum}");
+        assert!(mean < 0.05, "highlight halation mean {mean}");
+        assert!(maximum <= 8, "highlight halation max {maximum}");
+    }
+
+    #[test]
+    fn canonical_halation_geometry_matrix_matches_native() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::halation_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.print_render.glare.active = false;
+        for (native_width, native_height, label) in [
+            (1536usize, 1536usize, "1:1"),
+            (1024, 1536, "2:3 portrait"),
+            (1536, 512, "3:1 panorama"),
+            (1537, 1025, "odd 3:2"),
+        ] {
+            let native = simulate(
+                context.clone(),
+                diffusion_scene(native_width, native_height),
+                &parameters,
+                0,
+            )
+            .unwrap();
+            let canonical = simulate(
+                context.clone(),
+                diffusion_scene(2 * native_width, 2 * native_height),
+                &parameters,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                (canonical.width, canonical.height),
+                (2 * native_width, 2 * native_height),
+                "{label}"
+            );
+            let reduced = reduce_2x_u8(&canonical.rgb8, native_width, native_height);
+            let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+            eprintln!("{label}: halation mean {mean:.4}, max {maximum}");
+            assert!(mean < 0.01, "{label}: mean {mean}");
+            assert!(maximum <= 4, "{label}: max {maximum}");
+        }
     }
 
     #[test]

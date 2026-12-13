@@ -1703,6 +1703,18 @@ mod tests {
         // 6144 is a validation target, not an automatic admission. If the
         // adaptive ceiling rejects it, the failure must be a resource/ledger
         // rejection, never the obsolete fitted-radius envelope.
+        let large = recipe.plan_with_budget(
+            FrameGeometry::new(6144, 4096).unwrap(),
+            device,
+            ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
+            1,
+        );
+        eprintln!(
+            "6144 halation 2 GiB plan: {:?}",
+            large
+                .as_ref()
+                .map(|plan| plan.certificate().total_predicted_bytes)
+        );
         match recipe.plan_with_budget(
             FrameGeometry::new(6144, 4096).unwrap(),
             device,
@@ -1895,30 +1907,43 @@ mod tests {
             halation.contract.finite_support_scratch_bytes.unwrap() > 0,
             "canonical halation must declare its scratch"
         );
-        match recipe.plan_with_budget(
-            FrameGeometry::new(6144, 4096).unwrap(),
-            device,
-            ResourceBudget::native_working_set(ADAPTIVE_CEILING),
-            1,
-        ) {
-            Ok(plan) => {
-                assert!(plan
-                    .stages()
-                    .iter()
-                    .any(|stage| stage.contract.name == "halation"));
-            }
-            Err(error) => {
-                let message = format!("{error:?}");
-                assert!(
-                    message.contains("MiB") || message.contains("envelope"),
-                    "unexpected 6144 halation rejection: {message}"
-                );
-                assert!(
-                    !message.contains("128-pixel fitted envelope"),
-                    "6144 must not fail on the native halation tap cap: {message}"
-                );
-            }
-        }
+        // The canonical fit admits 6144 when the complete plan has budget; the
+        // production 1 GiB ceiling then rejects it for resources, never for the
+        // obsolete native 128-pixel tap cap.
+        let large = recipe
+            .plan_with_budget(
+                FrameGeometry::new(6144, 4096).unwrap(),
+                device,
+                ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
+                1,
+            )
+            .expect("6144 canonical halation must fit a 2 GiB budget");
+        assert!(large
+            .stages()
+            .iter()
+            .any(|stage| stage.contract.name == "halation"));
+        assert!(
+            large.certificate().total_predicted_bytes > ADAPTIVE_CEILING,
+            "6144 predicted {} bytes",
+            large.certificate().total_predicted_bytes
+        );
+        let error = recipe
+            .plan_with_budget(
+                FrameGeometry::new(6144, 4096).unwrap(),
+                device,
+                ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+                1,
+            )
+            .expect_err("6144 must exceed the production 1 GiB ceiling");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("1024 MiB") || message.contains("MiB"),
+            "unexpected 6144 rejection: {message}"
+        );
+        assert!(
+            !message.contains("128-pixel fitted envelope"),
+            "6144 must not fail on the native halation tap cap: {message}"
+        );
     }
 
     #[test]

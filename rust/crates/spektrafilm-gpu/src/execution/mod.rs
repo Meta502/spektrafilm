@@ -873,7 +873,7 @@ fn add_owner_bytes(
     Ok(())
 }
 
-fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<u64, PlanError> {
+fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<(u64, u64), PlanError> {
     // Explicit scratch is retained for the whole invocation by the Balanced
     // adapter, so every declared owner must be summed even when stages have
     // disjoint lifetimes. Generic expanded-tile halo workspaces are transient
@@ -904,7 +904,7 @@ fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<u64, PlanE
             halo_maximum = halo_maximum.max(checked_align(bytes, 256)?);
         }
     }
-    Ok(retained.max(halo_maximum))
+    Ok((retained, halo_maximum))
 }
 
 fn resource_certificate(
@@ -934,9 +934,16 @@ fn resource_certificate(
     let final_readback_bytes = packed_readback_bytes
         .checked_add(rgb8_bytes)
         .ok_or(PlanError::AddressOverflow)?;
-    let halo_bytes = finite_support_workspace_bytes(&request.stages)?;
+    let (retained_scratch, halo_single) = finite_support_workspace_bytes(&request.stages)?;
+    let halo_bytes = retained_scratch
+        .checked_add(halo_single)
+        .ok_or(PlanError::AddressOverflow)?;
     let mut violations = Vec::new();
-    for largest_single_allocation in [canvas_bytes, halo_bytes] {
+    // Retained scratch is several distinct buffers; only the canvas and the
+    // generic expanded-tile workspace are single allocations subject to
+    // maxStorageBufferRange. Comparing the summed scratch here would reject
+    // valid combined diffusion+halation plans.
+    for largest_single_allocation in [canvas_bytes, halo_single] {
         if largest_single_allocation > request.device.max_storage_buffer_range {
             append_plan_error(
                 &mut violations,

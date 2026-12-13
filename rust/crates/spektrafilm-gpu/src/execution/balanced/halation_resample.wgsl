@@ -10,10 +10,10 @@ struct HalationResampleParams {
     height: u32,
     source_width: u32,
     source_height: u32,
-    factor: u32,
     mode: u32,
     pad0: u32,
     pad1: u32,
+    pad2: u32,
 };
 @group(0) @binding(0) var<uniform> params: HalationResampleParams;
 @group(0) @binding(1) var<storage, read> source: array<f32>;
@@ -46,32 +46,44 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (x >= params.width || y >= params.height) { return; }
     let base = (y * params.width + x) * 3u;
     if (params.mode == 0u) {
-        let factor = params.factor;
-        let start_x = x * factor;
-        let start_y = y * factor;
-        let end_x = min(start_x + factor, params.source_width);
-        let end_y = min(start_y + factor, params.source_height);
-        let area = f32((end_x - start_x) * (end_y - start_y));
+        // Fractional area minification onto the exact 2048-equivalent grid.
+        let scale_x = f32(params.width) / f32(params.source_width);
+        let scale_y = f32(params.height) / f32(params.source_height);
+        let x0 = f32(x) / scale_x;
+        let x1 = f32(x + 1u) / scale_x;
+        let y0 = f32(y) / scale_y;
+        let y1 = f32(y + 1u) / scale_y;
+        let ix0 = i32(floor(x0));
+        let ix1 = i32(ceil(x1));
+        let iy0 = i32(floor(y0));
+        let iy1 = i32(ceil(y1));
         for (var channel = 0u; channel < 3u; channel += 1u) {
             var total = 0.0;
-            for (var dy = 0u; dy < factor; dy += 1u) {
-                let sy = start_y + dy;
-                if (sy < end_y) {
-                    for (var dx = 0u; dx < factor; dx += 1u) {
-                        let sx = start_x + dx;
-                        if (sx < end_x) {
-                            total += load_source(sx, sy, channel);
-                        }
-                    }
+            var weight = 0.0;
+            for (var sy = iy0; sy < iy1; sy += 1) {
+                let wy = min(f32(sy + 1), y1) - max(f32(sy), y0);
+                if (wy <= 0.0) { continue; }
+                for (var sx = ix0; sx < ix1; sx += 1) {
+                    let wx = min(f32(sx + 1), x1) - max(f32(sx), x0);
+                    if (wx <= 0.0) { continue; }
+                    let w = wx * wy;
+                    total += load_source(
+                        clamp(u32(sx), 0u, params.source_width - 1u),
+                        clamp(u32(sy), 0u, params.source_height - 1u),
+                        channel,
+                    ) * w;
+                    weight += w;
                 }
             }
-            destination[base + channel] = total / area;
+            destination[base + channel] = total / max(weight, 1.0e-12);
         }
         return;
     }
     if (params.mode == 1u) {
+        let scale_x = f32(params.source_width) / f32(params.width);
+        let scale_y = f32(params.source_height) / f32(params.height);
         let position = (vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5))
-            / f32(params.factor) - vec2<f32>(0.5);
+            * vec2<f32>(scale_x, scale_y) - vec2<f32>(0.5);
         let lower = vec2<i32>(floor(position));
         let fraction = position - vec2<f32>(lower);
         for (var channel = 0u; channel < 3u; channel += 1u) {

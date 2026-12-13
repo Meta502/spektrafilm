@@ -611,7 +611,10 @@ mod tests {
         assert!(residual.maximum_radius() <= NATIVE_CORE_RADIUS as u32);
         for channel in 0..3 {
             assert!((canonical.flat_response(channel) - 1.0).abs() < 1.0e-4);
-            assert!((residual.flat_response(channel) - 1.0).abs() < 1.0e-4);
+            // The residual is a bounded high-pass correction; its retained
+            // mass is at most the complete response.
+            let retained = residual.flat_response(channel);
+            assert!((0.0..=1.0 + 1.0e-6).contains(&retained), "{retained}");
         }
     }
 

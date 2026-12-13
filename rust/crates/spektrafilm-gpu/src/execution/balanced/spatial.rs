@@ -9,7 +9,7 @@ use super::{
     halation::{HalationFit, MAX_RADIUS, NATIVE_CORE_RADIUS},
 };
 
-const FIT_REVISION: u32 = 1;
+const FIT_REVISION: u32 = 2;
 
 /// Canonical long-range halation above 2048: the complete response on the
 /// capped 2048-equivalent grid plus a bounded native residual for high-pass
@@ -18,7 +18,7 @@ const FIT_REVISION: u32 = 1;
 pub(super) struct CanonicalHalation {
     pub full: Arc<HalationFit>,
     pub residual: Arc<HalationFit>,
-    pub factor: usize,
+    pub scale: f64,
     pub width: usize,
     pub height: usize,
 }
@@ -27,14 +27,20 @@ impl CanonicalHalation {
     pub fn scratch_bytes(&self) -> u64 {
         // Source, axis scratch and result on the canonical grid, plus the
         // combined fitted tap table and resample uniforms.
+        const CANONICAL_BUFFERS: u64 = 3; // source, axis scratch, result
+        const RESAMPLE_UNIFORMS: u64 = 4; // minify, lowpass, highpass, add
+        const ALIGN: u64 = 256;
         let components = self.full.scatter_components.len()
             + self.full.bounce_components.len()
             + self.residual.scatter_components.len()
             + self.residual.bounce_components.len();
-        let taps = components as u64 * 129 * 16;
-        3 * (self.width as u64 * self.height as u64 * 12).div_ceil(256) * 256
+        let taps =
+            components as u64 * (MAX_RADIUS as u64 + 1) * std::mem::size_of::<[f32; 4]>() as u64;
+        let rgb = 3 * std::mem::size_of::<f32>() as u64;
+        let canonical = self.width as u64 * self.height as u64 * rgb;
+        CANONICAL_BUFFERS * canonical.div_ceil(ALIGN) * ALIGN
             + taps
-            + 5 * 256
+            + RESAMPLE_UNIFORMS * ALIGN
             + 4096
     }
 }
@@ -55,11 +61,19 @@ impl SpatialPreparation {
     pub fn halation_radius(&self) -> Option<u32> {
         self.halation_canonical
             .as_ref()
-            .map(|canonical| canonical.residual.maximum_radius())
+            .map(|canonical| {
+                // Native-equivalent support: the canonical long-range radius
+                // reconstructed onto the native grid plus the bounded residual.
+                canonical.residual.maximum_radius()
+                    + (canonical.full.maximum_radius() as f64 * canonical.scale).ceil() as u32
+            })
             .or_else(|| self.halation.as_ref().map(|fit| fit.maximum_radius()))
     }
 
     pub fn halation_scratch_bytes(&self) -> u64 {
+        // The native path reuses the shared upload as axis scratch and needs
+        // no additional allocation; `Some(0)` is deliberate, not a skipped
+        // expanded-tile workspace.
         self.halation_canonical
             .as_ref()
             .map(CanonicalHalation::scratch_bytes)
@@ -133,13 +147,9 @@ fn build(
                 None,
             )
         } else {
-            let factor = width.max(height).div_ceil(CANONICAL_LONG_EDGE);
-            let full = HalationFit::new_with_pitch(
-                parameters,
-                pixel_size_um * factor as f64,
-                MAX_RADIUS,
-                false,
-            )?;
+            let scale = width.max(height) as f64 / CANONICAL_LONG_EDGE as f64;
+            let full =
+                HalationFit::new_with_pitch(parameters, pixel_size_um * scale, MAX_RADIUS, false)?;
             let residual =
                 HalationFit::new_with_pitch(parameters, pixel_size_um, NATIVE_CORE_RADIUS, true)?;
             (
@@ -147,9 +157,9 @@ fn build(
                 Some(CanonicalHalation {
                     full: Arc::new(full),
                     residual: Arc::new(residual),
-                    factor,
-                    width: width.div_ceil(factor),
-                    height: height.div_ceil(factor),
+                    scale,
+                    width: (width as f64 / scale).round() as usize,
+                    height: (height as f64 / scale).round() as usize,
                 }),
             )
         }

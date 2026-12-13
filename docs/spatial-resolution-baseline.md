@@ -587,12 +587,16 @@ Above the canonical 2048 long edge the halation stage now runs the complete
 scatter/bounce sequence on a capped canonical grid and adds a bounded native
 high-pass residual:
 
-1. Area-minify the native exposure to `factor = ceil(long_edge / 2048)`.
+1. Area-minify the native exposure by the fractional `long_edge / 2048`
+   scale, so the canonical long edge is the exact 2048-equivalent grid (not a
+   coarser integer-factor grid).
 2. Run the existing separable scatter/bounce pass order on the canonical
    buffers with the canonical-pitch fit.
 3. Upsample the minified input as the low-pass reference and compute
    `highpass = input - lowpass` at native resolution.
-4. Run the 16-pixel truncated native residual fit on the high-pass.
+4. Run the 16-pixel truncated native residual fit on the high-pass. The
+   residual keeps its true truncated mass; it is not renormalized into a
+   unit-mass box.
 5. Upsample the canonical halation result and add the native detail residual.
 
 The upload buffer is reused as the high-pass/residual source, so no third
@@ -603,8 +607,15 @@ retained explicit scratch across stages instead of taking the maximum.
 Measured host evidence:
 
 - `1536x1024` native vs `3072x2048` canonical halation-only development:
-  common-grid mean **0.0019** / max **2** code values; repeated same-request
+  common-grid mean **0.0018** / max **2** code values; repeated same-request
   output is byte-identical.
+- Bounce-only (`scatter_amount = 0`) canonical vs native: mean **0.0020** /
+  max **3**.
+- Bright highlight impulse (value 6.0 spot) canonical vs native: mean
+  **0.0007** / max **1**.
+- Geometry matrix, native vs 2x canonical: 1:1 mean **0.0014** / max **2**;
+  2:3 portrait **0.0018** / **2**; 3:1 panorama **0.0041** / **4**; odd 3:2
+  **0.0018** / **2**, with exact dimensions.
 - `4608x3072` with `halation_spatial_scale = 2.0`: the native 4.5-sigma support
   exceeds 128 px, but the canonical path executes at the exact requested
   geometry with the `halation` stage present and non-black output.
@@ -621,3 +632,18 @@ exhaustive odd/transposed/crop/border matrix, and the full bounce-by-bounce
 MTF diagnostic. The scalar/Reference bounce order, renormalization and
 disabled-branch behavior remain covered by the existing halation tests, which
 the canonical path reuses.
+
+Canonical halation is a versioned validated approximation: the complete
+retained scatter/bounce target is fitted on the canonical grid without
+truncation (rejecting if its 4.5-sigma support exceeds 128 px). The 16-pixel
+native residual is a bounded high-pass detail correction, not a replacement for
+the target. The combined error is the measured common-grid bound, and the
+stage contract reports the native-equivalent support
+(`residual + canonical_radius * factor`) rather than only the residual radius.
+The resource certificate now sums retained explicit scratch (diffusion levels
+plus canonical halation buffers) and adds any transient expanded-tile halo
+workspace. The `maxStorageBufferRange` check uses the largest single allocation
+(canvas or generic halo workspace), not the summed scratch, so combined
+diffusion+halation plans are not spuriously rejected. The internal fit-cache
+revision is now `2`, recording the zero-sigma channel correction and the
+canonical halation arithmetic.
