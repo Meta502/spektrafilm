@@ -106,6 +106,8 @@ class FilmingStage:
             gamma_factor=self._film_render.density_curve_gamma,
             use_fast_stats=self._settings.use_fast_stats,
             film_format_mm=self._camera.film_format_mm,
+            micro_seed=0,
+            origin_px=self._resize_service.origin_px,
         )
 
     # private methods

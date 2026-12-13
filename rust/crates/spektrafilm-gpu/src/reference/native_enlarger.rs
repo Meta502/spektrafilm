@@ -134,6 +134,7 @@ fn upload_sources(context: &GpuContext, photo: &RuntimePhotoParams) -> DeviceSou
         settings: photo.settings.clone(),
         input_adjust: photo.input_adjust.clone(),
         rng_seed: 0,
+        micro_seed: 0,
         highlight_max: None,
     };
     let mut lut_service = SpectralLUTService::new(photo.settings.lut_resolution);

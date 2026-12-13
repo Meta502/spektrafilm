@@ -172,7 +172,10 @@ constant across sampling densities. The Balanced planner already derived
 halo. Microstructure is intentionally untouched and remains distinguishable
 (its physical-band revision is ticket #61).
 
-## Partial progress (ticket #61, not complete)
+## Partial progress (ticket #61, superseded)
+
+> Superseded by the completed physical-band result below. This section is kept
+> as dated progress evidence.
 
 Python and the scalar Rust Reference now generate **one shared scalar** lognormal
 Microstructure field applied identically to all three density channels
@@ -191,3 +194,79 @@ native pixel coordinates, so the nesting requirement is not yet met.
 
 
 
+
+## Completed result (ticket #61)
+
+Microstructure is now one shared scalar physical-band field in the Python
+Reference, the scalar Rust Reference (full-frame and tiled), the unified GPU
+Reference, and MobileBalanced. The field is generated in **absolute virtual-film
+coordinates** from stable effect/band identities, so row width, flattened index,
+tile origin, crop offset, and traversal order cannot shift it. Python and the
+scalar Rust Reference accept an explicit crop/upscale origin, so a crop or tile
+is bit-identical to the corresponding region of the complete frame. The unified
+GPU Reference and MobileBalanced admit only uncropped native-size requests; their
+full-frame coordinates are therefore the absolute film coordinates, and
+Balanced's internal tiling uses the full-frame `absolute` pixel. No GPU request
+silently accepts a crop.
+
+### Physical-band model
+
+The scientific target is the continuous white clumping noise convolved with the
+stored Gaussian blur and integrated over the output pixel footprint. Two linear
+value-noise bands at cell sizes `2 * s_band` and `4 * s_band` carry that
+covariance; their point-variance weights (`1.76764`, `0.48236`) were fitted once
+against the area-integrated Gaussian covariance. The fit RMS over lags to 8σ is
+1.2%. For a resolved blur (`s >= pixel pitch`) `s_band` is the stored physical
+blur, so the band lattices are identical at every sampling density and low
+frequencies nest exactly. For a sub-pixel blur `s_band` includes the pixel
+aperture variance, so the field approaches native detail continuously instead
+of switching at the former 0.05 px / 0.4 px gates. The zero-blur limit is
+band-limited detail with the area-integrated variance, not a mathematical white
+process; it has no threshold or silent bypass.
+
+`V_target` is the area-integrated variance of the filtered field (closed-form
+box/Gaussian integral); the mean-one lognormal factor uses
+`log1p(V_target)` as its log variance. At the shipped default (0.2 µm blur,
+30 nm amplitude, 17 µm pitch) the factor standard deviation is 0.00174; the
+previous native model gave 0.00177, so the calibrated 2048 look is preserved.
+
+### Measurements (host)
+
+The new `tests/test_microstructure_bands.py` covers crop/tile/width exactness,
+seed identity, shared-channel correlation, continuous activation, odd/transposed
+geometry, lag covariance, and common-physical-grid moments. Standard-deviation
+ratios for the same physical framing sampled at 16 µm and 8 µm:
+
+| structure (µm blur, nm amplitude) | `std(16 µm) / std(reduced 8 µm)` |
+| --- | --- |
+| 0.2, 30 (shipped sub-pixel) | 0.93 |
+| 0.5, 3000 | 0.94 |
+| 4, 3000 | 1.05 |
+| 16, 3000 | 0.97 |
+| 100, 3000 | 1.00 |
+
+For a resolved 16 µm blur at 8 µm pitch the measured lag correlation along each
+axis is 0.934 / 0.767 / 0.363 at 8 / 16 / 32 µm; the analytic area-integrated
+response is 0.939 / 0.779 / 0.368; averaging 12 independent seeds keeps
+those lags within 0.06. The low-band spectrum of a 16 µm field and the
+2×-reduced 8 µm field agree within 20%. A resolved-blur field generated at 16 µm and
+8 µm has low-frequency correlation 0.9999 after common-grid reduction.
+
+The Rust scalar tests in `rust/crates/spektrafilm/src/model/microstructure.rs`
+repeat the crop/width, seed, equal-area, and resolved-covariance checks. The GPU
+Reference stochastic suite verifies that all three density channels receive the
+same scalar values and that the resolved lag covariance matches the physical
+response (0.94 measured vs 0.939 expected at 10 µm pitch). Balanced now uses the
+same host band plan; its layered-grain differential test still matches Reference
+means and variances, and the micro stage owns the clumping blur so no separate
+full-frame micro filter or extra persistent plane remains.
+
+Host gates: Python 706 passed / 1 skipped (non-GUI); Rust core+CLI pass;
+Rust GPU 284 + 21 + 1 passed serially. The GPU test binary still SIGSEGVs under
+default parallel execution on this host and is run with `--test-threads=1`.
+
+Physical device/Klimt acceptance remains open under #64/#65: no Klimt/Mali
+hardware is attached here, so this is host and available-Garnet evidence, not a
+full physical parity pass. The legacy pre-unified `full.rs`/`micro.wgsl` effects backend now consumes the
+same shared band plan as well; it is not the unified Reference or the app's
+saved-frame path.

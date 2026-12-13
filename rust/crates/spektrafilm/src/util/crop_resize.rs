@@ -1,7 +1,10 @@
 use crate::image::RgbImage;
 
-/// Port of `spektrafilm.utils.crop_resize.crop_image`.
-pub fn crop_image(image: &RgbImage, center: [f64; 2], size: [f64; 2]) -> RgbImage {
+/// Top-left offset of [`crop_image`] in the original pixel grid.
+///
+/// Kept identical to the crop arithmetic so absolute-coordinate stochastic
+/// fields retain the original frame's film coordinates after a crop.
+pub fn crop_origin(image: &RgbImage, center: [f64; 2], size: [f64; 2]) -> [usize; 2] {
     let mut center = [center[1], center[0]];
     center[0] = (image.height as f64 * center[0]).round();
     center[1] = (image.width as f64 * center[1]).round();
@@ -21,10 +24,16 @@ pub fn crop_image(image: &RgbImage, center: [f64; 2], size: [f64; 2]) -> RgbImag
     if x0[1] + sz[1] > image.width as f64 {
         x0[1] = image.width as f64 - sz[1];
     }
-    let y0 = x0[0].max(0.0) as usize;
-    let x0i = x0[1].max(0.0) as usize;
-    let h = (sz[0] as usize).min(image.height - y0);
-    let w = (sz[1] as usize).min(image.width - x0i);
+    [x0[0].max(0.0) as usize, x0[1].max(0.0) as usize]
+}
+
+/// Port of `spektrafilm.utils.crop_resize.crop_image`.
+pub fn crop_image(image: &RgbImage, center: [f64; 2], size: [f64; 2]) -> RgbImage {
+    let [y0, x0i] = crop_origin(image, center, size);
+    let long = image.width.max(image.height) as f64;
+    let sz = [(long * size[1]).round(), (long * size[0]).round()];
+    let h = (sz[0].max(1.0) as usize).min(image.height - y0);
+    let w = (sz[1].max(1.0) as usize).min(image.width - x0i);
     let mut out = RgbImage::zeros(w, h);
     for y in 0..h {
         for x in 0..w {

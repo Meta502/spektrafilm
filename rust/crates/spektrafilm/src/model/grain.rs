@@ -1,10 +1,9 @@
 use crate::image::RgbImage;
 use crate::model::density_curves::interp_value;
+use crate::model::microstructure;
 use crate::params::GrainParams;
 use crate::util::fast_gaussian_filter::gaussian_filter_channel;
-use crate::util::fast_stats::{
-    fast_binomial_in_place, fast_lognormal_from_mean_std, fast_poisson, seeded, Rng64,
-};
+use crate::util::fast_stats::{fast_binomial_in_place, fast_poisson, seeded, Rng64};
 use crate::util::optical_scale::canonical_pixels_to_current;
 use rayon::prelude::*;
 
@@ -155,24 +154,22 @@ fn add_micro_structure(
     micro_structure: [f64; 2],
     pixel_size_um: f64,
     seed: u64,
+    origin_px: [f64; 2],
 ) {
-    let blur_px = micro_structure[0] / pixel_size_um;
-    let sigma = micro_structure[1] * 0.001 / pixel_size_um;
-    if !(sigma.is_finite() && sigma > 0.0) {
-        return;
-    }
-    // One shared scalar lognormal field for every density channel. There is no
-    // hard subpixel activation gate: tiny sigmas approach identity continuously.
-    let pixels = density.width * density.height;
-    let mean = vec![1.0; pixels];
-    let std = vec![sigma; pixels];
-    let mut rng = seeded(seed);
-    let mut clumping = fast_lognormal_from_mean_std(&mean, &std, &mut rng);
-    if blur_px > 0.0 {
-        clumping = gaussian_filter_channel(&clumping, density.width, density.height, blur_px, 3.0);
-    }
+    // One shared scalar physical-band field for every density channel. The
+    // field is keyed by absolute film coordinates and stable band identities;
+    // a tile or crop is the corresponding region of the complete frame. There
+    // is no hard subpixel or blur activation gate.
+    let factor = microstructure::synthesize(
+        density.width,
+        density.height,
+        micro_structure,
+        pixel_size_um,
+        seed,
+        origin_px,
+    );
     for (index, value) in density.data.iter_mut().enumerate() {
-        *value *= clumping[index / 3];
+        *value *= factor[index / 3];
     }
 }
 
@@ -191,6 +188,7 @@ pub fn apply_grain_to_density_layers(
     grain_blur_dye_clouds_um: f64,
     grain_micro_structure: [f64; 2],
     use_fast_stats: bool,
+    origin_px: [f64; 2],
 ) -> RgbImage {
     let total: [f64; 3] = {
         let mut t = [0.0; 3];
@@ -255,7 +253,7 @@ pub fn apply_grain_to_density_layers(
         }
         out.set_channel(ch, &acc);
     }
-    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um, 0);
+    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um, 0, origin_px);
     for i in 0..out.data.len() {
         out.data[i] -= density_min[i % 3];
     }
@@ -305,6 +303,8 @@ fn apply_grain_to_density_layers_streamed(
     grain_micro_structure: [f64; 2],
     use_fast_stats: bool,
     rng_seed: u64,
+    micro_seed: u64,
+    origin_px: [f64; 2],
 ) -> RgbImage {
     let total: [f64; 3] = {
         let mut t = [0.0; 3];
@@ -407,7 +407,13 @@ fn apply_grain_to_density_layers_streamed(
     for (ch, values) in channels.iter().enumerate() {
         out.set_channel(ch, values);
     }
-    add_micro_structure(&mut out, grain_micro_structure, pixel_size_um, rng_seed);
+    add_micro_structure(
+        &mut out,
+        grain_micro_structure,
+        pixel_size_um,
+        micro_seed,
+        origin_px,
+    );
     out.data.par_chunks_exact_mut(3).for_each(|px| {
         px[0] -= density_min[0];
         px[1] -= density_min[1];
@@ -487,7 +493,9 @@ pub fn apply_grain(
     bypass_grain: bool,
     use_fast_stats: bool,
     rng_seed: u64,
+    micro_seed: u64,
     film_format_mm: f64,
+    origin_px: [f64; 2],
 ) -> RgbImage {
     if !grain.active || bypass_grain {
         return density_cmy.clone();
@@ -541,6 +549,8 @@ pub fn apply_grain(
         grain.micro_structure,
         use_fast_stats,
         rng_seed,
+        micro_seed,
+        origin_px,
     )
 }
 
@@ -599,7 +609,7 @@ mod tests {
     #[test]
     fn micro_structure_is_one_shared_scalar_field() {
         let mut density = RgbImage::filled(32, 32, [0.6, 0.6, 0.6]);
-        add_micro_structure(&mut density, [0.5, 2000.0], 4.0, 7);
+        add_micro_structure(&mut density, [0.5, 2000.0], 4.0, 7, [0.0, 0.0]);
         for pixel in density.data.chunks_exact(3) {
             assert!((pixel[0] - pixel[1]).abs() < 1e-12);
             assert!((pixel[1] - pixel[2]).abs() < 1e-12);
@@ -608,18 +618,18 @@ mod tests {
     }
 
     #[test]
-    fn micro_structure_seed_is_configured_and_zero_is_bypass() {
+    fn micro_structure_seed_is_configured_and_zero_amplitude_is_bypass() {
         let base = RgbImage::filled(24, 24, [0.5, 0.5, 0.5]);
         let mut a = base.clone();
-        add_micro_structure(&mut a, [0.5, 2000.0], 4.0, 1);
+        add_micro_structure(&mut a, [0.5, 2000.0], 4.0, 1, [0.0, 0.0]);
         let mut b = base.clone();
-        add_micro_structure(&mut b, [0.5, 2000.0], 4.0, 1);
+        add_micro_structure(&mut b, [0.5, 2000.0], 4.0, 1, [0.0, 0.0]);
         let mut c = base.clone();
-        add_micro_structure(&mut c, [0.5, 2000.0], 4.0, 2);
+        add_micro_structure(&mut c, [0.5, 2000.0], 4.0, 2, [0.0, 0.0]);
         assert_eq!(a.data, b.data);
         assert_ne!(a.data, c.data);
         let mut zero = base.clone();
-        add_micro_structure(&mut zero, [0.5, 0.0], 4.0, 1);
+        add_micro_structure(&mut zero, [0.5, 0.0], 4.0, 1, [0.0, 0.0]);
         assert_eq!(zero.data, base.data);
     }
 }

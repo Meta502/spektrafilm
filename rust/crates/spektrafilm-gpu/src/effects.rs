@@ -310,17 +310,10 @@ pub(crate) fn apply_grain(
     };
     pipe.record_grain(graph, src, S0, &grain)?;
     let mut current = S0;
-    let micro_blur_px = (g.micro_structure[0] / pixel_size_um) as f32;
-    let micro_sigma = (g.micro_structure[1] * 0.001 / pixel_size_um) as f32;
-    if micro_sigma > 0.05 {
-        pipe.record_micro_field(graph, S1, micro_sigma, seed)?;
-        let field = if micro_blur_px > 0.4 {
-            pipe.record_blur(graph, S1, S2, S3, [micro_blur_px; 3], 3.0)?;
-            S3
-        } else {
-            S1
-        };
-        pipe.record_micro_apply(graph, S0, field, S4, f32x3(g.density_min))?;
+    let micro = spektrafilm::model::microstructure::bands(g.micro_structure, pixel_size_um);
+    if micro.active() {
+        pipe.record_micro_field(graph, S1, &micro, seed)?;
+        pipe.record_micro_apply(graph, S0, S1, S4, f32x3(g.density_min))?;
         current = S4;
     }
     if g.blur > 0.0 {

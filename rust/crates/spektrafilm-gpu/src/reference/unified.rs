@@ -506,11 +506,19 @@ struct StochasticParams {
     pixel_size_um: f32,
     particle_area_um2: f32,
     dye_blur: f32,
-    micro_blur_um: f32,
+    micro_band_cell0: f32,
     grain_blur: f32,
-    micro_sigma_nm: f32,
+    micro_band_cell1: f32,
     scalar_a: f32,
     scalar_b: f32,
+    micro_band_amp0: f32,
+    micro_band_amp1: f32,
+    micro_variance: f32,
+    micro_log_sigma: f32,
+    micro_inv_std: f32,
+    micro_pad0: f32,
+    micro_pad1: f32,
+    micro_pad2: f32,
     density_min: [f32; 4],
     density_max: [f32; 4],
     particle_scale: [f32; 4],
@@ -522,7 +530,7 @@ struct StochasticParams {
     watchdog: u32,
     _statistics_padding: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<StochasticParams>() == 240);
+const _: () = assert!(std::mem::size_of::<StochasticParams>() == 272);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -3563,6 +3571,11 @@ impl UnifiedPreparedSimulation {
             "active grain requires positive finite particle areas/scales",
         )?;
         let pixel_size = self.pixel_size_um(frame) as f32;
+        let micro = spektrafilm::model::microstructure::bands(
+            grain.micro_structure,
+            self.pixel_size_um(frame),
+        );
+        let gpu = micro.gpu_values();
         let work_a = frame.allocate()?;
         let work_b = frame.allocate()?;
         // Single-layer grain writes only `output`; sublayers clear and then
@@ -3594,11 +3607,19 @@ impl UnifiedPreparedSimulation {
             pixel_size_um: pixel_size,
             particle_area_um2: grain.particle_area_um2 as f32,
             dye_blur: grain.blur_dye_clouds_um as f32,
-            micro_blur_um: grain.micro_structure[0] as f32,
+            micro_band_cell0: gpu.band_cell_um[0],
             grain_blur: grain.blur as f32,
-            micro_sigma_nm: grain.micro_structure[1] as f32,
+            micro_band_cell1: gpu.band_cell_um[1],
             scalar_a: 0.0,
             scalar_b: 0.0,
+            micro_band_amp0: gpu.band_amplitude[0],
+            micro_band_amp1: gpu.band_amplitude[1],
+            micro_variance: gpu.variance,
+            micro_log_sigma: gpu.log_sigma,
+            micro_inv_std: gpu.inv_std,
+            micro_pad0: 0.0,
+            micro_pad1: 0.0,
+            micro_pad2: 0.0,
             density_min: vec4(grain.density_min),
             density_max: [0.0; 4],
             particle_scale: vec4(grain.particle_scale),
@@ -3746,9 +3767,7 @@ impl UnifiedPreparedSimulation {
                 }
             }
         }
-        let micro_active = grain.micro_structure[1] * 0.001 / f64::from(pixel_size) > 0.0;
-        let micro_blurred = micro_active && grain.micro_structure[0] / f64::from(pixel_size) > 0.0;
-        let mut filtered_micro = None;
+        let micro_active = micro.active();
         if micro_active {
             params.operation = OP_MICRO;
             params.channel = 0;
@@ -3764,33 +3783,16 @@ impl UnifiedPreparedSimulation {
                 &output,
                 &curves,
             )?;
-            if micro_blurred {
-                filtered_micro = Some(self.gaussian(
-                    frame,
-                    &work_a,
-                    [grain.micro_structure[0] / f64::from(pixel_size); 3],
-                )?);
-            }
         }
         params.operation = OP_LAYER_FINISH;
-        params.flags = u32::from(micro_blurred);
+        params.flags = 0;
         let diagnostics = frame.diagnostics.clone();
-        let (finish_a, finish_b) = if micro_blurred {
-            (
-                &diagnostics,
-                filtered_micro
-                    .as_ref()
-                    .expect("active micro blur was recorded"),
-            )
-        } else {
-            (&work_a, &diagnostics)
-        };
         self.stochastic_dispatch(
             frame,
             params,
             source,
-            finish_a,
-            finish_b,
+            &work_a,
+            &diagnostics,
             &accumulated,
             &output,
             &curves,
@@ -5486,6 +5488,7 @@ fn unified_midgray_debug_capture_is_named_and_separate_from_frame_reads() {
         settings: parameters.settings.clone(),
         input_adjust: parameters.input_adjust.clone(),
         rng_seed: 0,
+        micro_seed: 0,
         highlight_max: None,
     };
     let mut lut = SpectralLUTService::new(parameters.settings.lut_resolution);

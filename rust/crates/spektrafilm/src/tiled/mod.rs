@@ -389,6 +389,7 @@ pub fn simulate_tiled_storage(
     let mut base = Simulator::new(params.clone())?;
     let preprocessed = base.preprocess_owned(image)?;
     let pixel_size_um = base.pixel_size_um();
+    let frame_origin = base.origin_px();
     let input = RgbStorage::from_image(&preprocessed, options.precision);
     // The f32/f64 storage is the interchange from here on; release the
     // full-frame preprocessed buffer before starting workers.
@@ -432,7 +433,13 @@ pub fn simulate_tiled_storage(
                 }
                 let expanded = expand_rect(*rect, halo, storage_size.0, storage_size.1);
                 let tile = input.get_tile(expanded);
+                // Origin is [row, column]; ExpandedTile x/y are column/row.
+                sim.set_origin_px([
+                    frame_origin[0] + expanded.y as f64,
+                    frame_origin[1] + expanded.x as f64,
+                ]);
                 sim.set_rng_seed(tile_seed(options.rng_seed, rect.x, rect.y));
+                sim.set_micro_seed(options.rng_seed);
                 let processed = sim.process_preprocessed(&tile)?;
                 let output = if expanded == *rect {
                     processed

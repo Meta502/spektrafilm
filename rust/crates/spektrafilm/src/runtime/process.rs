@@ -63,8 +63,22 @@ impl Simulator {
         self.pipeline.set_pixel_size_um(value);
     }
 
+    /// Absolute position of the current frame's first pixel centre in the
+    /// reference output grid. Tiled execution sets this per expanded tile.
+    pub fn origin_px(&self) -> [f64; 2] {
+        self.pipeline.origin_px()
+    }
+
+    pub fn set_origin_px(&mut self, value: [f64; 2]) {
+        self.pipeline.set_origin_px(value);
+    }
+
     pub fn set_rng_seed(&mut self, seed: u64) {
         self.pipeline.set_rng_seed(seed);
+    }
+
+    pub fn set_micro_seed(&mut self, seed: u64) {
+        self.pipeline.set_micro_seed(seed);
     }
 
     pub fn set_highlight_max(&mut self, value: Option<f64>) {

@@ -8,4 +8,5 @@ pub mod glare;
 pub mod grain;
 pub mod illuminants;
 pub mod input_adjust;
+pub mod microstructure;
 pub mod morph_curves;

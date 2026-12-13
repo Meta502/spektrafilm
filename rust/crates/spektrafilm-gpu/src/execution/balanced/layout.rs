@@ -5,6 +5,7 @@ use spektrafilm::model::color_filters::{compute_band_pass_filter, DichroicFilter
 use spektrafilm::model::conversions::illuminant_xyz;
 use spektrafilm::model::illuminants::standard_illuminant;
 use spektrafilm::model::input_adjust::luminance_weights;
+use spektrafilm::model::microstructure;
 use spektrafilm::params::RuntimePhotoParams;
 
 use crate::reference::{cctf_id, shader_matrix};
@@ -94,6 +95,14 @@ pub(super) struct GrainLayerParams {
     pub maximum: f32,
     pub uniformity: f32,
     pub micro_sigma: f32,
+    pub micro_variance: f32,
+    pub micro_log_sigma: f32,
+    pub micro_inv_std: f32,
+    pub micro_band_amp0: f32,
+    pub micro_band_amp1: f32,
+    pub micro_band_cell0: f32,
+    pub micro_band_cell1: f32,
+    pub micro_band_pad: f32,
     pub density_min: [f32; 4],
 }
 
@@ -115,8 +124,6 @@ pub(super) struct LayeredGrain {
     pub finish: GrainLayerParams,
     /// Per `(channel, layer)` dye-cloud filter sigma in pixels, if active.
     pub dye_sigmas: Vec<Option<f64>>,
-    /// Microstructure clumping filter sigma in pixels, if active.
-    pub micro_blur_px: Option<f64>,
     pub micro_active: bool,
 }
 
@@ -754,6 +761,14 @@ pub(super) fn layered_grain(
                 maximum: maximum as f32,
                 uniformity: grain.uniformity[channel] as f32,
                 micro_sigma: 0.0,
+                micro_variance: 0.0,
+                micro_log_sigma: 0.0,
+                micro_inv_std: 0.0,
+                micro_band_amp0: 0.0,
+                micro_band_amp1: 0.0,
+                micro_band_cell0: 0.0,
+                micro_band_cell1: 0.0,
+                micro_band_pad: 0.0,
                 density_min,
             };
             generate.push(common);
@@ -771,14 +786,10 @@ pub(super) fn layered_grain(
         }
     }
 
-    let micro_sigma = grain.micro_structure[1] * 0.001 / pixel_size;
-    // Continuous contract: no hard subpixel or blur activation gate. A tiny
-    // native amplitude approaches identity, and the shared scalar field is
-    // never silently disabled.
-    let micro_active = micro_sigma > 0.0;
-    let micro_blur_px = grain.micro_structure[0] / pixel_size;
-    let micro_blurred = micro_active && micro_blur_px > 0.0;
-    let micro = GrainLayerParams {
+    let micro = microstructure::bands(grain.micro_structure, pixel_size);
+    let micro_active = micro.active();
+    let gpu = micro.gpu_values();
+    let micro_params = GrainLayerParams {
         width: width as u32,
         height: height as u32,
         operation: GRAIN_LAYER_MICRO,
@@ -790,7 +801,7 @@ pub(super) fn layered_grain(
         seed_lo: seed as u32,
         seed_hi: (seed >> 32) as u32,
         micro_active: u32::from(micro_active),
-        micro_blurred: u32::from(micro_blurred),
+        micro_blurred: 0,
         pixel_size_um,
         particle_area_um2,
         particles: 0.0,
@@ -798,24 +809,30 @@ pub(super) fn layered_grain(
         minimum: 0.0,
         maximum: 0.0,
         uniformity: 0.0,
-        micro_sigma: micro_sigma as f32,
+        micro_sigma: 0.0,
+        micro_variance: gpu.variance,
+        micro_log_sigma: gpu.log_sigma,
+        micro_inv_std: gpu.inv_std,
+        micro_band_amp0: gpu.band_amplitude[0],
+        micro_band_amp1: gpu.band_amplitude[1],
+        micro_band_cell0: gpu.band_cell_um[0],
+        micro_band_cell1: gpu.band_cell_um[1],
+        micro_band_pad: 0.0,
         density_min,
     };
     let finish = GrainLayerParams {
         operation: GRAIN_LAYER_FINISH,
         micro_active: u32::from(micro_active),
-        micro_blurred: u32::from(micro_blurred),
-        ..micro
+        ..micro_params
     };
     Ok(Some(LayeredGrain {
         layer_curves,
         axes,
         generate,
         accumulate,
-        micro,
+        micro: micro_params,
         finish,
         dye_sigmas,
-        micro_blur_px: micro_blurred.then_some(micro_blur_px),
         micro_active,
     }))
 }

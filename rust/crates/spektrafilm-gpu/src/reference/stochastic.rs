@@ -78,11 +78,19 @@ struct StochasticParams {
     pixel_size_um: f32,
     particle_area_um2: f32,
     dye_blur: f32,
-    micro_blur_um: f32,
+    micro_band_cell0: f32,
     grain_blur: f32,
-    micro_sigma_nm: f32,
+    micro_band_cell1: f32,
     scalar_a: f32,
     scalar_b: f32,
+    micro_band_amp0: f32,
+    micro_band_amp1: f32,
+    micro_variance: f32,
+    micro_log_sigma: f32,
+    micro_inv_std: f32,
+    micro_pad0: f32,
+    micro_pad1: f32,
+    micro_pad2: f32,
     density_min: [f32; 4],
     density_max: [f32; 4],
     particle_scale: [f32; 4],
@@ -95,7 +103,7 @@ struct StochasticParams {
     _statistics_padding: [u32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<StochasticParams>() == 240);
+const _: () = assert!(std::mem::size_of::<StochasticParams>() == 272);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -487,8 +495,18 @@ fn run_layered(
     parameters.pixel_size_um = config.pixel_size_um;
     parameters.particle_area_um2 = config.particle_area_um2;
     parameters.dye_blur = config.dye_blur_um as f32;
-    parameters.micro_blur_um = config.micro_blur_um as f32;
-    parameters.micro_sigma_nm = config.micro_sigma_nm;
+    let micro = spektrafilm::model::microstructure::bands(
+        [config.micro_blur_um, f64::from(config.micro_sigma_nm)],
+        config.pixel_size_um as f64,
+    );
+    let gpu = micro.gpu_values();
+    parameters.micro_band_cell0 = gpu.band_cell_um[0];
+    parameters.micro_band_cell1 = gpu.band_cell_um[1];
+    parameters.micro_band_amp0 = gpu.band_amplitude[0];
+    parameters.micro_band_amp1 = gpu.band_amplitude[1];
+    parameters.micro_variance = gpu.variance;
+    parameters.micro_log_sigma = gpu.log_sigma;
+    parameters.micro_inv_std = gpu.inv_std;
     parameters.grain_blur = config.grain_blur as f32;
     parameters.density_min = xyz4(config.density_min);
     parameters.particle_scale = xyz4(config.particle_scale);
@@ -498,19 +516,14 @@ fn run_layered(
         parameters.density_max_layers[sublayer] = xyz4(config.density_max_layers[sublayer]);
     }
 
-    let active_micro = config.micro_sigma_nm * 0.001 / config.pixel_size_um > 0.05;
-    let micro_blurred =
-        active_micro && config.micro_blur_um / f64::from(config.pixel_size_um) > 0.4;
+    let active_micro = micro.active();
     let final_blur = config.grain_blur > 0.0;
     let active_dye_layers = (0..3)
         .flat_map(|channel| (0..3).map(move |sublayer| (channel, sublayer)))
         .filter(|(channel, sublayer)| layered_dye_sigma(config, *channel, *sublayer).is_some())
         .count();
-    let capacity = 20
-        + active_dye_layers * 5
-        + usize::from(active_micro)
-        + usize::from(micro_blurred) * 5
-        + usize::from(final_blur) * 5;
+    let capacity =
+        20 + active_dye_layers * 5 + usize::from(active_micro) + usize::from(final_blur) * 5;
     let mut graph = ComputeGraph::new(&harness.context, capacity).unwrap();
 
     parameters.operation = OP_CLEAR;
@@ -546,21 +559,9 @@ fn run_layered(
     parameters.flags = 0;
     if active_micro {
         harness.dispatch(&mut graph, &buffers, parameters);
-        if micro_blurred {
-            harness.enqueue_gaussian(
-                &mut graph,
-                &buffers,
-                &buffers.work_a,
-                &buffers.work_b,
-                image.width,
-                image.height,
-                config.micro_blur_um / f64::from(config.pixel_size_um),
-            );
-            parameters.flags = 1;
-        }
     }
     parameters.operation = OP_LAYER_FINISH;
-    parameters.flags = u32::from(micro_blurred);
+    parameters.flags = 0;
     harness.dispatch(&mut graph, &buffers, parameters);
 
     if final_blur {
@@ -602,6 +603,7 @@ fn run_micro_field(
     width: usize,
     height: usize,
     pixel_size_um: f32,
+    blur_um: f32,
     sigma_nm: f32,
     seed: u64,
 ) -> Vec<f32> {
@@ -609,7 +611,18 @@ fn run_micro_field(
     let buffers = harness.buffers(&image);
     let mut parameters = base_params(width, height, OP_MICRO, seed);
     parameters.pixel_size_um = pixel_size_um;
-    parameters.micro_sigma_nm = sigma_nm;
+    let micro = spektrafilm::model::microstructure::bands(
+        [blur_um as f64, sigma_nm as f64],
+        pixel_size_um as f64,
+    );
+    let gpu = micro.gpu_values();
+    parameters.micro_band_cell0 = gpu.band_cell_um[0];
+    parameters.micro_band_cell1 = gpu.band_cell_um[1];
+    parameters.micro_band_amp0 = gpu.band_amplitude[0];
+    parameters.micro_band_amp1 = gpu.band_amplitude[1];
+    parameters.micro_variance = gpu.variance;
+    parameters.micro_log_sigma = gpu.log_sigma;
+    parameters.micro_inv_std = gpu.inv_std;
     let mut graph = ComputeGraph::new(&harness.context, 1).unwrap();
     harness.dispatch(&mut graph, &buffers, parameters);
     harness.finish(graph, &buffers.work_a, image.len())
@@ -1055,7 +1068,7 @@ fn normal_and_lognormal_cover_moments_histograms_channels_and_sublayers() {
         );
     }
     // The real microstructure draw has the same distribution but its own key.
-    let micro = run_micro_field(&harness, 192, 192, 10.0, 1350.3906, seed);
+    let micro = run_micro_field(&harness, 192, 192, 10.0, 0.0, 1350.3906, seed);
     assert_moments(
         "microstructure lognormal",
         &channel_values(&micro, 0),
@@ -1064,7 +1077,49 @@ fn normal_and_lognormal_cover_moments_histograms_channels_and_sublayers() {
         0.012,
         0.012,
     );
-    assert!(correlation(&channel_values(&micro, 0), &channel_values(&micro, 1)).abs() < 0.025);
+    assert!(
+        correlation(&channel_values(&micro, 0), &channel_values(&micro, 1)) > 0.99,
+        "microstructure must be one shared scalar field",
+    );
+}
+
+#[test]
+fn physical_band_microstructure_is_one_shared_field_with_physical_covariance() {
+    let Some(harness) = Harness::new() else {
+        eprintln!("no Vulkan 1.1 compute adapter; skipping microstructure band test");
+        return;
+    };
+    let (width, height) = (256usize, 256usize);
+    let pitch = 10.0f32;
+    let blur_um = 20.0f32;
+    let output = run_micro_field(&harness, width, height, pitch, blur_um, 3000.0, 0x51ab_cdef);
+
+    // One scalar field: every density channel receives exactly the same value.
+    let red = channel_values(&output, 0);
+    for channel in 1..3 {
+        assert_eq!(red, channel_values(&output, channel));
+    }
+
+    // Resolved clumping: the physical-band covariance follows the Gaussian
+    // response of the area-integrated model at the output pitch.
+    let m = mean(&red);
+    let var = variance(&red);
+    let mut covariance = 0.0;
+    let mut count = 0.0;
+    for y in 0..height {
+        for x in 0..width - 1 {
+            covariance += (red[y * width + x] - m) * (red[y * width + x + 1] - m);
+            count += 1.0;
+        }
+    }
+    let measured = covariance / count / var;
+    let expected = (-(f64::from(pitch) * f64::from(pitch))
+        / (4.0 * f64::from(blur_um) * f64::from(blur_um)))
+    .exp();
+    assert!(
+        (measured - expected).abs() < 0.1,
+        "lag covariance {measured} vs expected {expected}"
+    );
 }
 
 #[test]
@@ -1413,15 +1468,18 @@ fn layered_grain_interpolates_sums_nine_sublayers_and_subtracts_total_minimum() 
             .collect();
     }
     for channel in 1..3 {
+        // The shared micro factor is diluted by independent particle noise, but
+        // it must dominate the common component instead of being channel-local.
+        let shared = correlation(&micro_residuals[0], &micro_residuals[channel]);
         assert!(
-            correlation(&micro_residuals[0], &micro_residuals[channel]).abs() < 0.035,
-            "microstructure must be RGB-independent",
+            shared > 0.7,
+            "microstructure must be one shared scalar field; got {shared}",
         );
     }
 }
 
 #[test]
-fn layered_dye_cloud_micro_blur_and_final_blur_use_active_thresholds() {
+fn layered_dye_cloud_and_final_blur_follow_their_active_contracts() {
     let direct = layered_dye_sigma(
         &LayeredConfig {
             dye_blur_um: 2.0,
@@ -1514,11 +1572,16 @@ fn layered_dye_cloud_micro_blur_and_final_blur_use_active_thresholds() {
             ..micro_base
         },
     );
-    assert_eq!(
-        micro_unblurred, micro_at_threshold,
-        "clumping Gaussian must require blur/pixel > .4"
+    // The former 0.4-pixel blur gate is gone: a sub-pixel physical clumping
+    // blur is a valid field and changes the output continuously.
+    assert_ne!(micro_unblurred, micro_at_threshold);
+    assert_ne!(micro_at_threshold, micro_blurred);
+    let energy_unblurred = high_frequency_energy(&micro_unblurred, image.width, image.height);
+    let energy_blurred = high_frequency_energy(&micro_blurred, image.width, image.height);
+    assert!(
+        energy_blurred < energy_unblurred,
+        "a larger physical clumping blur must remove high-frequency energy"
     );
-    assert_ne!(micro_unblurred, micro_blurred);
 }
 
 #[test]

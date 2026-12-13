@@ -8,7 +8,7 @@ use crate::model::develop::develop_simple;
 use crate::model::illuminants::standard_illuminant;
 use crate::params::{EnlargerParams, IOParams, InputGamutCompressSpec};
 use crate::profile::Profile;
-use crate::util::crop_resize::{crop_image, rescale, small_preview};
+use crate::util::crop_resize::{crop_image, crop_origin, rescale, small_preview};
 use crate::util::gamut_compression::compress_rgb;
 use crate::util::lut::compute_with_lut;
 use crate::util::spectral_upsampling::{compute_hanatos2025_tc_lut, HanatosAdaptation};
@@ -18,6 +18,9 @@ pub struct ResizingService {
     pub io: IOParams,
     pub film_format_mm: f64,
     pub pixel_size_um: Option<f64>,
+    /// Absolute position of this frame's first pixel centre in the output
+    /// pixel grid, used by absolute-coordinate stochastic fields.
+    pub origin_px: [f64; 2],
 }
 
 impl ResizingService {
@@ -26,20 +29,27 @@ impl ResizingService {
             io,
             film_format_mm,
             pixel_size_um: None,
+            origin_px: [0.0, 0.0],
         }
     }
 
     pub fn crop_and_rescale(&mut self, image: &RgbImage) -> RgbImage {
         let max_dim = image.width.max(image.height) as f64;
         self.pixel_size_um = Some(self.film_format_mm * 1000.0 / max_dim);
+        let mut origin = [0.0f64; 2];
         let mut out = image.clone();
         if self.io.crop {
+            let offset = crop_origin(&out, self.io.crop_center, self.io.crop_size);
+            origin = [offset[0] as f64, offset[1] as f64];
             out = crop_image(&out, self.io.crop_center, self.io.crop_size);
         }
         if self.io.upscale_factor != 1.0 {
             self.pixel_size_um = Some(self.pixel_size_um.unwrap() / self.io.upscale_factor);
+            origin[0] *= self.io.upscale_factor;
+            origin[1] *= self.io.upscale_factor;
             out = rescale(&out, self.io.upscale_factor);
         }
+        self.origin_px = origin;
         out
     }
 
@@ -48,15 +58,21 @@ impl ResizingService {
     pub fn crop_and_rescale_owned(&mut self, image: RgbImage) -> RgbImage {
         let max_dim = image.width.max(image.height) as f64;
         self.pixel_size_um = Some(self.film_format_mm * 1000.0 / max_dim);
+        let mut origin = [0.0f64; 2];
         let mut out = if self.io.crop {
+            let offset = crop_origin(&image, self.io.crop_center, self.io.crop_size);
+            origin = [offset[0] as f64, offset[1] as f64];
             crop_image(&image, self.io.crop_center, self.io.crop_size)
         } else {
             image
         };
         if self.io.upscale_factor != 1.0 {
             self.pixel_size_um = Some(self.pixel_size_um.unwrap() / self.io.upscale_factor);
+            origin[0] *= self.io.upscale_factor;
+            origin[1] *= self.io.upscale_factor;
             out = rescale(&out, self.io.upscale_factor);
         }
+        self.origin_px = origin;
         out
     }
 

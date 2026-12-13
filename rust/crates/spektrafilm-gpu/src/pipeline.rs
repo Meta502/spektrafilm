@@ -107,10 +107,14 @@ struct MicroParams {
     height: u32,
     seed: u32,
     _pad0: u32,
-    sigma: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    micro_variance: f32,
+    micro_log_sigma: f32,
+    micro_inv_std: f32,
+    pixel_size_um: f32,
+    band_amp0: f32,
+    band_amp1: f32,
+    band_cell0: f32,
+    band_cell1: f32,
 }
 
 #[repr(C)]
@@ -485,11 +489,13 @@ impl GpuPipeline {
         )
     }
 
-    /// Generate a lognormal micro-structure field with mean 1 and standard
-    /// deviation `sigma`.
+    /// Generate a mean-one, standard-deviation-`sigma` field with the shared
+    /// physical-band model at a 1 µm reference pitch (legacy convenience; no
+    /// physical clumping blur).
     pub fn micro_field(&mut self, dst: usize, sigma: f32, seed: u64) -> Result<()> {
         let mut graph = ComputeGraph::new(&self.context, 1)?;
-        self.record_micro_field(&mut graph, dst, sigma, seed)?;
+        let bands = spektrafilm::model::microstructure::bands([0.0, sigma as f64 * 1000.0], 1.0);
+        self.record_micro_field(&mut graph, dst, &bands, seed)?;
         graph.finish().map(|_| ())
     }
 
@@ -497,19 +503,24 @@ impl GpuPipeline {
         &self,
         graph: &mut ComputeGraph<'_>,
         dst: usize,
-        sigma: f32,
+        bands: &spektrafilm::model::microstructure::MicrostructureBands,
         seed: u64,
     ) -> Result<()> {
+        let gpu = bands.gpu_values();
         let uniform = Arc::new(self.params(std::mem::size_of::<MicroParams>() as u64)?);
         uniform.write(&MicroParams {
             width: self.width as u32,
             height: self.height as u32,
             seed: seed as u32,
             _pad0: 0,
-            sigma,
-            _pad1: 0.0,
-            _pad2: 0.0,
-            _pad3: 0.0,
+            micro_variance: gpu.variance,
+            micro_log_sigma: gpu.log_sigma,
+            micro_inv_std: gpu.inv_std,
+            pixel_size_um: bands.pixel_size_um as f32,
+            band_amp0: gpu.band_amplitude[0],
+            band_amp1: gpu.band_amplitude[1],
+            band_cell0: gpu.band_cell_um[0],
+            band_cell1: gpu.band_cell_um[1],
         })?;
         graph.dispatch(
             &self.context.effects()?.micro,

@@ -296,6 +296,7 @@ fn negative_calibration(parameters: &RuntimePhotoParams) -> Result<ScannerCalibr
         settings: parameters.settings.clone(),
         input_adjust: parameters.input_adjust.clone(),
         rng_seed: 0,
+        micro_seed: 0,
         highlight_max: None,
     };
     let mut lut = SpectralLUTService::new(parameters.settings.lut_resolution);

@@ -60,6 +60,9 @@ pub struct FilmingStage {
     pub settings: SettingsParams,
     pub input_adjust: InputAdjustParams,
     pub rng_seed: u64,
+    /// Frame-stable seed for absolute-coordinate smooth fields. Tiles keep the
+    /// same value so the field does not change at tile boundaries.
+    pub micro_seed: u64,
     pub highlight_max: Option<f64>,
 }
 
@@ -237,7 +240,9 @@ impl FilmingStage {
             false,
             self.settings.use_fast_stats,
             self.rng_seed,
+            self.micro_seed,
             self.camera.film_format_mm,
+            resize.origin_px,
         )
     }
 

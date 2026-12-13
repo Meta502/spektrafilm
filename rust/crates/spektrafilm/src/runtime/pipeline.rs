@@ -44,6 +44,7 @@ impl SimulationPipeline {
             settings: params.settings.clone(),
             input_adjust: params.input_adjust.clone(),
             rng_seed: 0,
+            micro_seed: 0,
             highlight_max: None,
         };
         let printing = PrintingStage {
@@ -165,11 +166,26 @@ impl SimulationPipeline {
         self.resize.pixel_size_um = value;
     }
 
+    pub fn origin_px(&self) -> [f64; 2] {
+        self.resize.origin_px
+    }
+
+    pub fn set_origin_px(&mut self, value: [f64; 2]) {
+        self.resize.origin_px = value;
+    }
+
     /// Offset the deterministic stochastic streams.  The tiled engine sets a
     /// per-tile offset so grain and glare are independent between tiles.
     pub fn set_rng_seed(&mut self, seed: u64) {
         self.filming.rng_seed = seed;
+        self.filming.micro_seed = seed;
         self.scanning.rng_seed = seed;
+    }
+
+    /// Keep the absolute-coordinate smooth-field identity frame-stable even
+    /// when a tile offsets the particle stream.
+    pub fn set_micro_seed(&mut self, seed: u64) {
+        self.filming.micro_seed = seed;
     }
 
     pub fn set_highlight_max(&mut self, value: Option<f64>) {

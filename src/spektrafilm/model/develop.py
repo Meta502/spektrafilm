@@ -51,6 +51,8 @@ def develop(
     bypass_grain: bool = False,
     use_fast_stats: bool = False,
     film_format_mm: float = 35.0,
+    micro_seed: int = 0,
+    origin_px: tuple[float, float] = (0.0, 0.0),
 ) -> FloatArray:
     density_curves = np.asarray(density_curves)
     normalized_density_curves = density_curves - np.nanmin(density_curves, axis=0)
@@ -81,6 +83,8 @@ def develop(
         bypass_grain=bypass_grain,
         use_fast_stats=use_fast_stats,
         film_format_mm=film_format_mm,
+        micro_seed=micro_seed,
+        origin_px=origin_px,
     )
 
 def develop_print_morph(

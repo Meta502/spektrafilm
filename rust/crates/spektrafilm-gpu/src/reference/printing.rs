@@ -462,6 +462,7 @@ impl PrintingState {
             settings: parameters.settings.clone(),
             input_adjust: parameters.input_adjust.clone(),
             rng_seed: 0,
+            micro_seed: 0,
             highlight_max: None,
         };
         let mut lut_service = SpectralLUTService::new(resolution);

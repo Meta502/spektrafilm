@@ -2,6 +2,7 @@ import numpy as np
 import scipy
 import scipy.ndimage
 from spektrafilm.model.density_curves import interp_density_cmy_layers
+from spektrafilm.model.microstructure import synthesize_microstructure
 from spektrafilm.runtime.params_schema import GrainParams
 from spektrafilm.utils.fast_stats import fast_binomial, fast_poisson
 from spektrafilm.utils.fast_gaussian_filter import fast_gaussian_filter
@@ -52,12 +53,13 @@ def layer_particle_model(density,
     return grain
 
 def _shared_microstructure_field(shape, sigma, seed=0):
-    """One scalar lognormal clumping field shared by every density channel.
+    """White lognormal amplitude helper for the distribution contract.
 
-    The scientific contract is a single Microstructure field whose cross-channel
-    correlation is unity. It is generated from an explicit seed so identical
-    requests repeat and independent seeds differ. ``mean`` is 1 and the
-    linear-space standard deviation is ``sigma``.
+    Production Microstructure is synthesized by
+    :func:`spektrafilm.model.microstructure.synthesize_microstructure`, which
+    carries the physical-band covariance and absolute coordinates. This helper
+    remains the simple mean-one/lognormal reference for amplitude tests and
+    must not be used as the production field.
     """
     if sigma <= 0:
         return np.ones(shape, dtype=np.float64)
@@ -68,20 +70,27 @@ def _shared_microstructure_field(shape, sigma, seed=0):
     return np.exp(mu + np.sqrt(sigma2) * normal)
 
 
-def add_micro_structure(density_cmy_out, micro_structure, pixel_size_um, seed=0):
-    grain_micro_structure_blur_pixel = micro_structure[0]/pixel_size_um
-    grain_micro_structure_sigma = micro_structure[1]*0.001/pixel_size_um  # grain microstructure[1] is in nm
-    if grain_micro_structure_sigma <= 0:
-        return density_cmy_out
-    # One shared scalar field, applied identically to all three density
-    # channels. There is no hard subpixel activation gate: tiny sigmas approach
-    # identity continuously through the lognormal amplitude.
-    clumping = _shared_microstructure_field(
-        density_cmy_out.shape[:2], grain_micro_structure_sigma, seed=seed
+def add_micro_structure(density_cmy_out, micro_structure, pixel_size_um, seed=0,
+                        origin_px=(0.0, 0.0)):
+    """Apply one shared physical-band Microstructure field to every channel.
+
+    The field is synthesized in absolute virtual-film coordinates by
+    :mod:`spektrafilm.model.microstructure`. It is channel-independent (the
+    scientific correlation contract), honours the configured seed and effect /
+    band identities, and replaces the former native-pixel-index and fixed-zero
+    behaviour. ``origin_px`` lets a tile or crop reproduce the corresponding
+    region of the complete frame. There is no hard sub-pixel activation gate:
+    the lognormal amplitude approaches identity continuously as the configured
+    amplitude goes to zero.
+    """
+    factor = synthesize_microstructure(
+        density_cmy_out.shape[:2],
+        micro_structure,
+        pixel_size_um,
+        seed=seed,
+        origin_px=origin_px,
     )
-    if grain_micro_structure_blur_pixel > 0:
-        clumping = fast_gaussian_filter(clumping, grain_micro_structure_blur_pixel)
-    density_cmy_out *= clumping[:, :, None]
+    density_cmy_out *= factor[:, :, None]
     return density_cmy_out
 
 def apply_grain_to_density(density_cmy,
@@ -150,6 +159,8 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
                                   fixed_seed=None,
                                   use_fast_stats=False,
                                   film_format_mm=35.0,
+                                  origin_px=(0.0, 0.0),
+                                  micro_seed=None,
                                   ):
     density_max_total = np.sum(density_max_layers, axis=0) # [sublayers,rgb]
     density_max_fractions = density_max_layers/density_max_total[None,:]
@@ -182,7 +193,11 @@ def apply_grain_to_density_layers(density_cmy_layers, # x,y,sublayers,rgb
     
     # micro-structure
     density_cmy_out = add_micro_structure(
-        density_cmy_out, grain_micro_structure, pixel_size_um, seed=fixed_seed or 0
+        density_cmy_out,
+        grain_micro_structure,
+        pixel_size_um,
+        seed=micro_seed if micro_seed is not None else (fixed_seed or 0),
+        origin_px=origin_px,
     )
 
     # final
@@ -204,6 +219,8 @@ def apply_grain(
     bypass_grain=False,
     use_fast_stats=False,
     film_format_mm=35.0,
+    micro_seed=0,
+    origin_px=(0.0, 0.0),
 ):
     if not grain.active or bypass_grain:
         return density_cmy
@@ -244,6 +261,8 @@ def apply_grain(
         grain_micro_structure=grain.micro_structure,
         use_fast_stats=use_fast_stats,
         film_format_mm=film_format_mm,
+        micro_seed=micro_seed,
+        origin_px=origin_px,
     )
 
 # TODO: make grain parameter with RMS granularity

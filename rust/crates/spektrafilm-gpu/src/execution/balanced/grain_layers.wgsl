@@ -37,6 +37,14 @@ struct GrainLayerParams {
     maximum: f32,
     uniformity: f32,
     micro_sigma: f32,
+    micro_variance: f32,
+    micro_log_sigma: f32,
+    micro_inv_std: f32,
+    micro_band_amp0: f32,
+    micro_band_amp1: f32,
+    micro_band_cell0: f32,
+    micro_band_cell1: f32,
+    micro_band_pad: f32,
 
     density_min: vec4<f32>,
 };
@@ -195,14 +203,41 @@ fn particle_density(
     return f32(developed) * (params.maximum / params.particles) * saturation;
 }
 
-fn lognormal_unit(sigma: f32, channel: u32, pixel: u32) -> f32 {
-    let variance = sigma * sigma;
-    let sigma2 = log(1.0 + variance);
-    let mu = -0.5 * sigma2;
-    if (sigma2 < 1.0e-12) {
-        return exp(mu);
+// Physical-band Microstructure. One scalar field shared by all channels;
+// lattice cells use the full-frame absolute pixel (tile origin included).
+// Balanced admits no crop/upscale, so this is the absolute film coordinate. Two linear value-noise bands carry the Gaussian clumping
+// covariance, with weights fitted host-side against the area-integrated model.
+fn micro_cell_normal(ix: i32, iy: i32, band: u32) -> f32 {
+    let key = (bitcast<u32>(ix) * 0x9E3779B1u)
+        ^ (bitcast<u32>(iy) * 0x85EBCA77u)
+        ^ (band * 0x27D4EB2Du);
+    return normal_draw(EFFECT_MICRO, band, 0u, key, 0u);
+}
+
+fn micro_value_noise(x_um: f32, y_um: f32, cell_um: f32, band: u32) -> f32 {
+    let cx = x_um / cell_um;
+    let cy = y_um / cell_um;
+    let ix = i32(floor(cx));
+    let iy = i32(floor(cy));
+    let fx = cx - f32(ix);
+    let fy = cy - f32(iy);
+    let n00 = micro_cell_normal(ix, iy, band);
+    let n10 = micro_cell_normal(ix + 1, iy, band);
+    let n01 = micro_cell_normal(ix, iy + 1, band);
+    let n11 = micro_cell_normal(ix + 1, iy + 1, band);
+    let top = n00 + fx * (n10 - n00);
+    let bottom = n01 + fx * (n11 - n01);
+    return top + fy * (bottom - top);
+}
+
+fn micro_factor(x_um: f32, y_um: f32) -> f32 {
+    if (params.micro_active == 0u || !(params.micro_variance > 0.0)) {
+        return 1.0;
     }
-    return exp(mu + sqrt(sigma2) * normal_draw(EFFECT_MICRO, channel, 0u, pixel, 0u));
+    var z = params.micro_band_amp0 * micro_value_noise(x_um, y_um, params.micro_band_cell0, 0u);
+    z += params.micro_band_amp1 * micro_value_noise(x_um, y_um, params.micro_band_cell1, 1u);
+    let log_sigma = params.micro_log_sigma;
+    return exp(-0.5 * log_sigma * log_sigma + log_sigma * params.micro_inv_std * z);
 }
 
 fn write_scalar(pixel: u32, value: f32) {
@@ -257,8 +292,11 @@ fn main(
     }
 
     if (params.operation == OP_MICRO) {
+        let x_um = (f32(absolute.x) + 0.5) * params.pixel_size_um;
+        let y_um = (f32(absolute.y) + 0.5) * params.pixel_size_um;
+        let value = micro_factor(x_um, y_um);
         for (var channel = 0u; channel < 3u; channel += 1u) {
-            work_a[base + channel] = lognormal_unit(params.micro_sigma, channel, pixel);
+            work_a[base + channel] = value;
         }
         return;
     }

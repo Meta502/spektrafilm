@@ -23,12 +23,22 @@ struct StochasticParams {
     pixel_size_um: f32,
     particle_area_um2: f32,
     dye_blur: f32,
-    micro_blur_um: f32,
+    micro_band_cell0: f32,
 
     grain_blur: f32,
-    micro_sigma_nm: f32,
+    micro_band_cell1: f32,
     scalar_a: f32,
     scalar_b: f32,
+
+    micro_band_amp0: f32,
+    micro_band_amp1: f32,
+    micro_variance: f32,
+    micro_log_sigma: f32,
+
+    micro_inv_std: f32,
+    micro_pad0: f32,
+    micro_pad1: f32,
+    micro_pad2: f32,
 
     density_min: vec4<f32>,
     density_max: vec4<f32>,
@@ -328,8 +338,42 @@ fn interp_sublayer(pixel: u32, channel: u32, sublayer: u32) -> f32 {
     return curves[last_base + 1u + sublayer];
 }
 
-fn micro_sigma() -> f32 {
-    return params.micro_sigma_nm * 0.001 / params.pixel_size_um;
+// One shared scalar physical-band Microstructure field. Lattice cells use the
+// full-frame sample; the unified Reference admits no crop/upscale, so this is
+// the absolute film coordinate.
+fn micro_cell_normal(ix: i32, iy: i32, band: u32) -> f32 {
+    let key = (bitcast<u32>(ix) * 0x9E3779B1u)
+        ^ (bitcast<u32>(iy) * 0x85EBCA77u)
+        ^ (band * 0x27D4EB2Du);
+    return normal_draw(EFFECT_MICRO, band, 0u, key, 0u);
+}
+
+fn micro_value_noise(x_um: f32, y_um: f32, cell_um: f32, band: u32) -> f32 {
+    let cx = x_um / cell_um;
+    let cy = y_um / cell_um;
+    let ix = i32(floor(cx));
+    let iy = i32(floor(cy));
+    let fx = cx - f32(ix);
+    let fy = cy - f32(iy);
+    let n00 = micro_cell_normal(ix, iy, band);
+    let n10 = micro_cell_normal(ix + 1, iy, band);
+    let n01 = micro_cell_normal(ix, iy + 1, band);
+    let n11 = micro_cell_normal(ix + 1, iy + 1, band);
+    let top = n00 + fx * (n10 - n00);
+    let bottom = n01 + fx * (n11 - n01);
+    return top + fy * (bottom - top);
+}
+
+fn micro_factor(gid: vec3<u32>) -> f32 {
+    if (!(params.micro_variance > 0.0)) {
+        return 1.0;
+    }
+    let x_um = (f32(gid.x) + 0.5) * params.pixel_size_um;
+    let y_um = (f32(gid.y) + 0.5) * params.pixel_size_um;
+    var z = params.micro_band_amp0 * micro_value_noise(x_um, y_um, params.micro_band_cell0, 0u);
+    z += params.micro_band_amp1 * micro_value_noise(x_um, y_um, params.micro_band_cell1, 1u);
+    let log_sigma = params.micro_log_sigma;
+    return exp(-0.5 * log_sigma * log_sigma + log_sigma * params.micro_inv_std * z);
 }
 
 fn write_rgb(index: u32, value: vec3<f32>) {
@@ -470,25 +514,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (params.operation == OP_MICRO) {
-        let sigma = micro_sigma();
-        work_a[base] = lognormal_from_mean_std(EFFECT_MICRO, 0u, 0u, pixel, 1.0, sigma);
-        work_a[base + 1u] = lognormal_from_mean_std(EFFECT_MICRO, 1u, 0u, pixel, 1.0, sigma);
-        work_a[base + 2u] = lognormal_from_mean_std(EFFECT_MICRO, 2u, 0u, pixel, 1.0, sigma);
+        let value = micro_factor(gid);
+        work_a[base] = value;
+        work_a[base + 1u] = value;
+        work_a[base + 2u] = value;
         return;
     }
 
     if (params.operation == OP_LAYER_FINISH) {
-        let micro_enabled = micro_sigma() > 0.05;
+        let micro_enabled = params.micro_variance > 0.0;
         for (var channel = 0u; channel < 3u; channel += 1u) {
             var value = accumulated[base + channel];
             if (micro_enabled) {
-                var clumping = 0.0;
-                if (params.flags != 0u) {
-                    clumping = work_b[base + channel];
-                } else {
-                    clumping = work_a[base + channel];
-                }
-                value *= clumping;
+                value *= work_a[base + channel];
             }
             let result = value - params.density_min[channel];
             output[base + channel] = result;

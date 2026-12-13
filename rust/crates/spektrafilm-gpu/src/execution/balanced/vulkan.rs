@@ -427,7 +427,6 @@ struct PreparedLayeredGrain {
     micro: Arc<GpuBuffer>,
     finish: Arc<GpuBuffer>,
     dye_filters: Vec<Option<PreparedSpatialFilter>>,
-    micro_filter: Option<PreparedSpatialFilter>,
     micro_active: bool,
 }
 
@@ -1143,17 +1142,6 @@ impl VulkanAdapter {
             };
             dye_filters.push(filter);
         }
-        let micro_filter = match plan.micro_blur_px {
-            Some(sigma) => match super::filters::FilterSpec::new(sigma).map_err(shell_error)? {
-                Some(spec) => {
-                    let (filter, bytes) = self.build_filter(&spec, None)?;
-                    actual += bytes;
-                    Some(filter)
-                }
-                None => None,
-            },
-            None => None,
-        };
         self.layered_grain = Some(PreparedLayeredGrain {
             layer_curves,
             axes,
@@ -1162,7 +1150,6 @@ impl VulkanAdapter {
             micro,
             finish,
             dye_filters,
-            micro_filter,
             micro_active: plan.micro_active,
         });
         Ok(actual)
@@ -2160,9 +2147,6 @@ impl VulkanAdapter {
         for filter in layered.dye_filters.iter().flatten() {
             capacity += filter.passes.len();
         }
-        if let Some(filter) = &layered.micro_filter {
-            capacity += filter.passes.len();
-        }
         let mut graph = ComputeGraph::new(&self.context, capacity).map_err(shell_error)?;
         for channel in 0..3 {
             for layer in 0..3 {
@@ -2239,22 +2223,6 @@ impl VulkanAdapter {
                     height,
                 )
                 .map_err(shell_error)?;
-            if let Some(filter) = &layered.micro_filter {
-                let filter_kernel = filter_kernel.ok_or_else(|| {
-                    ShellError::Adapter(
-                        "layered grain microstructure filter has no prepared kernel".to_string(),
-                    )
-                })?;
-                self.dispatch_filter_into(
-                    filter_kernel,
-                    filter,
-                    &work_a,
-                    &destination,
-                    &work_a,
-                    &origin,
-                    &mut graph,
-                )?;
-            }
         }
         graph
             .dispatch(
