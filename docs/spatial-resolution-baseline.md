@@ -708,3 +708,64 @@ warm (canonical fit, about 5% slower than the native fit). The complete default
 Vision3 recipe at 4096x2730 still crosses the 10 s fence on **both** master and
 this branch, so that wider cost is pre-existing and is not attributed to the
 canonical diffusion/halation work.
+
+## #63 complete-Recipe integration matrix (host/available GPU)
+
+The integration suite drives one complete negative Recipe through the real
+saved-frame path and checks combined order, geometry, coverage and determinism
+rather than isolated stages. It keeps every operator enabled:
+
+`expose, camera_diffusion, camera_lens_blur, halation, develop,
+dir_correction, dir_gaussian, dir_tail, develop_final, grain, grain_blur,
+print_expose, enlarger_diffusion, print_develop, scan, print_glare, transform,
+scanner_lens_blur, scanner_unsharp, output`
+
+(20 stages; the positive direct-scan path drops the four print stages and
+Print glare for 16 stages.)
+
+Coverage at exact requested geometry: 1:1 2048, 4:3 2048, 3:2 3072,
+16:9 2048, 2.39:1 2445, 3:1 3072, 4:3 portrait, 16:9 portrait, 2.39:1 tall,
+odd 2049x1366, odd 3073x2049, 4:1 4096 and 12:1 6144x512. A cropped sub-window
+keeps its exact geometry/coverage, and a 90-degree transposed scene is identical
+to the transposed output (mean 0.0000, max 1 code value). Mirror symmetry is
+exact to 1 code value; a flat spatial-only field stays flat (interior std < 1)
+with border means within 2 code values.
+
+Measured complete-recipe evidence on the available host GPU (RTX 3060,
+llvmpipe not counted):
+
+- Revised operators combined (camera lens, camera diffusion, halation,
+  enlarger diffusion, scanner lens/unsharp; DIR, Grain and Print glare off):
+  native 1536x1152 vs 3072x2304 canonical, common-grid mean **0.0377**, max
+  **6** code values; channel energy relative delta **2e-4 / 0 / 1e-4**.
+- Layered Grain + Microstructure over equal physical areas, 512 vs 2048 long
+  edge, 4x4 block averages: channel means 109.0/108.9, 93.5/93.5, 84.8/84.9;
+  variances 3.16/3.02, 1.57/1.47, 4.09/3.99.
+- Same request/seed repeats byte-identically at 2048x1536 and 3073x2049;
+  changing the seed changes the output; interleaving another Recipe and
+  geometry does not change a repeated request.
+- Largest single `max_storage_buffer_range` allocation is checked against the
+  canvas (or generic halo workspace), not summed scratch: a 3072x2048 complete
+  plan whose summed retained scratch exceeds the 128 MiB single-buffer limit is
+  still admitted, and strong camera diffusion 1.0 plus halation scale 2.0 at
+  3072 uses canonical fits under the 1 GiB ceiling.
+
+Planner certificate totals for the complete negative Recipe (2 GiB working-set
+check, 512-pixel tiles): 1:1 2048 = 265,162,240 B; 4:3 = 204,119,488 B;
+3:2 3072 = 476,751,744 B; 16:9 = 158,336,400 B; 2.39:1 = 227,187,360 B;
+3:1 = 248,920,768 B; odd 2049 = 284,638,141 B; odd 3073 = 477,143,468 B;
+4:1 4096 = 292,869,888 B; 12:1 6144 = 207,815,360 B.
+
+Scope caveats, stated explicitly:
+
+- DIR and Print glare remain the deferred pre-canonical operators (#57/#62).
+  They are validated here only for presence, order, exact geometry, coverage
+  and determinism. Their cross-density physical comparison is out of scope.
+- These are host/available-GPU checks. Pairwise physical-device coverage and
+  the 10 s / 4 s / 8 s gates belong to #64; missing Klimt hardware leaves that
+  acceptance open.
+- The canonical long-range diffusion/halation path is a MobileBalanced
+  arithmetic revision compared against the established Rust Reference and the
+  common-grid/impulse/edge/energy checks. A dedicated Python scientific
+  canonical implementation is **not** part of this revision, so #63 is not
+  claiming Python-Reference-level validation for the canonical operators.

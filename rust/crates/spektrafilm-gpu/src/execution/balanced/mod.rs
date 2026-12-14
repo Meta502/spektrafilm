@@ -676,6 +676,48 @@ pub(crate) fn halation_fixture() -> RuntimePhotoParams {
     parameters
 }
 
+/// Complete negative Recipe for the #63 integration matrix: every revised
+/// spatial/stochastic operator plus the deferred pre-canonical DIR and Print
+/// glare stages. DIR and Print glare are kept enabled and ordered but are not
+/// part of the resolution-independence claim.
+#[cfg(test)]
+pub(crate) fn complete_recipe_fixture() -> RuntimePhotoParams {
+    let mut parameters = bounded_test_parameters("kodak_portra_400", "kodak_portra_endura");
+    parameters.debug.deactivate_spatial_effects = false;
+    parameters.film_render.halation.active = true;
+    parameters.camera.lens_blur_um = 8.0;
+    parameters.camera.diffusion_filter.active = true;
+    parameters.camera.diffusion_filter.filter_family = "pro_mist".to_string();
+    parameters.camera.diffusion_filter.strength = 0.5;
+    parameters.film_render.dir_couplers.active = true;
+    parameters.film_render.grain.active = true;
+    parameters.film_render.grain.sublayers_active = true;
+    parameters.film_render.grain.blur = 0.65;
+    parameters.film_render.grain.blur_dye_clouds_um = 1.0;
+    parameters.film_render.grain.micro_structure = [0.2, 30.0];
+    parameters.enlarger.diffusion_filter.active = true;
+    parameters.enlarger.diffusion_filter.filter_family = "black_pro_mist".to_string();
+    parameters.enlarger.diffusion_filter.strength = 0.5;
+    parameters.enlarger.lens_blur = 10.0;
+    parameters.scanner.lens_blur = 6.0;
+    parameters.scanner.unsharp_mask = [0.7, 0.7];
+    parameters.print_render.glare.active = true;
+    parameters.print_render.glare.percent = 0.03;
+    parameters.print_render.glare.roughness = 0.7;
+    parameters.print_render.glare.blur = 0.5;
+    parameters
+}
+
+#[cfg(test)]
+pub(crate) fn complete_positive_recipe_fixture() -> RuntimePhotoParams {
+    let mut parameters = complete_recipe_fixture();
+    let direct = positive_fixture();
+    parameters.film = direct.film;
+    parameters.print = direct.print;
+    parameters.io.scan_film = true;
+    parameters
+}
+
 #[cfg(test)]
 pub(crate) fn positive_halation_fixture() -> RuntimePhotoParams {
     let mut parameters = positive_fixture();
@@ -1944,6 +1986,177 @@ mod tests {
             !message.contains("128-pixel fitted envelope"),
             "6144 must not fail on the native halation tap cap: {message}"
         );
+    }
+
+    #[test]
+    fn complete_recipe_plan_matrix_certifies_retained_levels_and_canonical_scratch() {
+        let parameters = complete_recipe_fixture();
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            max_storage_buffer_range: u32::MAX as u64,
+        };
+        let budget = 2 * 1024 * 1024 * 1024;
+        let expected = [
+            "expose",
+            "camera_diffusion",
+            "camera_lens_blur",
+            "halation",
+            "develop",
+            "dir_correction",
+            "dir_gaussian",
+            "dir_tail",
+            "develop_final",
+            "grain",
+            "grain_blur",
+            "print_expose",
+            "enlarger_diffusion",
+            "print_develop",
+            "scan",
+            "print_glare",
+            "transform",
+            "scanner_lens_blur",
+            "scanner_unsharp",
+            "output",
+        ];
+        let cases = [
+            (2048usize, 2048usize, "1:1"),
+            (2048, 1536, "4:3"),
+            (3072, 2048, "3:2"),
+            (2048, 1152, "16:9"),
+            (2445, 1024, "2.39:1"),
+            (3072, 1024, "3:1"),
+            (1024, 3072, "3:1 tall"),
+            (2049, 1366, "odd"),
+            (3073, 2049, "odd 3073"),
+            (4096, 1024, "4:1"),
+            (6144, 512, "12:1"),
+        ];
+        for (width, height, label) in cases {
+            let plan = recipe
+                .plan_with_budget(
+                    FrameGeometry::new(width, height).unwrap(),
+                    device,
+                    ResourceBudget::native_working_set(budget),
+                    1,
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            let names = plan
+                .stages()
+                .iter()
+                .map(|stage| stage.contract.name)
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected, "{label}: stage order");
+            let certificate = plan.certificate();
+            assert!(
+                certificate.total_predicted_bytes <= budget,
+                "{label}: {} bytes",
+                certificate.total_predicted_bytes
+            );
+            for owner in crate::execution::RESERVATION_ORDER {
+                assert!(
+                    certificate.owner_bytes.contains_key(owner),
+                    "{label}: missing owner {owner}"
+                );
+            }
+            let declared: u64 = plan
+                .stages()
+                .iter()
+                .filter_map(|stage| stage.contract.finite_support_scratch_bytes)
+                .sum();
+            assert!(
+                certificate.owner_bytes["finite_support_scratch"] >= declared,
+                "{label}: retained scratch {} < declared {declared}",
+                certificate.owner_bytes["finite_support_scratch"]
+            );
+            let halation = plan
+                .stages()
+                .iter()
+                .find(|stage| stage.contract.name == "halation")
+                .expect("halation stage");
+            let scratch = halation
+                .contract
+                .finite_support_scratch_bytes
+                .expect("halation scratch");
+            if width.max(height) > 2048 {
+                assert!(
+                    scratch > 0,
+                    "{label}: canonical halation must declare retained scratch"
+                );
+            }
+            eprintln!(
+                "{label} {width}x{height}: {} bytes predicted",
+                certificate.total_predicted_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn complete_recipe_storage_range_checks_the_largest_single_allocation() {
+        let parameters = complete_recipe_fixture();
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let width = 3072usize;
+        let height = 2048usize;
+        let canvas = (width as u64 * height as u64 * 12).div_ceil(256) * 256;
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            // The canvas is the largest single allocation; retained scratch is
+            // several buffers and must not be compared against this limit.
+            max_storage_buffer_range: canvas,
+        };
+        let plan = recipe
+            .plan_with_budget(
+                FrameGeometry::new(width, height).unwrap(),
+                device,
+                ResourceBudget::native_working_set(2 * 1024 * 1024 * 1024),
+                1,
+            )
+            .expect("summed retained scratch must not be treated as one allocation");
+        let retained = plan.certificate().owner_bytes["finite_support_scratch"];
+        assert!(
+            retained > canvas,
+            "test needs summed scratch {retained} above the canvas {canvas}"
+        );
+    }
+
+    #[test]
+    fn complete_recipe_strong_spatial_3072_is_admitted_by_canonical_fits() {
+        let mut parameters = complete_recipe_fixture();
+        parameters.camera.diffusion_filter.strength = 1.0;
+        parameters.film_render.halation.halation_spatial_scale = 2.0;
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            max_storage_buffer_range: u32::MAX as u64,
+        };
+        let plan = recipe
+            .plan_with_budget(
+                FrameGeometry::new(3072, 2048).unwrap(),
+                device,
+                ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+                1,
+            )
+            .expect("strong 3072 complete Recipe must use canonical fits");
+        for name in ["camera_diffusion", "halation", "enlarger_diffusion"] {
+            let stage = plan
+                .stages()
+                .iter()
+                .find(|stage| stage.contract.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert!(
+                stage.contract.finite_support_scratch_bytes.unwrap_or(0) > 0,
+                "{name} must declare canonical/prepared scratch"
+            );
+        }
     }
 
     #[test]

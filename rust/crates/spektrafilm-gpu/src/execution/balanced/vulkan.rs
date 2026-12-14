@@ -5305,6 +5305,521 @@ mod tests {
         }
     }
 
+    const COMPLETE_NEGATIVE_STAGES: &[&str] = &[
+        "expose",
+        "camera_diffusion",
+        "camera_lens_blur",
+        "halation",
+        "develop",
+        "dir_correction",
+        "dir_gaussian",
+        "dir_tail",
+        "develop_final",
+        "grain",
+        "grain_blur",
+        "print_expose",
+        "enlarger_diffusion",
+        "print_develop",
+        "scan",
+        "print_glare",
+        "transform",
+        "scanner_lens_blur",
+        "scanner_unsharp",
+        "output",
+    ];
+
+    const COMPLETE_POSITIVE_STAGES: &[&str] = &[
+        "expose",
+        "camera_diffusion",
+        "camera_lens_blur",
+        "halation",
+        "develop",
+        "dir_correction",
+        "dir_gaussian",
+        "dir_tail",
+        "develop_final",
+        "grain",
+        "grain_blur",
+        "scan",
+        "transform",
+        "scanner_lens_blur",
+        "scanner_unsharp",
+        "output",
+    ];
+
+    /// Complete-Recipe scene with a smooth field, a diagonal edge, physical
+    /// (fraction-of-frame) detail, and a bright highlight. Content is defined in
+    /// normalized coordinates so matched-aspect densities contain the same
+    /// physical scene.
+    fn complete_matrix_scene(width: usize, height: usize) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            let u = (x as f64 + 0.5) / width as f64;
+            let v = (y as f64 + 0.5) / height as f64;
+            let base = 0.04 + 0.18 * u + 0.12 * v;
+            let edge = 0.32 / (1.0 + (-(0.8 * u + 0.6 * v - 0.55) * 18.0).exp());
+            let detail = 0.05
+                * ((u * 180.0 * std::f64::consts::TAU).sin()
+                    * (v * 150.0 * std::f64::consts::TAU).sin());
+            let distance = ((u - 0.28).powi(2) + (v - 0.34).powi(2)).sqrt();
+            let highlight = 3.5 * (-(distance / 0.025).powi(2)).exp();
+            [
+                base + edge + detail + highlight,
+                0.8 * base + 0.75 * edge + detail + 0.6 * highlight,
+                0.55 * base + 0.5 * edge + detail + 0.25 * highlight,
+            ]
+        })
+    }
+
+    fn nonblack_fraction(rgb8: &[u8]) -> f64 {
+        let bright = rgb8
+            .chunks_exact(3)
+            .filter(|pixel| pixel.iter().any(|value| *value > 8))
+            .count();
+        bright as f64 / (rgb8.len() / 3) as f64
+    }
+
+    fn border_means(rgb8: &[u8], width: usize, height: usize) -> [f64; 4] {
+        let mut sums = [0.0f64; 4];
+        for x in 0..width {
+            for channel in 0..3 {
+                sums[0] += f64::from(rgb8[(x * 3) + channel]) / 3.0;
+                sums[1] += f64::from(rgb8[((height - 1) * width + x) * 3 + channel]) / 3.0;
+            }
+        }
+        for y in 0..height {
+            for channel in 0..3 {
+                sums[2] += f64::from(rgb8[(y * width) * 3 + channel]) / 3.0;
+                sums[3] += f64::from(rgb8[(y * width + width - 1) * 3 + channel]) / 3.0;
+            }
+        }
+        [
+            sums[0] / width as f64,
+            sums[1] / width as f64,
+            sums[2] / height as f64,
+            sums[3] / height as f64,
+        ]
+    }
+
+    #[test]
+    fn complete_recipe_spatial_operators_are_shift_invariant_at_borders() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::complete_recipe_fixture();
+        parameters.debug.deactivate_stochastic_effects = true;
+        let width = 1024;
+        let height = 720;
+        let flat = simulate(
+            context.clone(),
+            RgbImage::filled(width, height, [0.35, 0.3, 0.25]),
+            &parameters,
+            3,
+        )
+        .unwrap();
+        let mean_at = |x: usize, y: usize, channel: usize| {
+            f64::from(flat.rgb8[(y * width + x) * 3 + channel])
+        };
+        for channel in 0..3 {
+            let interior = (2..height - 2)
+                .flat_map(|y| (2..width - 2).map(move |x| (x, y)))
+                .map(|(x, y)| mean_at(x, y, channel))
+                .collect::<Vec<_>>();
+            let mean = interior.iter().sum::<f64>() / interior.len() as f64;
+            let variance = interior
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / interior.len() as f64;
+            assert!(variance.sqrt() < 1.0, "channel {channel} interior std");
+            for x in 0..width {
+                for y in [0, height - 1] {
+                    assert!(
+                        (mean_at(x, y, channel) - mean).abs() <= 2.0,
+                        "channel {channel} horizontal border y={y}"
+                    );
+                }
+            }
+            for y in 0..height {
+                for x in [0, width - 1] {
+                    assert!(
+                        (mean_at(x, y, channel) - mean).abs() <= 2.0,
+                        "channel {channel} vertical border x={x}"
+                    );
+                }
+            }
+        }
+        // A scene mirrored about the vertical axis must stay mirrored: the
+        // spatial operators are isotropic and tile traversal is not a
+        // directional control.
+        let mirror = RgbImage::from_fn(width, height, |x, y| {
+            let u = (x.min(width - 1 - x) as f64 + 0.5) / width as f64 * 2.0;
+            let v = (y as f64 + 0.5) / height as f64;
+            let spot = 2.5 * (-((u - 0.3).powi(2) + (v - 0.4).powi(2)) / 0.0009).exp();
+            [
+                0.1 + 0.4 * u + spot,
+                0.08 + 0.3 * u + 0.6 * spot,
+                0.06 + 0.2 * u + 0.3 * spot,
+            ]
+        });
+        let output = simulate(context, mirror, &parameters, 5).unwrap();
+        let mut total = 0.0f64;
+        let mut maximum = 0u8;
+        for y in 0..height {
+            for x in 0..width / 2 {
+                let left = (y * width + x) * 3;
+                let right = (y * width + (width - 1 - x)) * 3;
+                for channel in 0..3 {
+                    let delta = output.rgb8[left + channel].abs_diff(output.rgb8[right + channel]);
+                    total += f64::from(delta);
+                    maximum = maximum.max(delta);
+                }
+            }
+        }
+        let count = (height * width / 2 * 3) as f64;
+        let mean = total / count;
+        eprintln!("mirror symmetry: mean {mean:.4}, max {maximum}");
+        assert!(mean < 1.0, "mirror mean {mean}");
+        assert!(maximum <= 4, "mirror max {maximum}");
+        assert!(output.rgb8.iter().any(|value| *value > 8));
+    }
+
+    #[test]
+    fn complete_recipe_spatial_operators_are_orientation_invariant() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::complete_recipe_fixture();
+        parameters.debug.deactivate_stochastic_effects = true;
+        let width = 1024;
+        let height = 768;
+        let scene = complete_matrix_scene(width, height);
+        let rotated = RgbImage::from_fn(height, width, |x, y| {
+            let source_x = y;
+            let source_y = height - 1 - x;
+            let base = (source_y * width + source_x) * 3;
+            [scene.data[base], scene.data[base + 1], scene.data[base + 2]]
+        });
+        let landscape = simulate(context.clone(), scene, &parameters, 9).unwrap();
+        let portrait = simulate(context, rotated, &parameters, 9).unwrap();
+        assert_eq!((portrait.width, portrait.height), (height, width));
+        assert!(portrait.rgb8.iter().any(|value| *value > 8));
+        let mut total = 0.0f64;
+        let mut maximum = 0u8;
+        for x in 0..height {
+            for y in 0..width {
+                let rotated_index = (y * height + x) * 3;
+                let source_index = ((height - 1 - x) * width + y) * 3;
+                for channel in 0..3 {
+                    let delta = portrait.rgb8[rotated_index + channel]
+                        .abs_diff(landscape.rgb8[source_index + channel]);
+                    total += f64::from(delta);
+                    maximum = maximum.max(delta);
+                }
+            }
+        }
+        let mean = total / (width * height * 3) as f64;
+        eprintln!("orientation invariance: mean {mean:.4}, max {maximum}");
+        assert!(mean < 1.0, "orientation mean {mean}");
+        assert!(maximum <= 4, "orientation max {maximum}");
+    }
+
+    #[test]
+    fn complete_recipe_revised_operators_match_on_a_common_grid() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::complete_recipe_fixture();
+        // DIR and Print glare are explicitly out of the resolution-independence
+        // claim (tickets #57/#62 deferred); isolate the revised operators.
+        parameters.film_render.dir_couplers.active = false;
+        parameters.film_render.grain.active = false;
+        parameters.print_render.glare.active = false;
+        parameters.debug.deactivate_stochastic_effects = true;
+        let native = simulate(
+            context.clone(),
+            complete_matrix_scene(1536, 1152),
+            &parameters,
+            0,
+        )
+        .unwrap();
+        let canonical = simulate(
+            context.clone(),
+            complete_matrix_scene(3072, 2304),
+            &parameters,
+            0,
+        )
+        .unwrap();
+        for stage in [
+            "camera_diffusion",
+            "camera_lens_blur",
+            "halation",
+            "enlarger_diffusion",
+            "scanner_lens_blur",
+            "scanner_unsharp",
+        ] {
+            assert!(
+                native.report.stage_names.contains(&stage),
+                "missing {stage} in {:?}",
+                native.report.stage_names
+            );
+        }
+        let reduced = reduce_2x_u8(&canonical.rgb8, 1536, 1152);
+        let (mean, maximum) = u8_delta(&native.rgb8, &reduced);
+        eprintln!("complete revised common grid: mean {mean:.4}, max {maximum}");
+        // Frozen budget for the intentional arithmetic revision; measured
+        // 0.0377 mean / 6 max.
+        assert!(mean < 0.25, "complete common-grid mean {mean}");
+        assert!(maximum <= 12, "complete common-grid max {maximum}");
+        for channel in 0..3 {
+            let native_energy = native
+                .rgb8
+                .iter()
+                .skip(channel)
+                .step_by(3)
+                .map(|value| f64::from(*value))
+                .sum::<f64>();
+            let canonical_energy = reduced
+                .iter()
+                .skip(channel)
+                .step_by(3)
+                .map(|value| f64::from(*value))
+                .sum::<f64>();
+            let relative = (native_energy - canonical_energy).abs() / native_energy.max(1.0);
+            eprintln!("complete revised channel {channel} relative energy {relative:.4}");
+            assert!(relative < 0.02, "channel {channel} energy {relative}");
+        }
+    }
+
+    #[test]
+    fn complete_recipe_alternating_geometries_and_recipes_are_output_neutral() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let complete = super::super::complete_recipe_fixture();
+        let mut other = super::super::halation_fixture();
+        other.film_render.grain.active = false;
+        other.camera.diffusion_filter.active = false;
+        other.enlarger.diffusion_filter.active = false;
+        other.print_render.glare.active = false;
+        let scene = complete_matrix_scene(2048, 1536);
+        let first = simulate(context.clone(), scene.clone(), &complete, 4).unwrap();
+        // Prepare unrelated recipe/geometry state between the two runs.
+        let _ = simulate(
+            context.clone(),
+            complete_matrix_scene(1536, 1152),
+            &other,
+            4,
+        )
+        .unwrap();
+        let second = simulate(context, scene, &complete, 4).unwrap();
+        assert_eq!(
+            first.rgb8, second.rgb8,
+            "alternating recipe/geometry changed a repeated request"
+        );
+    }
+
+    #[test]
+    fn complete_recipe_cropped_subwindow_keeps_exact_geometry() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let parameters = super::super::complete_recipe_fixture();
+        // A crop is uploaded as its own frame: the engine must keep the exact
+        // requested geometry and full coverage. Pre-crop pitch provenance is a
+        // request/app contract, not an engine-side rescale.
+        let full = complete_matrix_scene(3072, 2048);
+        let width = 2048;
+        let height = 1365;
+        let (origin_x, origin_y) = (512, 341);
+        let cropped = RgbImage::from_fn(width, height, |x, y| {
+            let base = ((origin_y + y) * 3072 + origin_x + x) * 3;
+            [full.data[base], full.data[base + 1], full.data[base + 2]]
+        });
+        let output = simulate(context, cropped, &parameters, 13).unwrap();
+        assert_eq!((output.width, output.height), (width, height));
+        assert_eq!(output.report.stage_names, COMPLETE_NEGATIVE_STAGES);
+        assert!(nonblack_fraction(&output.rgb8) > 0.5);
+        for mean in border_means(&output.rgb8, width, height) {
+            assert!(mean > 2.0, "cropped border mean {mean}");
+        }
+    }
+
+    #[test]
+    fn complete_recipe_grain_moments_hold_over_equal_physical_areas() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut parameters = super::super::complete_recipe_fixture();
+        parameters.debug.deactivate_spatial_effects = true;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.film_render.grain.active = true;
+        parameters.film_render.grain.sublayers_active = true;
+        parameters.film_render.grain.blur = 0.65;
+        parameters.film_render.grain.blur_dye_clouds_um = 1.0;
+        parameters.film_render.grain.micro_structure = [0.2, 30.0];
+        let base = 512;
+        let factor = 4;
+        let coarse = simulate(
+            context.clone(),
+            RgbImage::filled(base, base, [0.45, 0.4, 0.35]),
+            &parameters,
+            21,
+        )
+        .unwrap();
+        let fine = simulate(
+            context.clone(),
+            RgbImage::filled(base * factor, base * factor, [0.45, 0.4, 0.35]),
+            &parameters,
+            21,
+        )
+        .unwrap();
+        let block_mean = |rgb: &[u8], width: usize, bx: usize, by: usize, channel: usize| {
+            let mut total = 0.0;
+            for y in 0..factor {
+                for x in 0..factor {
+                    total +=
+                        f64::from(rgb[((by * factor + y) * width + bx * factor + x) * 3 + channel]);
+                }
+            }
+            total / (factor * factor) as f64
+        };
+        let fine_width = base * factor;
+        for channel in 0..3 {
+            let coarse_values = (4..base - 4)
+                .flat_map(|y| (4..base - 4).map(move |x| (x, y)))
+                .map(|(x, y)| f64::from(coarse.rgb8[(y * base + x) * 3 + channel]))
+                .collect::<Vec<_>>();
+            let fine_values = (4..base - 4)
+                .flat_map(|y| (4..base - 4).map(move |x| (x, y)))
+                .map(|(x, y)| block_mean(&fine.rgb8, fine_width, x, y, channel))
+                .collect::<Vec<_>>();
+            let moments = |values: &[f64]| {
+                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                let variance =
+                    values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
+                (mean, variance)
+            };
+            let (coarse_mean, coarse_variance) = moments(&coarse_values);
+            let (fine_mean, fine_variance) = moments(&fine_values);
+            eprintln!(
+                "grain channel {channel}: mean {coarse_mean:.3}/{fine_mean:.3}, variance {coarse_variance:.3}/{fine_variance:.3}"
+            );
+            assert!(
+                (coarse_mean - fine_mean).abs() <= 0.08 * coarse_mean.max(1.0),
+                "channel {channel} equal-area mean {coarse_mean} vs {fine_mean}"
+            );
+            assert!(
+                (coarse_variance - fine_variance).abs() <= 0.5 * coarse_variance.max(0.5),
+                "channel {channel} equal-area variance {coarse_variance} vs {fine_variance}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_recipe_geometry_matrix_preserves_stage_order_and_coverage() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let parameters = super::super::complete_recipe_fixture();
+        let cases = [
+            (2048usize, 2048usize, "1:1 2048"),
+            (2048, 1536, "4:3 2048"),
+            (3072, 2048, "3:2 3072"),
+            (2048, 1152, "16:9 2048"),
+            (2445, 1024, "2.39:1 2445"),
+            (3072, 1024, "3:1 3072"),
+            (1536, 2048, "4:3 portrait"),
+            (1152, 2048, "16:9 portrait"),
+            (1024, 2445, "2.39:1 tall"),
+            (2049, 1366, "odd 3:2 2049"),
+            (3073, 2049, "odd 3:2 3073"),
+            (4096, 1024, "4:1 4096"),
+            (6144, 512, "12:1 6144"),
+        ];
+        for (width, height, label) in cases {
+            let output = simulate(
+                context.clone(),
+                complete_matrix_scene(width, height),
+                &parameters,
+                7,
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!((output.width, output.height), (width, height), "{label}");
+            assert_eq!(
+                output.report.stage_names, COMPLETE_NEGATIVE_STAGES,
+                "{label}: stage order"
+            );
+            assert_eq!(
+                output.report.executed_stages,
+                COMPLETE_NEGATIVE_STAGES.len(),
+                "{label}: all stages executed"
+            );
+            let nonblack = nonblack_fraction(&output.rgb8);
+            assert!(nonblack > 0.5, "{label}: non-black fraction {nonblack}");
+            for (index, mean) in border_means(&output.rgb8, width, height)
+                .into_iter()
+                .enumerate()
+            {
+                assert!(mean > 2.0, "{label}: border {index} mean {mean}");
+            }
+        }
+    }
+
+    #[test]
+    fn complete_positive_recipe_omits_print_stages_and_keeps_direct_scan() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let parameters = super::super::complete_positive_recipe_fixture();
+        let output = simulate(context, complete_matrix_scene(3072, 2048), &parameters, 7).unwrap();
+        assert_eq!((output.width, output.height), (3072, 2048));
+        assert_eq!(output.report.stage_names, COMPLETE_POSITIVE_STAGES);
+        assert_eq!(
+            output.report.executed_stages,
+            COMPLETE_POSITIVE_STAGES.len()
+        );
+        assert!(output.rgb8.iter().any(|value| *value > 8));
+    }
+
+    #[test]
+    fn complete_recipe_repeats_identically_for_the_same_request() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let parameters = super::super::complete_recipe_fixture();
+        for (width, height) in [(2048, 1536), (3073, 2049)] {
+            let first = simulate(
+                context.clone(),
+                complete_matrix_scene(width, height),
+                &parameters,
+                11,
+            )
+            .unwrap();
+            let second = simulate(
+                context.clone(),
+                complete_matrix_scene(width, height),
+                &parameters,
+                11,
+            )
+            .unwrap();
+            assert_eq!(
+                first.rgb8, second.rgb8,
+                "{width}x{height}: cold/warm repetition drift"
+            );
+            let other_seed = simulate(
+                context.clone(),
+                complete_matrix_scene(width, height),
+                &parameters,
+                12,
+            )
+            .unwrap();
+            assert_ne!(
+                first.rgb8, other_seed.rgb8,
+                "{width}x{height}: seed ignored"
+            );
+        }
+    }
+
     #[test]
     fn canonical_diffusion_family_aspect_matrix_matches_native() {
         let Some(context) = GpuContext::new().map(Arc::new) else {
