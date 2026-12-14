@@ -69,13 +69,23 @@ fn mixture_amplitude(component: u32) -> f32 {
 
 const TAPS_PER_CHANNEL: u32 = 193u;
 
-fn is_fir(channel: u32) -> bool {
-    return coefficients.sigma[channel] > 0.0;
+fn legacy_selection() -> bool {
+    // The deferred DIR operator (#57) encodes its pre-#53 FIR/IIR selection
+    // with a negative truncate. Every revised filter uses the continuous
+    // area-integrated FIR.
+    return params.sigma.w < 0.0;
 }
 
-fn is_iir(_channel: u32) -> bool {
-    // One continuous Gaussian: the recursive branch is never selected.
-    return false;
+fn is_fir(channel: u32) -> bool {
+    let sigma = coefficients.sigma[channel];
+    if (legacy_selection()) {
+        return sigma > 0.0 && sigma < 3.0;
+    }
+    return sigma > 0.0;
+}
+
+fn is_iir(channel: u32) -> bool {
+    return legacy_selection() && coefficients.sigma[channel] >= 3.0;
 }
 
 // Abramowitz & Stegun 7.1.26, |error| < 1.5e-7. Used only for the area
@@ -132,8 +142,41 @@ fn setup_channel(channel: u32) {
     if (sigma <= 0.0) {
         return;
     }
-    let support = max(params.sigma.w, 4.5);
-    var radius = u32(support * sigma + 0.5);
+    if (legacy_selection() && sigma >= 3.0) {
+        let q = 0.98711 * sigma - 0.96330;
+        let q2 = q * q;
+        let q3 = q2 * q;
+        let b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3;
+        let b1 = 2.44413 * q + 2.85619 * q2 + 1.26661 * q3;
+        let b2 = -(1.4281 * q2 + 1.26661 * q3);
+        let b3 = 0.422205 * q3;
+        let b = 1.0 - (b1 + b2 + b3) / b0;
+        coefficients.recurrence[channel] = vec4<f32>(b, b1 / b0, b2 / b0, b3 / b0);
+        return;
+    }
+    var radius: u32;
+    if (legacy_selection()) {
+        // Pre-#53 point-sampled 3-sigma kernel.
+        radius = u32(3.0 * sigma + 0.5);
+        radius = min(radius, TAPS_PER_CHANNEL - 1u);
+        coefficients.radii[channel] = radius;
+        var total = 0.0;
+        for (var tap = 0u; tap <= 2u * radius; tap += 1u) {
+            let x = f32(tap) - f32(radius);
+            let scaled = x / sigma;
+            let weight = exp(-0.5 * scaled * scaled);
+            coefficients.taps[base + tap] = weight;
+            total += weight;
+        }
+        if (total > 0.0) {
+            for (var tap = 0u; tap <= 2u * radius; tap += 1u) {
+                coefficients.taps[base + tap] /= total;
+            }
+        }
+        return;
+    }
+    var support = max(params.sigma.w, 4.5);
+    radius = u32(support * sigma + 0.5);
     radius = min(radius, TAPS_PER_CHANNEL - 1u);
     coefficients.radii[channel] = radius;
     let inv = 1.0 / (sigma * 1.41421356237);

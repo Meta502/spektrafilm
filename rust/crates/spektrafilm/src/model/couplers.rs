@@ -1,7 +1,9 @@
 use crate::image::RgbImage;
 use crate::model::density_curves::{interp_value, interpolate_exposure_to_density};
 use crate::params::DirCouplersParams;
-use crate::util::fast_gaussian_filter::{fast_exponential_filter, fast_gaussian_filter};
+use crate::util::fast_gaussian_filter::{
+    fast_exponential_filter_legacy, fast_gaussian_filter_legacy,
+};
 
 fn nanmax_columns(curves: &[Vec<f64>]) -> [f64; 3] {
     let mut out = [f64::NEG_INFINITY; 3];
@@ -120,8 +122,10 @@ pub fn compute_exposure_correction_dir_couplers(
         }
     }
     if diffusion_size_pixel > 0.0 {
-        let g = fast_gaussian_filter(&corr, [diffusion_size_pixel; 3], 3.0);
-        let e = fast_exponential_filter(&corr, [diffusion_tail_size_pixel; 3], 3, 3.0);
+        // DIR is deferred (#57); keep its pre-#53 recursive large-sigma
+        // selection so 4096 development does not run a 4.5-sigma FIR tail.
+        let g = fast_gaussian_filter_legacy(&corr, [diffusion_size_pixel; 3], 3.0);
+        let e = fast_exponential_filter_legacy(&corr, [diffusion_tail_size_pixel; 3], 3, 3.0);
         for i in 0..corr.data.len() {
             corr.data[i] = (1.0 - diffusion_exp_tail_weight) * g.data[i]
                 + e.data[i] * diffusion_exp_tail_weight;

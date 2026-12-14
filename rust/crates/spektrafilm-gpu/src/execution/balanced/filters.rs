@@ -52,6 +52,37 @@ impl FilterSpec {
         }
     }
 
+    /// Pre-#53 selection retained only for the deferred DIR couplers (#57).
+    /// The Gaussian diffusion uses the point-sampled kernel below 3 px and the
+    /// recursive branch at and above 3 px. This keeps the 4096 DIR tail at
+    /// O(N) instead of a 4.5-sigma FIR with a ~100-pixel radius. It is an
+    /// explicit scope exception, not a continuous-response claim for DIR.
+    pub(super) fn legacy_new(sigma: f64) -> Result<Option<Self>> {
+        require(
+            sigma.is_finite() && sigma >= 0.0,
+            "DIR filter sigma must be finite and non-negative",
+        )?;
+        if sigma <= 0.0 {
+            return Ok(None);
+        }
+        if sigma >= 3.0 {
+            return Ok(Some(Self {
+                sigma: sigma as f32,
+                radius: 0,
+                taps: Vec::new(),
+                iir: true,
+            }));
+        }
+        let (kernel, radius) =
+            spektrafilm::util::fast_gaussian_filter::gaussian_kernel_point_sampled(sigma, 3.0);
+        Ok(Some(Self {
+            sigma: sigma as f32,
+            radius: radius as u32,
+            taps: kernel.into_iter().map(|value| value as f32).collect(),
+            iir: false,
+        }))
+    }
+
     /// Legacy recursive plan retained only for Print glare, whose canonical
     /// per-pixel conversion and physical-band revision is ticket #62. Every
     /// other shared filter uses [`FilterSpec::new`] (one continuous FIR).
@@ -148,4 +179,29 @@ pub(super) fn print_glare_iir(parameters: &RuntimePhotoParams) -> Result<Option<
         return Ok(None);
     }
     FilterSpec::legacy_iir(parameters.print_render.glare.blur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FilterSpec;
+
+    #[test]
+    fn continuous_filters_never_select_the_recursive_branch() {
+        for sigma in [0.5, 2.3, 3.0, 23.4] {
+            let spec = FilterSpec::new(sigma).unwrap().unwrap();
+            assert!(!spec.iir, "continuous sigma {sigma}");
+            assert_eq!(spec.radius, (4.5 * sigma + 0.5) as u32);
+        }
+    }
+
+    #[test]
+    fn deferred_dir_keeps_the_pre_53_fir_iir_selection() {
+        let small = FilterSpec::legacy_new(2.3).unwrap().unwrap();
+        assert!(!small.iir);
+        assert_eq!(small.radius, (3.0 * 2.3 + 0.5) as u32);
+        let large = FilterSpec::legacy_new(23.4).unwrap().unwrap();
+        assert!(large.iir);
+        assert_eq!(large.radius, 0);
+        assert!(large.taps.is_empty());
+    }
 }

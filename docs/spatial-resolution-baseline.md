@@ -669,3 +669,42 @@ cross-density common-grid comparison is out of scope until #57/#62 land; the
 #63 evidence must say so explicitly instead of presenting the whole combined
 Recipe as resolution-independent. #64 physical coverage may include them only
 with that same qualification.
+
+### Deferred-operator filter regression at 4096 (DIR)
+
+Ticket #53 unified every shared spatial filter on the continuous 4.5-sigma
+area-integrated FIR. That sweep also changed the **deferred** DIR operator even
+though #57 is out of scope, and removed its recursive large-sigma branch. At a
+4096-long-edge frame the DIR 200 um tail is about 23.4 px, so the 4.5-sigma FIR
+needs a ~105 px radius: two full-frame passes with two `reflect_index` calls per
+tap. The DIR stage alone then crosses the engine's 10 s finite wait bound.
+
+Measured on Garnet / Adreno 710, 4096x2730, Vision3 250D / 2383, all other
+effects off, mobileBalanced revision 1:
+
+| build / case | cold | warm |
+| --- | --- | --- |
+| `2bccb22` (master) DIR only | 10070 ms | 9327 ms |
+| branch before fix, DIR only | **> 10 s fence, epoch abandoned** | — |
+| branch after fix, DIR only | 9902 ms | 9214.5 ms |
+
+The fix restores the pre-#53 selection for the deferred operators only:
+
+- DIR Gaussian/tail: point-sampled FIR below 3 px, YVV recursive at and above
+  3 px, in Balanced, the unified Reference, and the scalar coupler model.
+- Print glare keeps its existing `blur < 3 -> no separate blur` gate.
+
+Balanced DIR vs unified Reference after the change: mean **3e-5**, max **1**
+code value; the reference DIR harness dispatches the same legacy path. Revised
+camera-lens, scanner and Grain filters remain on the continuous area-integrated
+FIR; only the deferred DIR/Print-glare path is exempt. Python scientific DIR
+keeps its existing large-sigma FFT approximation, which is efficient and
+continuous; it is not the mobile execution path. This is an explicit deferral
+exception, not a resolution-independence claim for DIR.
+
+Pure camera diffusion 0.5 (`black_pro_mist`) at 4096x2730 remains under the
+bound: master 6661 ms cold / 5873 ms warm; this branch 7162 ms cold / 6184 ms
+warm (canonical fit, about 5% slower than the native fit). The complete default
+Vision3 recipe at 4096x2730 still crosses the 10 s fence on **both** master and
+this branch, so that wider cost is pre-existing and is not attributed to the
+canonical diffusion/halation work.

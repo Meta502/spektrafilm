@@ -248,6 +248,17 @@ fn vec4(values: [f64; 3]) -> [f32; 4] {
     [values[0] as f32, values[1] as f32, values[2] as f32, 0.0]
 }
 
+/// Three-Gaussian exponential fit ratios, mirrored from
+/// `reference/filters.wgsl` so the host can select the legacy FIR/IIR branch
+/// per component.
+fn exponential_mixture_ratio(component: u32) -> f64 {
+    match component {
+        0 => 0.5360,
+        1 => 1.5236,
+        _ => 2.7684,
+    }
+}
+
 fn transfer_id(name: Option<&str>, direction: &str) -> Result<u32> {
     match name {
         None | Some("linear_function") => Ok(0),
@@ -3226,11 +3237,14 @@ impl UnifiedPreparedSimulation {
         accumulator: &Arc<GpuBuffer>,
         sigma: [f64; 3],
         component: u32,
+        legacy: bool,
+        legacy_iir: bool,
     ) -> Result<()> {
-        // One continuous Gaussian: every active channel uses the area-integrated
-        // FIR table, so no channel selects the recursive branch.
-        let needs_iir = false;
-        let all_iir = false;
+        // Revised filters use one continuous area-integrated FIR. The deferred
+        // DIR operator (#57) opts into its pre-#53 per-component FIR/IIR switch
+        // so a 4096 tail does not become a ~100-pixel-radius FIR.
+        let needs_iir = legacy && legacy_iir;
+        let all_iir = legacy && legacy_iir;
         let vertical_operation = if component < 3 {
             OP_FILTER_IIR_VERTICAL_ACCUMULATE
         } else {
@@ -3268,7 +3282,12 @@ impl UnifiedPreparedSimulation {
                     height: frame.height as u32,
                     operation,
                     component,
-                    sigma: [sigma[0] as f32, sigma[1] as f32, sigma[2] as f32, 4.5],
+                    sigma: [
+                        sigma[0] as f32,
+                        sigma[1] as f32,
+                        sigma[2] as f32,
+                        if legacy { -4.5 } else { 4.5 },
+                    ],
                 },
             )?;
             frame.graph.dispatch(
@@ -3293,6 +3312,7 @@ impl UnifiedPreparedSimulation {
         frame: &mut FrameRecorder<'_>,
         source: &Arc<GpuBuffer>,
         sigma: [f64; 3],
+        legacy: bool,
     ) -> Result<Arc<GpuBuffer>> {
         require(
             sigma.iter().all(|v| v.is_finite() && *v >= 0.0),
@@ -3311,6 +3331,8 @@ impl UnifiedPreparedSimulation {
             &accumulator,
             sigma,
             3,
+            legacy,
+            legacy && sigma.iter().all(|value| *value >= 3.0),
         )?;
         Ok(destination)
     }
@@ -3320,6 +3342,7 @@ impl UnifiedPreparedSimulation {
         frame: &mut FrameRecorder<'_>,
         source: &Arc<GpuBuffer>,
         decay: [f64; 3],
+        legacy: bool,
     ) -> Result<Arc<GpuBuffer>> {
         require(
             decay.iter().all(|v| v.is_finite() && *v >= 0.0),
@@ -3342,6 +3365,11 @@ impl UnifiedPreparedSimulation {
                 &accumulator,
                 decay,
                 component,
+                legacy,
+                legacy
+                    && decay
+                        .iter()
+                        .all(|value| value * exponential_mixture_ratio(component) >= 3.0),
             )?;
         }
         Ok(accumulator)
@@ -3442,8 +3470,8 @@ impl UnifiedPreparedSimulation {
         let scatter_active = halation.scatter_amount > 0.0
             && (core_sigma.iter().any(|v| *v > 0.0) || tail_decay.iter().any(|v| *v > 0.0));
         let scattered = if scatter_active {
-            let core = self.gaussian(frame, source, core_sigma.map(|v| v.max(1e-6)))?;
-            let tail = self.exponential(frame, source, tail_decay.map(|v| v.max(1e-6)))?;
+            let core = self.gaussian(frame, source, core_sigma.map(|v| v.max(1e-6)), false)?;
+            let tail = self.exponential(frame, source, tail_decay.map(|v| v.max(1e-6)), false)?;
             let output = frame.allocate()?;
             self.halation_compose(
                 frame,
@@ -3475,6 +3503,7 @@ impl UnifiedPreparedSimulation {
                 frame,
                 &scattered,
                 first_sigma.map(|v| (v * (bounce as f64).sqrt()).max(1e-6)),
+                false,
             )?;
             self.halation_compose(
                 frame,
@@ -3671,7 +3700,7 @@ impl UnifiedPreparedSimulation {
                 );
                 let sigma = grain.blur * scale;
                 if sigma > 0.0 {
-                    self.gaussian(frame, &output, [sigma; 3])
+                    self.gaussian(frame, &output, [sigma; 3], false)
                 } else {
                     Ok(output)
                 }
@@ -3751,6 +3780,8 @@ impl UnifiedPreparedSimulation {
                         &unused_accumulator,
                         [sigma; 3],
                         3,
+                        false,
+                        false,
                     )?;
                     params.operation = OP_LAYER_ACCUMULATE;
                     params.flags = 1;
@@ -3804,7 +3835,7 @@ impl UnifiedPreparedSimulation {
             );
             let sigma = grain.blur * scale;
             if sigma > 0.0 {
-                self.gaussian(frame, &output, [sigma; 3])
+                self.gaussian(frame, &output, [sigma; 3], false)
             } else {
                 Ok(output)
             }
@@ -3845,7 +3876,7 @@ impl UnifiedPreparedSimulation {
         )?;
         let blurred = glare.blur > 0.0;
         let filtered = if blurred {
-            Some(self.gaussian(frame, &work_a, [glare.blur; 3])?)
+            Some(self.gaussian(frame, &work_a, [glare.blur; 3], false)?)
         } else {
             None
         };
@@ -4246,7 +4277,7 @@ impl UnifiedPreparedSimulation {
         frame.mark("camera reflected FFT diffusion");
         if self.state.parameters.camera.lens_blur_um > 0.0 {
             let sigma = self.state.parameters.camera.lens_blur_um / self.pixel_size_um(&frame);
-            current = self.gaussian(&mut frame, &current, [sigma; 3])?;
+            current = self.gaussian(&mut frame, &current, [sigma; 3], false)?;
         }
         frame.mark("camera lens blur");
         current = self.record_halation(&mut frame, &current)?;
@@ -4341,8 +4372,8 @@ impl UnifiedPreparedSimulation {
             )?;
             let (gaussian, exponential) = if diffusion > 0.0 {
                 (
-                    self.gaussian(&mut frame, &correction, [diffusion; 3])?,
-                    self.exponential(&mut frame, &correction, [tail; 3])?,
+                    self.gaussian(&mut frame, &correction, [diffusion; 3], true)?,
+                    self.exponential(&mut frame, &correction, [tail; 3], true)?,
                 )
             } else {
                 (
@@ -4737,13 +4768,14 @@ impl UnifiedPreparedSimulation {
                 &mut frame,
                 &current,
                 [self.state.parameters.scanner.lens_blur * scanner_scale; 3],
+                false,
             )?;
         }
         frame.mark("scanner linear-RGB lens blur");
         let [unsharp_sigma, unsharp_amount] = self.state.parameters.scanner.unsharp_mask;
         let unsharp_sigma = unsharp_sigma * scanner_scale;
         if unsharp_sigma > 0.0 && unsharp_amount > 0.0 {
-            let blurred = self.gaussian(&mut frame, &current, [unsharp_sigma; 3])?;
+            let blurred = self.gaussian(&mut frame, &current, [unsharp_sigma; 3], false)?;
             let sharpened = frame.allocate()?;
             self.point(
                 &mut frame,
@@ -6644,6 +6676,8 @@ fn all_iir_filter_pass_skips_dead_fir_and_matches_legacy_bit_for_bit() {
                         f64::from(sigma[2]),
                     ],
                     3,
+                    false,
+                    false,
                 )
                 .unwrap();
             assert_eq!(frame.graph.operation_count(), 3);
@@ -6800,6 +6834,8 @@ fn fir_only_filter_pass_skips_iir_and_matches_legacy_bit_for_bit() {
                 f64::from(sigma[2]),
             ],
             0,
+            false,
+            false,
         )
         .unwrap();
     assert_eq!(frame.graph.operation_count(), 3);

@@ -35,7 +35,7 @@ impl DirPlan {
             return Ok(None);
         }
         // Reference transports the f32 sigma into the device filter setup.
-        FilterSpec::new(f64::from(self.diff_px as f32))
+        FilterSpec::legacy_new(f64::from(self.diff_px as f32))
     }
 
     /// One fitted Gaussian per exponential component. The fit amplitude is
@@ -52,7 +52,7 @@ impl DirPlan {
             // Reference multiplies the f32 decay by the f32 mixture ratio on
             // the device. Match that rounding before the filter is prepared.
             let sigma = f64::from((self.tail_px as f32) * ratio);
-            if let Some(spec) = FilterSpec::new(sigma)? {
+            if let Some(spec) = FilterSpec::legacy_new(sigma)? {
                 fits.push((spec, f64::from(amplitude)));
             }
         }
@@ -63,7 +63,7 @@ impl DirPlan {
         let mut halo = 0;
         for (_, ratio) in EXPONENTIAL_FITS {
             let sigma = f64::from((self.tail_px as f32) * ratio);
-            if let Some(spec) = FilterSpec::new(sigma)? {
+            if let Some(spec) = FilterSpec::legacy_new(sigma)? {
                 halo = halo.max(spec.halo());
             }
         }

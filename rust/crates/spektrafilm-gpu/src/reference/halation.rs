@@ -126,6 +126,9 @@ struct FilterPass<'a> {
     destination: &'a Arc<GpuBuffer>,
     coefficients: &'a Arc<GpuBuffer>,
     accumulator: &'a Arc<GpuBuffer>,
+    /// DIR (#57) is deferred and keeps its pre-#53 FIR/IIR selection; halation
+    /// tests stay on the continuous area-integrated FIR.
+    legacy: bool,
 }
 
 impl FilterPass<'_> {
@@ -144,7 +147,12 @@ impl FilterPass<'_> {
                 height: self.height as u32,
                 operation,
                 component,
-                sigma: [sigma[0] as f32, sigma[1] as f32, sigma[2] as f32, 3.0],
+                sigma: [
+                    sigma[0] as f32,
+                    sigma[1] as f32,
+                    sigma[2] as f32,
+                    if self.legacy { -3.0 } else { 3.0 },
+                ],
             },
         );
         graph
@@ -165,11 +173,16 @@ impl FilterPass<'_> {
     }
 
     fn gaussian(&self, graph: &mut ComputeGraph, sigma: [f64; 3], component: u32) {
-        for (operation, dispatch_size) in [
+        let mut dispatches = vec![
             (OP_SETUP, (3, 1)),
             (OP_FIR_VERTICAL, (self.width, self.height)),
             (OP_FIR_HORIZONTAL, (self.width, self.height)),
-        ] {
+        ];
+        if self.legacy {
+            dispatches.push((OP_IIR_HORIZONTAL, (1, self.height)));
+            dispatches.push((OP_IIR_VERTICAL, (self.width, 1)));
+        }
+        for (operation, dispatch_size) in dispatches {
             self.dispatch(graph, operation, component, sigma, dispatch_size);
         }
     }
@@ -370,6 +383,7 @@ fn gpu_halation(
             destination: &core,
             coefficients: &coefficients,
             accumulator: &tail,
+            legacy: false,
         }
         .gaussian(&mut graph, scatter_core.map(|value| value.max(1e-6)), 3);
         FilterPass {
@@ -382,6 +396,7 @@ fn gpu_halation(
             destination: &tail_temporary,
             coefficients: &coefficients,
             accumulator: &tail,
+            legacy: false,
         }
         .exponential(&mut graph, scatter_tail.map(|value| value.max(1e-6)));
         compose(&mut graph, OP_SCATTER, 0, &raw, &core, &tail, &scattered);
@@ -407,6 +422,7 @@ fn gpu_halation(
                 destination: &bounce_blur,
                 coefficients: &coefficients,
                 accumulator: &tail,
+                legacy: false,
             }
             .gaussian(
                 &mut graph,
@@ -582,6 +598,7 @@ fn gpu_dir(
             destination: &gaussian,
             coefficients: &coefficients,
             accumulator: &exponential,
+            legacy: true,
         }
         .gaussian(&mut graph, [diffusion; 3], 3);
         FilterPass {
@@ -596,6 +613,7 @@ fn gpu_dir(
             destination: &initial,
             coefficients: &coefficients,
             accumulator: &exponential,
+            legacy: true,
         }
         .exponential(&mut graph, [tail; 3]);
     }
@@ -918,7 +936,7 @@ fn dir_matches_negative_positive_stock_curves_diffusion_amount_and_strict_noop()
             gamma,
         );
         assert_eq!(report.frame_submissions, 1);
-        assert_eq!(report.dispatches, if diffusion_um > 0.0 { 19 } else { 4 });
+        assert_eq!(report.dispatches, if diffusion_um > 0.0 { 27 } else { 4 });
         assert_close(label, &actual, &expected.data);
     }
 
