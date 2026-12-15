@@ -19,6 +19,10 @@ struct SensorDenoiseParams {
     // x = chroma spatial sigma, y = legacy chroma luma sigma,
     // z = luma guided-window radius, w = reserved.
     filters: vec4<f32>,
+    // Camera2 SENSOR_NOISE_PROFILE mapped to linear RGB shot/read pairs:
+    // a = [S_r, O_r, S_g, O_g], b = [S_b, O_b, present, reserved].
+    noise_profile_a: vec4<f32>,
+    noise_profile_b: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: SensorDenoiseParams;
@@ -200,7 +204,53 @@ fn estimate_sensor_noise() {
     noise_state[STRENGTH_SLOT] = strength;
 }
 
+fn has_noise_profile() -> bool {
+    return params.noise_profile_b.z > 0.5;
+}
+
+fn profile_coefficients(channel: u32) -> vec2<f32> {
+    if (channel == 0u) {
+        return vec2<f32>(params.noise_profile_a.x, params.noise_profile_a.y);
+    }
+    if (channel == 1u) {
+        return vec2<f32>(params.noise_profile_a.z, params.noise_profile_a.w);
+    }
+    return vec2<f32>(params.noise_profile_b.x, params.noise_profile_b.y);
+}
+
+fn profile_sigma(channel: u32, signal: f32) -> f32 {
+    let coefficients = profile_coefficients(channel);
+    let variance = coefficients.x * max(signal, 0.0) + coefficients.y;
+    return clamp(sqrt(max(variance, 0.0)), 0.0, MAX_SIGMA);
+}
+
+fn profile_luma_sigma(signal: f32) -> f32 {
+    let weights = params.luma_weights.xyz;
+    let sigma_r = profile_sigma(0u, signal);
+    let sigma_g = profile_sigma(1u, signal);
+    let sigma_b = profile_sigma(2u, signal);
+    let variance = weights.x * weights.x * sigma_r * sigma_r
+        + weights.y * weights.y * sigma_g * sigma_g
+        + weights.z * weights.z * sigma_b * sigma_b;
+    return clamp(sqrt(max(variance, 0.0)), 0.0, MAX_SIGMA);
+}
+
+fn profile_midgrey_strength() -> f32 {
+    let sigma_r = profile_sigma(0u, MID_GREY);
+    let sigma_g = profile_sigma(1u, MID_GREY);
+    let sigma_b = profile_sigma(2u, MID_GREY);
+    let mean_sigma = (sigma_r + sigma_g + sigma_b) / 3.0;
+    return clamp(
+        mean_sigma * DEMOSAIC_CORRELATION / SIGMA_FULL_STRENGTH,
+        MIN_AUTO_STRENGTH,
+        1.0,
+    );
+}
+
 fn auto_strength() -> f32 {
+    if (has_noise_profile()) {
+        return profile_midgrey_strength();
+    }
     return clamp(noise_state[STRENGTH_SLOT], 0.0, 1.0);
 }
 
@@ -217,6 +267,13 @@ fn estimated_luma_sigma() -> f32 {
         0.0,
         MAX_SIGMA,
     );
+}
+
+fn pixel_luma_noise_sigma(signal: f32) -> f32 {
+    if (has_noise_profile()) {
+        return profile_luma_sigma(signal);
+    }
+    return estimated_luma_sigma() * shot_noise_scale(signal);
 }
 
 fn shot_noise_scale(value: f32) -> f32 {

@@ -470,6 +470,14 @@ fn validate_vertical_slice(parameters: &RuntimePhotoParams) -> Result<()> {
             && (0.0..=1_000_000.0).contains(&parameters.camera.sensor_denoise_iso),
         "sensor denoise capture ISO must be finite and non-negative",
     )?;
+    if let Some(profile) = parameters.camera.sensor_denoise_noise_profile {
+        require(
+            profile
+                .iter()
+                .all(|value| value.is_finite() && (0.0..=1_000_000.0).contains(value)),
+            "sensor denoise noise profile coefficients must be finite and non-negative",
+        )?;
+    }
     let boost = &parameters.film_render.halation;
     require(
         boost.boost_ev.is_finite()

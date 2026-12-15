@@ -111,7 +111,10 @@ flowchart TD
   mode it first runs one device-resident Laplacian-quantile reduction that
   estimates per-channel noise sigma and scales the gate from the estimate or
   capture ISO, matching the CPU denoise model; no statistic is read back to the
-  host.
+  host. When the mobile request carries Camera2 `SENSOR_NOISE_PROFILE` shot/read
+  coefficients for a RAW capture, both denoise stages use that per-channel
+  `S*signal + O` noise model directly and skip the Laplacian reduction; missing
+  or JPEG input keeps the measured-estimate fallback.
 - `sensor_luma_denoise` follows the chroma pass when `camera.sensor_denoise` is
   on: a radius-2 luma-guided self-guided filter regularised by the estimated
   luma sigma and shot-noise scale, blended as a low-strength residual over the

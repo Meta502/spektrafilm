@@ -128,8 +128,10 @@ struct SensorDenoiseParams {
     transfer_id: u32,
     luma_weights: [f32; 4],
     filters: [f32; 4],
+    noise_profile_a: [f32; 4],
+    noise_profile_b: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<SensorDenoiseParams>() == 64);
+const _: () = assert!(std::mem::size_of::<SensorDenoiseParams>() == 96);
 const SENSOR_DENOISE_STATE_FLOATS: usize = 1024;
 
 #[repr(C)]
@@ -360,6 +362,23 @@ fn halation_pass_params(
         divisor: fit.divisor,
         identity: fit.scatter_identity,
         ..HalationPassParams::default()
+    }
+}
+
+fn sensor_noise_profile_uniform(
+    parameters: &spektrafilm::RuntimePhotoParams,
+) -> ([f32; 4], [f32; 4]) {
+    match parameters.camera.sensor_denoise_noise_profile {
+        Some(profile) => (
+            [
+                profile[0] as f32,
+                profile[1] as f32,
+                profile[2] as f32,
+                profile[3] as f32,
+            ],
+            [profile[4] as f32, profile[5] as f32, 1.0, 0.0],
+        ),
+        None => ([0.0; 4], [0.0; 4]),
     }
 }
 
@@ -2409,6 +2428,10 @@ impl ExecutionAdapter for VulkanAdapter {
                 let transfer_id =
                     super::layout::input_transfer_id(parameters).map_err(shell_error)?;
                 let auto_mode = parameters.camera.sensor_denoise;
+                let needs_estimate = auto_mode
+                    && parameters.camera.sensor_denoise_noise_profile.is_none();
+                let (noise_profile_a, noise_profile_b) =
+                    sensor_noise_profile_uniform(parameters);
                 let common = SensorDenoiseParams {
                     width: self.geometry.width() as u32,
                     height: self.geometry.height() as u32,
@@ -2424,10 +2447,12 @@ impl ExecutionAdapter for VulkanAdapter {
                     transfer_id,
                     luma_weights: [0.2126, 0.7152, 0.0722, 0.0],
                     filters: [1.5, 0.03, 0.0, 0.0],
+                    noise_profile_a,
+                    noise_profile_b,
                 };
                 let (params, _bytes) = self.uniform(&common)?;
                 self.chroma_denoise = Some(params);
-                if auto_mode {
+                if needs_estimate {
                     let (estimate, _bytes) = self.uniform(&SensorDenoiseParams {
                         operation: 1,
                         ..common
@@ -2450,6 +2475,8 @@ impl ExecutionAdapter for VulkanAdapter {
                 let parameters = &self.recipe.parameters;
                 let transfer_id =
                     super::layout::input_transfer_id(parameters).map_err(shell_error)?;
+                let (noise_profile_a, noise_profile_b) =
+                    sensor_noise_profile_uniform(parameters);
                 let (params, _bytes) = self.uniform(&SensorDenoiseParams {
                     width: self.geometry.width() as u32,
                     height: self.geometry.height() as u32,
@@ -2461,6 +2488,8 @@ impl ExecutionAdapter for VulkanAdapter {
                     transfer_id,
                     luma_weights: [0.2126, 0.7152, 0.0722, 0.0],
                     filters: [0.0, 0.0, super::LUMA_DENOISE_RADIUS as f32, 0.0],
+                    noise_profile_a,
+                    noise_profile_b,
                 })?;
                 self.luma_denoise = Some(params);
                 self.kernels.insert(

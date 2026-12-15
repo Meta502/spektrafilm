@@ -60,6 +60,12 @@ pub struct CameraParams {
     /// scaling. Zero means unknown; it is not a recipe creative value.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sensor_denoise_iso: f64,
+    /// Camera2 `SENSOR_NOISE_PROFILE` mapped to RGB shot/read coefficients:
+    /// `[S_r, O_r, S_g, O_g, S_b, O_b]`, where local noise variance is
+    /// `S * signal + O` for normalized scene-linear signal. None falls back to
+    /// the device-resident Laplacian sigma estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_denoise_noise_profile: Option<[f64; 6]>,
     /// Legacy explicit pre-film sensor chroma cleanup strength. Zero is a true
     /// bypass and is omitted from serialized/digested parameters so existing
     /// recipes keep their hashes.
@@ -88,6 +94,7 @@ impl Default for CameraParams {
             diffusion_filter: DiffusionFilterParams::default(),
             sensor_denoise: false,
             sensor_denoise_iso: 0.0,
+            sensor_denoise_noise_profile: None,
             sensor_chroma_denoise: 0.0,
         }
     }

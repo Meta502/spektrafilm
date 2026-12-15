@@ -42,9 +42,9 @@ fn main(
     var luma_scale = params.filters.y * params.filters.y;
     var blend = strength;
     if (auto_mode) {
-        let sigma = estimated_luma_sigma();
+        let sigma = pixel_luma_noise_sigma(center_luma);
         let gate = max(
-            strength * RANGE_SIGMA * sigma * DEMOSAIC_CORRELATION * shot_noise_scale(center_luma),
+            strength * RANGE_SIGMA * sigma * DEMOSAIC_CORRELATION,
             1.0e-5,
         );
         luma_scale = gate * gate;

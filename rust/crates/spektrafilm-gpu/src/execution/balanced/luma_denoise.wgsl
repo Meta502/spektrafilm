@@ -35,11 +35,8 @@ fn main(
     }
 
     let strength = auto_strength();
-    let sigma = estimated_luma_sigma();
-    let noise = max(
-        strength * 2.2 * sigma * shot_noise_scale(center_luma),
-        1.0e-6,
-    );
+    let sigma = pixel_luma_noise_sigma(center_luma);
+    let noise = max(strength * 2.2 * sigma, 1.0e-6);
     let epsilon = noise * noise;
     let radius = i32(params.filters.z);
     var sum = 0.0;
