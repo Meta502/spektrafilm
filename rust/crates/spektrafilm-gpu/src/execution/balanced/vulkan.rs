@@ -47,7 +47,18 @@ const CHROMA_DENOISE_SHADER: &str = concat!(
     "\n",
     include_str!("../../reference/transfer.wgsl"),
     "\n",
+    include_str!("sensor_denoise_common.wgsl"),
+    "\n",
     include_str!("chroma_denoise.wgsl")
+);
+const LUMA_DENOISE_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
+    include_str!("../../reference/transfer.wgsl"),
+    "\n",
+    include_str!("sensor_denoise_common.wgsl"),
+    "\n",
+    include_str!("luma_denoise.wgsl")
 );
 const GRAIN_SHADER: &str = concat!(include_str!("tile.wgsl"), "\n", include_str!("grain.wgsl"));
 const GRAIN_LAYERS_SHADER: &str = concat!(
@@ -106,18 +117,20 @@ const _: () = assert!(std::mem::size_of::<BoostParams>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ChromaDenoiseParams {
+struct SensorDenoiseParams {
     width: u32,
     height: u32,
+    operation: u32,
+    auto_mode: u32,
     strength: f32,
-    radius: u32,
-    sigma_spatial: f32,
-    sigma_luma: f32,
+    iso: f32,
     decode_input: u32,
     transfer_id: u32,
     luma_weights: [f32; 4],
+    filters: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<ChromaDenoiseParams>() == 48);
+const _: () = assert!(std::mem::size_of::<SensorDenoiseParams>() == 64);
+const SENSOR_DENOISE_STATE_FLOATS: usize = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -518,6 +531,9 @@ struct VulkanAdapter {
     base_develop: Option<Arc<GpuBuffer>>,
     base_setup: Option<Arc<GpuBuffer>>,
     chroma_denoise: Option<Arc<GpuBuffer>>,
+    chroma_denoise_estimate: Option<Arc<GpuBuffer>>,
+    luma_denoise: Option<Arc<GpuBuffer>>,
+    sensor_denoise_state: Option<Arc<GpuBuffer>>,
     halation_fit: Option<Arc<HalationFit>>,
     halation_taps: Option<Arc<GpuBuffer>>,
     halation_passes: Vec<Arc<GpuBuffer>>,
@@ -661,6 +677,9 @@ impl VulkanAdapter {
             base_develop: None,
             base_setup: None,
             chroma_denoise: None,
+            chroma_denoise_estimate: None,
+            luma_denoise: None,
+            sensor_denoise_state: None,
             halation_fit,
             halation_taps: None,
             halation_passes: Vec::new(),
@@ -1650,6 +1669,20 @@ impl VulkanAdapter {
                 }
             }
         }
+        if self.recipe.parameters.camera.sensor_denoise
+            || self.recipe.parameters.camera.sensor_chroma_denoise > 0.0
+        {
+            let state = self
+                .context
+                .device_buffer(
+                    (SENSOR_DENOISE_STATE_FLOATS * std::mem::size_of::<f32>()) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )
+                .map_err(shell_error)?;
+            let (state, bytes) = self.own(state)?;
+            actual += bytes;
+            self.sensor_denoise_state = Some(state);
+        }
         actual += self.reserve_diffusion(false)?;
         actual += self.reserve_diffusion(true)?;
         Ok(actual)
@@ -2375,25 +2408,68 @@ impl ExecutionAdapter for VulkanAdapter {
                 let parameters = &self.recipe.parameters;
                 let transfer_id =
                     super::layout::input_transfer_id(parameters).map_err(shell_error)?;
-                let (params, _bytes) = self.uniform(&ChromaDenoiseParams {
+                let auto_mode = parameters.camera.sensor_denoise;
+                let common = SensorDenoiseParams {
                     width: self.geometry.width() as u32,
                     height: self.geometry.height() as u32,
+                    operation: 0,
+                    auto_mode: u32::from(auto_mode),
                     strength: parameters.camera.sensor_chroma_denoise as f32,
-                    radius: super::CHROMA_DENOISE_RADIUS,
-                    sigma_spatial: 1.5,
-                    sigma_luma: 0.03,
+                    iso: if auto_mode {
+                        parameters.camera.sensor_denoise_iso as f32
+                    } else {
+                        0.0
+                    },
                     decode_input: u32::from(parameters.io.input_cctf_decoding),
                     transfer_id,
                     luma_weights: [0.2126, 0.7152, 0.0722, 0.0],
-                })?;
+                    filters: [1.5, 0.03, 0.0, 0.0],
+                };
+                let (params, _bytes) = self.uniform(&common)?;
                 self.chroma_denoise = Some(params);
+                if auto_mode {
+                    let (estimate, _bytes) = self.uniform(&SensorDenoiseParams {
+                        operation: 1,
+                        ..common
+                    })?;
+                    self.chroma_denoise_estimate = Some(estimate);
+                }
                 self.kernels.insert(
                     "sensor_chroma_denoise",
                     Kernel::new(
                         &self.context,
                         "balanced-chroma-denoise",
                         CHROMA_DENOISE_SHADER,
-                        4,
+                        5,
+                    )
+                    .map_err(shell_error)?,
+                );
+                Ok(())
+            }
+            "sensor_luma_denoise" => {
+                let parameters = &self.recipe.parameters;
+                let transfer_id =
+                    super::layout::input_transfer_id(parameters).map_err(shell_error)?;
+                let (params, _bytes) = self.uniform(&SensorDenoiseParams {
+                    width: self.geometry.width() as u32,
+                    height: self.geometry.height() as u32,
+                    operation: 0,
+                    auto_mode: 1,
+                    strength: 0.0,
+                    iso: parameters.camera.sensor_denoise_iso as f32,
+                    decode_input: u32::from(parameters.io.input_cctf_decoding),
+                    transfer_id,
+                    luma_weights: [0.2126, 0.7152, 0.0722, 0.0],
+                    filters: [0.0, 0.0, super::LUMA_DENOISE_RADIUS as f32, 0.0],
+                })?;
+                self.luma_denoise = Some(params);
+                self.kernels.insert(
+                    "sensor_luma_denoise",
+                    Kernel::new(
+                        &self.context,
+                        "balanced-luma-denoise",
+                        LUMA_DENOISE_SHADER,
+                        5,
                     )
                     .map_err(shell_error)?,
                 );
@@ -2617,12 +2693,53 @@ impl ExecutionAdapter for VulkanAdapter {
             "sensor_chroma_denoise" => {
                 let params = required(self.chroma_denoise.clone(), "chroma denoise params")?;
                 let input = required(self.input.clone(), "frame input")?;
+                let state = required(
+                    self.sensor_denoise_state.clone(),
+                    "sensor denoise state",
+                )?;
+                let origin = required(
+                    self.tile_origin_views.first().cloned(),
+                    "first tile origin",
+                )?;
+                let estimate = self.chroma_denoise_estimate.clone();
+                let mut graph = ComputeGraph::new(
+                    &self.context,
+                    stage.tiles.len() + usize::from(estimate.is_some()),
+                )
+                .map_err(shell_error)?;
+                if let Some(estimate) = estimate {
+                    graph
+                        .dispatch(
+                            &self.kernels["sensor_chroma_denoise"],
+                            &[&estimate, &input, &destination, &state, &origin],
+                            1,
+                            1,
+                        )
+                        .map_err(shell_error)?;
+                }
+                dispatch_planned_tiles(
+                    &mut graph,
+                    &self.kernels["sensor_chroma_denoise"],
+                    &[&params, &input, &destination, &state],
+                    stage,
+                    &self.tiles,
+                    &self.tile_origin_views,
+                )?;
+                graph.finish().map(|_| ()).map_err(shell_error)
+            }
+            "sensor_luma_denoise" => {
+                let params = required(self.luma_denoise.clone(), "luma denoise params")?;
+                let input = self.input_canvas(stage.epoch)?;
+                let state = required(
+                    self.sensor_denoise_state.clone(),
+                    "sensor denoise state",
+                )?;
                 let mut graph =
                     ComputeGraph::new(&self.context, stage.tiles.len()).map_err(shell_error)?;
                 dispatch_planned_tiles(
                     &mut graph,
-                    &self.kernels["sensor_chroma_denoise"],
-                    &[&params, &input, &destination],
+                    &self.kernels["sensor_luma_denoise"],
+                    &[&params, &input, &destination, &state],
                     stage,
                     &self.tiles,
                     &self.tile_origin_views,
@@ -3096,6 +3213,9 @@ impl ExecutionAdapter for VulkanAdapter {
         self.base_develop = None;
         self.base_setup = None;
         self.chroma_denoise = None;
+        self.chroma_denoise_estimate = None;
+        self.luma_denoise = None;
+        self.sensor_denoise_state = None;
         self.halation_fit = None;
         self.halation_taps = None;
         self.halation_passes = Vec::new();

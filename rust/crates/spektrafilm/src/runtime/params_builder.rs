@@ -116,6 +116,8 @@ pub fn digest_params_with_stocks(
         out.film_render.grain.blur_dye_clouds_um = 0.0;
         out.print_render.glare.blur = 0.0;
         out.camera.lens_blur_um = 0.0;
+        out.camera.sensor_denoise = false;
+        out.camera.sensor_denoise_iso = 0.0;
         out.camera.sensor_chroma_denoise = 0.0;
         out.enlarger.lens_blur = 0.0;
         out.enlarger.diffusion_filter.active = false;

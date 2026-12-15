@@ -24,6 +24,7 @@ use super::{
 const MODEL_REVISION: u32 = 1;
 const WORKING_SET_BUDGET: u64 = 256 * 1024 * 1024;
 pub(super) const CHROMA_DENOISE_RADIUS: u32 = 3;
+pub(super) const LUMA_DENOISE_RADIUS: u32 = 2;
 /// Device-derived planning may use up to 1 GiB when the host/GPU report that
 /// much headroom. The 256 MiB value stays the fixed test/fallback budget.
 pub(super) const ADAPTIVE_CEILING: u64 = 1024 * 1024 * 1024;
@@ -91,9 +92,20 @@ impl BalancedRecipe {
         let scanner_unsharp = filters::scanner_unsharp(&self.parameters)?;
         let dir = dir::plan(&self.parameters, geometry.width(), geometry.height())?;
         let mut stages = Vec::new();
-        if self.parameters.camera.sensor_chroma_denoise > 0.0 {
+        if self.parameters.camera.sensor_denoise
+            || self.parameters.camera.sensor_chroma_denoise > 0.0
+        {
             let mut stage =
                 StageContract::finite_support("sensor_chroma_denoise", CHROMA_DENOISE_RADIUS);
+            stage.input_domain = crate::execution::ImageDomain::SceneLinearRgb;
+            stage.output_domain = crate::execution::ImageDomain::SceneLinearRgb;
+            stage.finite_support_scratch_bytes = Some(0);
+            stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
+            stages.push(stage);
+        }
+        if self.parameters.camera.sensor_denoise {
+            let mut stage =
+                StageContract::finite_support("sensor_luma_denoise", LUMA_DENOISE_RADIUS);
             stage.input_domain = crate::execution::ImageDomain::SceneLinearRgb;
             stage.output_domain = crate::execution::ImageDomain::SceneLinearRgb;
             stage.finite_support_scratch_bytes = Some(0);
@@ -452,6 +464,11 @@ fn validate_vertical_slice(parameters: &RuntimePhotoParams) -> Result<()> {
         parameters.camera.sensor_chroma_denoise.is_finite()
             && (0.0..=1.0).contains(&parameters.camera.sensor_chroma_denoise),
         "sensor chroma denoise must be finite in 0..=1",
+    )?;
+    require(
+        parameters.camera.sensor_denoise_iso.is_finite()
+            && (0.0..=1_000_000.0).contains(&parameters.camera.sensor_denoise_iso),
+        "sensor denoise capture ISO must be finite and non-negative",
     )?;
     let boost = &parameters.film_render.halation;
     require(
@@ -1739,10 +1756,42 @@ mod tests {
     }
 
     #[test]
+    fn sensor_denoise_auto_adds_chroma_then_luma_before_film() {
+        let mut parameters = vertical_fixture();
+        parameters.debug.deactivate_spatial_effects = false;
+        parameters.camera.sensor_denoise = true;
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            max_storage_buffer_range: u32::MAX as u64,
+        };
+        let plan = recipe
+            .plan(FrameGeometry::new(2048, 1536).unwrap(), device, 1)
+            .expect("automatic two-stage denoise must fit the fixed 2048 envelope");
+        assert_eq!(plan.stages()[0].contract.name, "sensor_chroma_denoise");
+        assert_eq!(plan.stages()[1].contract.name, "sensor_luma_denoise");
+        assert!(matches!(plan.stages()[2].contract.name, "base" | "expose"));
+        assert!(!plan.shared_input_canvas());
+        assert_eq!(plan.stages()[0].contract.finite_support_halo, Some(3));
+        assert_eq!(plan.stages()[1].contract.finite_support_halo, Some(2));
+
+        let error = recipe
+            .plan(FrameGeometry::new(3072, 2304).unwrap(), device, 1)
+            .expect_err("3072 automatic denoise must exceed the fixed envelope");
+        let message = format!("{error:?}");
+        assert!(message.contains("3072x2304"), "{message}");
+        assert!(message.contains("256 MiB"), "{message}");
+    }
+
+    #[test]
     fn diagnostic_spatial_deactivation_removes_the_chroma_cleanup() {
         let mut parameters = vertical_fixture();
         parameters.debug.deactivate_spatial_effects = true;
         parameters.camera.sensor_chroma_denoise = 1.0;
+        parameters.camera.sensor_denoise = true;
         let recipe = BalancedRecipe::new(&parameters).unwrap();
         let plan = recipe
             .plan(
@@ -1761,6 +1810,10 @@ mod tests {
             .stages()
             .iter()
             .any(|stage| stage.contract.name == "sensor_chroma_denoise"));
+        assert!(!plan
+            .stages()
+            .iter()
+            .any(|stage| stage.contract.name == "sensor_luma_denoise"));
     }
 
     #[test]
