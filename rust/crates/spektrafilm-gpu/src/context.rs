@@ -810,10 +810,11 @@ impl GpuBuffer {
                 "uniform arena subview exceeds its logical buffer".to_string(),
             ));
         }
+        let parent = self.view()?;
         Ok(Arc::new(GpuBuffer {
             binding: BufferBinding::Eager(BufferView {
-                backing: self.view()?.backing.clone(),
-                offset,
+                backing: parent.backing.clone(),
+                offset: parent.offset + offset,
             }),
             usage: self.usage,
             gpu_only: self.gpu_only,
@@ -2140,6 +2141,31 @@ mod tests {
             super::adaptive_working_set_bytes_from(1_000, 1_000, 300, 500),
             300
         );
+    }
+
+    #[test]
+    fn nested_buffer_subviews_preserve_parent_offset_and_bounds() {
+        let Some(context) = super::GpuContext::new() else {
+            return;
+        };
+        const STRIDE: u64 = 256;
+        let buffer = context
+            .buffer(4 * STRIDE, ash::vk::BufferUsageFlags::STORAGE_BUFFER)
+            .unwrap();
+        let parent = buffer.subview(STRIDE, 2 * STRIDE).unwrap();
+        assert!(parent.subview(2 * STRIDE, 4).is_err());
+        assert!(parent.subview(STRIDE, STRIDE + 4).is_err());
+
+        let child = parent.subview(STRIDE, STRIDE).unwrap();
+        assert_eq!(child.offset().unwrap(), 2 * STRIDE);
+        child.write_raw(&[123u32]).unwrap();
+        let mut value = [0u32];
+        buffer
+            .subview(2 * STRIDE, STRIDE)
+            .unwrap()
+            .read_raw(&mut value)
+            .unwrap();
+        assert_eq!(value, [123]);
     }
 
     #[test]
