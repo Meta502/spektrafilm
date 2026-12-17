@@ -210,7 +210,7 @@ flowchart LR
     MODE -->|"yes"| SINGLE["Single in-place canvas<br/>upload reused by every pointwise stage"]
     MODE -->|"no"| A["Canvas A<br/>full-frame RGB f32"]
     A <--> B["Canvas B<br/>full-frame RGB f32"]
-    A --> P["Persistent plane(s)<br/>max over stages<br/>1 for DIR or layered grain"]
+    A --> P["Persistent plane<br/>max capacity over stages<br/>RGB for spatial DIR, scalar for layered grain"]
     P --> B
     SINGLE --> RB
     B --> RB["Final readback<br/>packed RGB32F + status"]

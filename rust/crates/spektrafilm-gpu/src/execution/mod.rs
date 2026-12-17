@@ -216,6 +216,33 @@ pub struct ReductionContract {
     pub merge: ReductionMerge,
 }
 
+/// Capacity of the single extra plane shared by stages with disjoint lifetimes.
+/// Ordered by capacity so the plan can reserve the largest requirement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PersistentPlane {
+    #[default]
+    None,
+    Scalar,
+    Rgb,
+}
+
+impl PersistentPlane {
+    fn buffer_bytes(self, geometry: FrameGeometry) -> Result<u64, PlanError> {
+        let bytes_per_pixel = match self {
+            Self::None => 0,
+            Self::Scalar => 4,
+            Self::Rgb => 12,
+        };
+        (geometry.pixels() as u64)
+            .checked_mul(bytes_per_pixel)
+            .ok_or(PlanError::AddressOverflow)
+    }
+
+    fn certified_bytes(self, geometry: FrameGeometry) -> Result<u64, PlanError> {
+        checked_align(self.buffer_bytes(geometry)?, 256)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageContract {
     pub name: &'static str,
@@ -226,10 +253,7 @@ pub struct StageContract {
     /// Actual additional image scratch, when the fitted lowering does not use
     /// the generic expanded-tile reservation.
     pub finite_support_scratch_bytes: Option<u64>,
-    /// Extra persistent full-frame planes this stage needs beyond the two
-    /// ping-pong canvases. The certificate and adapter allocate the maximum
-    /// declared by any stage.
-    pub frame_planes: u8,
+    pub persistent_plane: PersistentPlane,
     pub stochastic_identity: Option<StochasticIdentity>,
     pub numerical_contract: NumericalContract,
     pub preparation_lifetime: PreparationLifetime,
@@ -246,7 +270,7 @@ impl StageContract {
             output_domain: ImageDomain::FilmDensity,
             finite_support_halo: None,
             finite_support_scratch_bytes: None,
-            frame_planes: 0,
+            persistent_plane: PersistentPlane::None,
             stochastic_identity: None,
             numerical_contract: NumericalContract::StrictF32,
             preparation_lifetime: PreparationLifetime::RecipeLocal,
@@ -263,7 +287,7 @@ impl StageContract {
             output_domain: ImageDomain::LinearXyz,
             finite_support_halo: None,
             finite_support_scratch_bytes: None,
-            frame_planes: 0,
+            persistent_plane: PersistentPlane::None,
             stochastic_identity: None,
             numerical_contract: NumericalContract::StrictF32,
             preparation_lifetime: PreparationLifetime::FrameLocal,
@@ -280,7 +304,7 @@ impl StageContract {
             output_domain: ImageDomain::FilmDensity,
             finite_support_halo: Some(finite_support_halo),
             finite_support_scratch_bytes: None,
-            frame_planes: 0,
+            persistent_plane: PersistentPlane::None,
             stochastic_identity: None,
             numerical_contract: NumericalContract::StrictF32,
             preparation_lifetime: PreparationLifetime::FrameLocal,
@@ -297,7 +321,7 @@ impl StageContract {
             output_domain: ImageDomain::FilmDensity,
             finite_support_halo: None,
             finite_support_scratch_bytes: None,
-            frame_planes: 0,
+            persistent_plane: PersistentPlane::None,
             stochastic_identity: Some(StochasticIdentity {
                 effect: name,
                 channel: 0,
@@ -320,7 +344,7 @@ impl StageContract {
             output_domain: ImageDomain::ScalarDiagnostics,
             finite_support_halo: None,
             finite_support_scratch_bytes: None,
-            frame_planes: 0,
+            persistent_plane: PersistentPlane::None,
             stochastic_identity: None,
             numerical_contract: NumericalContract::StrictF32,
             preparation_lifetime: PreparationLifetime::FrameLocal,
@@ -371,6 +395,7 @@ pub struct PlannedStage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceCertificate {
+    pub persistent_plane: PersistentPlane,
     pub budget: ResourceBudget,
     pub owner_bytes: BTreeMap<&'static str, u64>,
     pub total_predicted_bytes: u64,
@@ -913,10 +938,7 @@ fn resource_certificate(
     tile_count: usize,
 ) -> Result<ResourceCertificate, PlanError> {
     let pixels = request.geometry.pixels() as u64;
-    let canvas_bytes = checked_align(
-        pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?,
-        256,
-    )?;
+    let canvas_bytes = PersistentPlane::Rgb.certified_bytes(request.geometry)?;
     let decoded_input_bytes = pixels.checked_mul(24).ok_or(PlanError::AddressOverflow)?;
     let upload_bytes = checked_align(
         pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?,
@@ -1045,27 +1067,19 @@ fn resource_certificate(
             },
         );
     }
-    // Balanced rev1 ping-pongs exactly two full-resolution RGB canvases.
-    // Grain, pyramids and status do not allocate hidden additional canvases.
-    // Stages that need a persistent plane (DIR couplers, layered grain) declare
-    // it and are counted here under the same single owner.
-    let extra_planes = request
+    // The two RGB canvases are separate from the plane reused by spatial DIR
+    // and layered grain at different stages.
+    let persistent_plane = request
         .stages
         .iter()
-        .map(|stage| stage.frame_planes)
+        .map(|stage| stage.persistent_plane)
         .max()
-        .unwrap_or(0) as u64;
-    let canvases = if request.shared_input_canvas {
-        0u64
-    } else {
-        2u64
-    };
+        .unwrap_or_default();
+    let canvases = if request.shared_input_canvas { 0 } else { 2 };
+    let persistent_bytes = persistent_plane.certified_bytes(request.geometry)?;
     let device_bytes = canvas_bytes
-        .checked_mul(
-            canvases
-                .checked_add(extra_planes)
-                .ok_or(PlanError::AddressOverflow)?,
-        )
+        .checked_mul(canvases)
+        .and_then(|bytes| bytes.checked_add(persistent_bytes))
         .ok_or(PlanError::AddressOverflow)?;
     let schedule_metadata_bytes = checked_align(
         (tile_count as u64)
@@ -1146,6 +1160,7 @@ fn resource_certificate(
         tile_count,
     );
     Ok(ResourceCertificate {
+        persistent_plane,
         budget: request.budget,
         owner_bytes,
         total_predicted_bytes,
@@ -1269,7 +1284,7 @@ mod tests {
                     output_domain: ImageDomain::FilmDensity,
                     finite_support_halo: None,
                     finite_support_scratch_bytes: None,
-                    frame_planes: 0,
+                    persistent_plane: PersistentPlane::None,
                     stochastic_identity: None,
                     numerical_contract: NumericalContract::StrictF32,
                     preparation_lifetime: PreparationLifetime::FrameLocal,

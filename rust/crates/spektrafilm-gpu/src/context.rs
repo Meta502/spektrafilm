@@ -1697,7 +1697,7 @@ impl GpuContext {
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<Arc<BufferBacking>> {
-        self.allocate_backing_impl(size, usage, MemoryPreference::HostCoherent)
+        self.allocate_backing_impl(size, usage, MemoryPreference::HostCoherent, None)
     }
 
     /// Allocate frame intermediates in device-local memory when the adapter
@@ -1707,7 +1707,7 @@ impl GpuContext {
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<Arc<BufferBacking>> {
-        self.allocate_backing_impl(size, usage, MemoryPreference::DeviceOnly)
+        self.allocate_backing_impl(size, usage, MemoryPreference::DeviceOnly, None)
     }
 
     fn allocate_backing_impl(
@@ -1715,6 +1715,7 @@ impl GpuContext {
         size: u64,
         usage: vk::BufferUsageFlags,
         preference: MemoryPreference,
+        certified_bytes: Option<u64>,
     ) -> Result<Arc<BufferBacking>> {
         if size == 0 {
             return Err(Error::InvalidParameter(
@@ -1732,6 +1733,15 @@ impl GpuContext {
         }
         .map_err(|error| vk_error("buffer creation", error))?;
         let requirements = unsafe { self.device.get_buffer_memory_requirements(raw) };
+        if let Some(certified) = certified_bytes {
+            if requirements.size > certified {
+                unsafe { self.device.destroy_buffer(raw, None) };
+                return Err(Error::Unsupported(format!(
+                    "Vulkan buffer needs {} allocation bytes, certified for {certified}",
+                    requirements.size
+                )));
+            }
+        }
         // Serialize the budget check with the actual reservation/accounting.
         // Otherwise concurrent contexts can all observe the same remaining bytes.
         let _allocation_guard = match ALLOCATIONS.allocation_lock.lock() {
@@ -1858,7 +1868,7 @@ impl GpuContext {
         Ok(GpuBuffer::eager(
             size,
             usage,
-            self.allocate_backing_impl(size, usage, MemoryPreference::HostUpload)?,
+            self.allocate_backing_impl(size, usage, MemoryPreference::HostUpload, None)?,
         ))
     }
 
@@ -1873,7 +1883,7 @@ impl GpuContext {
         Ok(GpuBuffer::eager(
             size,
             usage,
-            self.allocate_backing_impl(size, usage, MemoryPreference::HostReadback)?,
+            self.allocate_backing_impl(size, usage, MemoryPreference::HostReadback, None)?,
         ))
     }
 
@@ -1888,6 +1898,23 @@ impl GpuContext {
             usage,
             self.allocate_deferred_backing(size, usage)?,
         ))
+    }
+
+    /// Reserve a certified buffer without committing device memory if the
+    /// driver requires more than the planner allowed for alignment.
+    pub(crate) fn bounded_device_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        certified_bytes: u64,
+    ) -> Result<GpuBuffer> {
+        let backing = self.allocate_backing_impl(
+            size,
+            usage,
+            MemoryPreference::DeviceOnly,
+            Some(certified_bytes),
+        )?;
+        Ok(GpuBuffer::eager(size, usage, backing))
     }
 
     /// Record, submit and synchronously finish a short Vulkan command buffer.
