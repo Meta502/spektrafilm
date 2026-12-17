@@ -7,7 +7,7 @@ mod layout;
 mod spatial;
 mod vulkan;
 
-pub(crate) use vulkan::simulate;
+pub(crate) use vulkan::simulate_decoded;
 pub(crate) use vulkan::simulate_f32;
 pub use vulkan::BalancedOutput;
 
@@ -17,8 +17,8 @@ use spektrafilm::params::RuntimePhotoParams;
 use spektrafilm::runtime::params_builder::digest_params;
 
 use super::{
-    DeviceFacts, ExecutionPlan, ExecutionPlanner, FrameGeometry, NumericalContract,
-    PipelineProfile, PlanError, PlanRequest, ResourceBudget, StageContract,
+    DeviceFacts, ExecutionPlan, ExecutionPlanner, FrameGeometry, FrameInputMemory,
+    NumericalContract, PipelineProfile, PlanError, PlanRequest, ResourceBudget, StageContract,
 };
 
 const MODEL_REVISION: u32 = 1;
@@ -78,6 +78,23 @@ impl BalancedRecipe {
         device: DeviceFacts,
         budget: ResourceBudget,
         seed: u64,
+    ) -> Result<ExecutionPlan> {
+        self.plan_for_input(
+            geometry,
+            device,
+            budget,
+            seed,
+            FrameInputMemory::UnspecifiedSource,
+        )
+    }
+
+    pub(crate) fn plan_for_input(
+        &self,
+        geometry: FrameGeometry,
+        device: DeviceFacts,
+        budget: ResourceBudget,
+        seed: u64,
+        input: FrameInputMemory,
     ) -> Result<ExecutionPlan> {
         let fitted = spatial::get(
             &self.parameters,
@@ -309,16 +326,19 @@ impl BalancedRecipe {
                 .expect("registered print glare");
             identity.seed = seed;
         }
-        ExecutionPlanner::plan(PlanRequest {
-            geometry,
-            profile: PipelineProfile::MobileBalanced,
-            model_revision: MODEL_REVISION,
-            recipe_sha256: self.sha256.clone(),
-            device,
-            budget,
-            shared_input_canvas: self.can_share_input_canvas(&stages),
-            stages,
-        })
+        ExecutionPlanner::plan_with_input(
+            PlanRequest {
+                geometry,
+                profile: PipelineProfile::MobileBalanced,
+                model_revision: MODEL_REVISION,
+                recipe_sha256: self.sha256.clone(),
+                device,
+                budget,
+                shared_input_canvas: self.can_share_input_canvas(&stages),
+                stages,
+            },
+            input,
+        )
         .map_err(|error| Error::Unsupported(plan_error_message(geometry, &error)))
     }
 
@@ -404,7 +424,7 @@ pub(super) fn split_camera_develop(
 fn plan_error_message(geometry: FrameGeometry, error: &PlanError) -> String {
     if let Some((budget, requested)) = budget_violation(error) {
         return format!(
-            "MobileBalanced geometry {}x{} needs {requested} bytes for this recipe but the accepted execution envelope is {budget} bytes ({} MiB); reduce Develop quality or select the Reference pipeline",
+            "MobileBalanced geometry {}x{} needs {requested} bytes for this recipe across input preparation and execution but the accepted envelope is {budget} bytes ({} MiB)",
             geometry.width(),
             geometry.height(),
             budget / (1024 * 1024)
@@ -1642,8 +1662,16 @@ mod tests {
             max_storage_buffer_range: u32::MAX as u64,
         };
         let plan = recipe
-            .plan(FrameGeometry::new(3072, 2304).unwrap(), device, 1)
-            .expect("default 3072 must fit the 256 MiB envelope");
+            .plan_for_input(
+                FrameGeometry::new(3072, 2304).unwrap(),
+                device,
+                ResourceBudget::native_working_set(WORKING_SET_BUDGET),
+                1,
+                FrameInputMemory::DirectF32 {
+                    bytes: 3072u64 * 2304 * 12,
+                },
+            )
+            .expect("direct f32 3072 must fit the 256 MiB envelope");
         assert!(plan.shared_input_canvas());
         assert!(
             plan.certificate().total_predicted_bytes <= 256 * 1024 * 1024,
@@ -1655,6 +1683,21 @@ mod tests {
             plan.certificate().owner_bytes["host_staging"],
             3072u64 * 2304 * 12
         );
+        assert!(
+            recipe
+                .plan(FrameGeometry::new(3072, 2304).unwrap(), device, 1)
+                .is_err(),
+            "unspecified source 3072 conservatively exceeds 256 MiB due to f64->f32 conversion"
+        );
+        let adaptive_plan = recipe
+            .plan_with_budget(
+                FrameGeometry::new(3072, 2304).unwrap(),
+                device,
+                ResourceBudget::native_working_set(512 * 1024 * 1024),
+                1,
+            )
+            .expect("adaptive 512 MiB admits unspecified-source 3072");
+        assert!(adaptive_plan.shared_input_canvas());
 
         let error = recipe
             .plan(FrameGeometry::new(8160, 6120).unwrap(), device, 1)
@@ -1662,7 +1705,7 @@ mod tests {
         let message = format!("{error:?}");
         assert!(message.contains("8160x6120"), "{message}");
         assert!(message.contains("256 MiB"), "{message}");
-        assert!(message.contains("Reference pipeline"), "{message}");
+        assert!(message.contains("accepted envelope"), "{message}");
         assert!(message.contains("needs"), "{message}");
     }
 

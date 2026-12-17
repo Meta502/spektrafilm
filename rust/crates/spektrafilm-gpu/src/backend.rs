@@ -323,7 +323,7 @@ fn run_bounded_balanced(
     params: RuntimePhotoParams,
     seed: u64,
 ) -> Result<crate::execution::BalancedOutput> {
-    run_bounded_balanced_with_timeout(context, image, params, seed, BALANCED_WAIT_TIMEOUT)
+    run_bounded_balanced_with_timeout(context, image, params, seed, 0, BALANCED_WAIT_TIMEOUT)
 }
 
 /// Balanced entry point for a decoded image already converted to f32. The
@@ -429,6 +429,24 @@ pub fn plan_mobile_balanced_geometry(
     height: usize,
     options: &GpuOptions,
 ) -> std::result::Result<BalancedGeometryPlan, BalancedGeometryAdmissionError> {
+    plan_mobile_balanced_geometry_with_input(
+        params,
+        width,
+        height,
+        crate::execution::FrameInputMemory::UnspecifiedSource,
+        options,
+    )
+}
+
+/// Plan one exact MobileBalanced geometry bound to explicit source-input
+/// memory facts without rendering it.
+pub fn plan_mobile_balanced_geometry_with_input(
+    params: &RuntimePhotoParams,
+    width: usize,
+    height: usize,
+    input: crate::execution::FrameInputMemory,
+    options: &GpuOptions,
+) -> std::result::Result<BalancedGeometryPlan, BalancedGeometryAdmissionError> {
     if options.backend == Backend::Cpu || options.fallback_to_cpu {
         return Err(BalancedGeometryAdmissionError::Unavailable(
             "MobileBalanced requires a strict non-fallback GPU request".to_string(),
@@ -446,7 +464,7 @@ pub fn plan_mobile_balanced_geometry(
         ))
     })?;
     let plan = recipe
-        .plan_with_budget(geometry, facts, budget, 0)
+        .plan_for_input(geometry, facts, budget, 0, input)
         .map_err(|error| BalancedGeometryAdmissionError::Rejected(error.to_string()))?;
     Ok(BalancedGeometryPlan {
         width: geometry.width(),
@@ -501,12 +519,19 @@ fn run_bounded_balanced_with_timeout(
     image: RgbImage,
     params: RuntimePhotoParams,
     seed: u64,
+    preparation_peak_bytes: u64,
     wait: Duration,
 ) -> Result<crate::execution::BalancedOutput> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let worker_context = context.clone();
     std::thread::spawn(move || {
-        let output = crate::execution::simulate_balanced(worker_context, image, &params, seed);
+        let output = crate::execution::simulate_balanced_decoded(
+            worker_context,
+            image,
+            &params,
+            seed,
+            preparation_peak_bytes,
+        );
         let _ = sender.send(output);
     });
     match receiver.recv_timeout(wait) {
@@ -543,6 +568,33 @@ pub fn simulate_mobile_balanced_gpu_owned(
     }
     let context = balanced_context(options)?;
     let output = run_bounded_balanced(context.clone(), image, params.clone(), seed)?;
+    context.flush_pipeline_cache();
+    Ok(output)
+}
+
+/// Develop an f64 RGB frame with a known peak of host allocations during
+/// its source preparation. The preparation peak excludes external decoder memory.
+pub fn simulate_mobile_balanced_gpu_owned_decoded(
+    image: RgbImage,
+    params: &RuntimePhotoParams,
+    seed: u64,
+    preparation_peak_bytes: u64,
+    options: &GpuOptions,
+) -> Result<crate::execution::BalancedOutput> {
+    if options.backend == Backend::Cpu || options.fallback_to_cpu {
+        return Err(Error::Unsupported(
+            "MobileBalanced requires a strict non-fallback GPU request".to_string(),
+        ));
+    }
+    let context = balanced_context(options)?;
+    let output = run_bounded_balanced_with_timeout(
+        context.clone(),
+        image,
+        params.clone(),
+        seed,
+        preparation_peak_bytes,
+        BALANCED_WAIT_TIMEOUT,
+    )?;
     context.flush_pipeline_cache();
     Ok(output)
 }
@@ -681,6 +733,7 @@ mod tests {
             image.clone(),
             parameters.clone(),
             0,
+            0,
             Duration::ZERO,
         )
         .expect_err("a zero-time wait must time out before accepting output");
@@ -697,10 +750,64 @@ mod tests {
             image,
             parameters,
             0,
+            0,
             BALANCED_WAIT_TIMEOUT,
         )
         .expect("explicit retry develops from the original negative");
         assert_eq!((retry.width, retry.height), (4, 3));
         assert_eq!(retry.rgb8.len(), 4 * 3 * 3);
+    }
+
+    #[test]
+    fn exact_geometry_admission_binds_to_source_facts_and_rejects_excessive_preparation() {
+        let options = GpuOptions {
+            backend: Backend::Gpu,
+            fallback_to_cpu: false,
+            ..GpuOptions::default()
+        };
+        let Ok(_context) = balanced_context(&options) else {
+            return;
+        };
+        let parameters = crate::execution::balanced::vertical_fixture();
+        let unspecified =
+            plan_mobile_balanced_geometry(&parameters, 2048, 1536, &options).expect("2048");
+        let direct = plan_mobile_balanced_geometry_with_input(
+            &parameters,
+            2048,
+            1536,
+            crate::execution::FrameInputMemory::DirectF32 {
+                bytes: 2048 * 1536 * 12,
+            },
+            &options,
+        )
+        .expect("direct f32 2048");
+        assert_ne!(unspecified.plan_id, direct.plan_id);
+        let decoded_same = plan_mobile_balanced_geometry_with_input(
+            &parameters,
+            2048,
+            1536,
+            crate::execution::FrameInputMemory::DecodedF64 {
+                bytes: 2048 * 1536 * 24,
+                preparation_peak_bytes: 128 * 1024 * 1024,
+            },
+            &options,
+        )
+        .expect("decoded 2048 with bounded preparation");
+        assert_ne!(decoded_same.plan_id, unspecified.plan_id);
+        let rejected = plan_mobile_balanced_geometry_with_input(
+            &parameters,
+            2048,
+            1536,
+            crate::execution::FrameInputMemory::DecodedF64 {
+                bytes: 2048 * 1536 * 24,
+                preparation_peak_bytes: 2 * 1024 * 1024 * 1024,
+            },
+            &options,
+        )
+        .expect_err("excessive source preparation must reject before submission");
+        assert!(matches!(
+            rejected,
+            BalancedGeometryAdmissionError::Rejected(_)
+        ));
     }
 }

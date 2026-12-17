@@ -2,7 +2,7 @@ pub mod balanced;
 mod shell;
 mod stochastic;
 
-pub(crate) use balanced::simulate as simulate_balanced;
+pub(crate) use balanced::simulate_decoded as simulate_balanced_decoded;
 pub(crate) use balanced::simulate_f32 as simulate_balanced_f32;
 pub use balanced::BalancedOutput;
 
@@ -369,11 +369,35 @@ pub struct PlannedStage {
     pub tiles: Vec<Tile>,
 }
 
+/// Host inputs live before full-frame execution allocations are reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameInputMemory {
+    /// No source-specific facts are available. Assume one cropped f64 RGB input.
+    UnspecifiedSource,
+    /// The caller already owns an f32 RGB vector (including spare capacity).
+    DirectF32 { bytes: u64 },
+    /// The f64 RGB vector survives until a distinct f32 vector is filled.
+    DecodedF64 {
+        bytes: u64,
+        preparation_peak_bytes: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourcePhases {
+    pub source_preparation_bytes: u64,
+    pub conversion_bytes: u64,
+    pub upload_bytes: u64,
+    pub execution_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceCertificate {
     pub budget: ResourceBudget,
     pub owner_bytes: BTreeMap<&'static str, u64>,
     pub total_predicted_bytes: u64,
+    pub input: FrameInputMemory,
+    pub phases: ResourcePhases,
     pub unmeasured_exclusions: [&'static str; 4],
     pub plan_id: String,
 }
@@ -443,6 +467,13 @@ pub struct ExecutionPlanner;
 
 impl ExecutionPlanner {
     pub fn plan(request: PlanRequest) -> Result<ExecutionPlan, PlanError> {
+        Self::plan_with_input(request, FrameInputMemory::UnspecifiedSource)
+    }
+
+    pub fn plan_with_input(
+        request: PlanRequest,
+        input: FrameInputMemory,
+    ) -> Result<ExecutionPlan, PlanError> {
         if request.model_revision != 1 {
             return Err(PlanError::UnsupportedModelRevision(request.model_revision));
         }
@@ -471,12 +502,12 @@ impl ExecutionPlanner {
             append_plan_error(&mut violations, PlanError::PlanTooLarge);
         }
         if !violations.is_empty() {
-            if let Err(error) = resource_certificate(&request, tile_count) {
+            if let Err(error) = resource_certificate(&request, tile_count, input) {
                 append_plan_error(&mut violations, error);
             }
             return Err(accumulated_errors(violations));
         }
-        let certificate = resource_certificate(&request, tile_count)?;
+        let certificate = resource_certificate(&request, tile_count, input)?;
         let tiles = generate_tiles(request.geometry);
         let stages = request
             .stages
@@ -911,13 +942,27 @@ fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<(u64, u64)
 fn resource_certificate(
     request: &PlanRequest,
     tile_count: usize,
+    input: FrameInputMemory,
 ) -> Result<ResourceCertificate, PlanError> {
     let pixels = request.geometry.pixels() as u64;
     let canvas_bytes = checked_align(
         pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?,
         256,
     )?;
-    let decoded_input_bytes = pixels.checked_mul(24).ok_or(PlanError::AddressOverflow)?;
+    let rgb_f32_bytes = pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?;
+    let rgb_f64_bytes = pixels.checked_mul(24).ok_or(PlanError::AddressOverflow)?;
+    let (decoded_input_bytes, f64_bytes, source_preparation_bytes) = match input {
+        FrameInputMemory::UnspecifiedSource => (rgb_f32_bytes, rgb_f64_bytes, 0),
+        FrameInputMemory::DirectF32 { bytes } => (bytes.max(rgb_f32_bytes), 0, 0),
+        FrameInputMemory::DecodedF64 {
+            bytes,
+            preparation_peak_bytes,
+        } => (
+            rgb_f32_bytes,
+            bytes.max(rgb_f64_bytes),
+            preparation_peak_bytes,
+        ),
+    };
     let upload_bytes = checked_align(
         pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?,
         256,
@@ -1112,13 +1157,39 @@ fn resource_certificate(
         .filter(|(owner, _)| **owner != "decoded_input")
         .try_fold(0u64, |total, (_, bytes)| total.checked_add(*bytes))
         .ok_or(PlanError::AddressOverflow)?;
-    // The decoded host image is released after the upload and is never
-    // concurrent with the GPU execution set. The peak is the larger of the
-    // ingestion step (decoded + upload) and the execution step.
-    let ingestion_peak_bytes = decoded_input_bytes
-        .checked_add(upload_bytes)
-        .ok_or(PlanError::AddressOverflow)?;
-    let total_predicted_bytes = execution_peak_bytes.max(ingestion_peak_bytes);
+    // Recipe/cache and runtime allowances may already be resident on a warm
+    // request. Charge them across lifetimes, independent of cache warmth.
+    let resident_bytes = owner_bytes["prepared_recipe"]
+        + owner_bytes["runtime_native_reserve"]
+        + owner_bytes["schedule_metadata"];
+    let including_resident = |bytes: u64| {
+        bytes
+            .checked_add(resident_bytes)
+            .ok_or(PlanError::AddressOverflow)
+    };
+    let phases = ResourcePhases {
+        source_preparation_bytes: including_resident(source_preparation_bytes)?,
+        conversion_bytes: if f64_bytes == 0 {
+            0
+        } else {
+            including_resident(
+                f64_bytes
+                    .checked_add(decoded_input_bytes)
+                    .ok_or(PlanError::AddressOverflow)?,
+            )?
+        },
+        upload_bytes: including_resident(
+            decoded_input_bytes
+                .checked_add(upload_bytes)
+                .ok_or(PlanError::AddressOverflow)?,
+        )?,
+        execution_bytes: execution_peak_bytes,
+    };
+    let total_predicted_bytes = phases
+        .execution_bytes
+        .max(phases.source_preparation_bytes)
+        .max(phases.conversion_bytes)
+        .max(phases.upload_bytes);
     if total_predicted_bytes > request.budget.native_working_set_bytes {
         append_plan_error(
             &mut violations,
@@ -1132,7 +1203,7 @@ fn resource_certificate(
         return Err(accumulated_errors(violations));
     }
     let identity_payload = format!(
-        "{:?}:{}:{}:{}x{}:{:?}:{}:{}:{:?}:{:?}:{}",
+        "{:?}:{}:{}:{}x{}:{:?}:{}:{}:{:?}:{:?}:{}:{input:?}",
         request.profile,
         request.model_revision,
         request.recipe_sha256,
@@ -1149,6 +1220,8 @@ fn resource_certificate(
         budget: request.budget,
         owner_bytes,
         total_predicted_bytes,
+        input,
+        phases,
         unmeasured_exclusions: [
             "third-party decoder and JPEG encoder buffers outside declared bounded staging",
             "shader compiler, pipeline and descriptor allocations outside Vulkan buffer telemetry",
@@ -1222,12 +1295,53 @@ mod tests {
         let owners = &plan.certificate.owner_bytes;
         let decoded = owners["decoded_input"];
         let execution: u64 = owners.values().sum::<u64>() - decoded;
-        let ingestion = decoded + owners["host_staging"];
+        let phases = plan.certificate().phases;
         assert_eq!(
             plan.certificate.total_predicted_bytes,
-            execution.max(ingestion)
+            execution
+                .max(phases.upload_bytes)
+                .max(phases.conversion_bytes)
         );
         assert!(plan.certificate.total_predicted_bytes <= 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn source_preparation_and_f64_conversion_are_budgeted_independently() {
+        let mut request = request(3072, 2304, vec![StageContract::pointwise("output")]);
+        request.shared_input_canvas = true;
+        request.device.max_storage_buffer_range = u32::MAX as u64;
+        request.budget = ResourceBudget::native_working_set(256 * 1024 * 1024);
+        let direct = FrameInputMemory::DirectF32 {
+            bytes: 81 * 1024 * 1024,
+        };
+        let decoded = FrameInputMemory::DecodedF64 {
+            bytes: 162 * 1024 * 1024,
+            preparation_peak_bytes: 0,
+        };
+        let fixed = ExecutionPlanner::plan_with_input(request.clone(), direct).unwrap();
+        assert_eq!(fixed.certificate().phases.conversion_bytes, 0);
+        assert!(matches!(
+            ExecutionPlanner::plan_with_input(request.clone(), decoded),
+            Err(PlanError::BudgetExceeded { .. })
+        ));
+        request.budget = ResourceBudget::native_working_set(512 * 1024 * 1024);
+        let larger = ExecutionPlanner::plan_with_input(request.clone(), decoded).unwrap();
+        assert_eq!(
+            larger.certificate().phases.conversion_bytes - fixed.certificate().phases.upload_bytes,
+            81 * 1024 * 1024
+        );
+        assert_eq!(
+            larger.certificate().phases.execution_bytes,
+            fixed.certificate().phases.execution_bytes
+        );
+        let large_source = FrameInputMemory::DecodedF64 {
+            bytes: 162 * 1024 * 1024,
+            preparation_peak_bytes: 500 * 1024 * 1024,
+        };
+        assert!(matches!(
+            ExecutionPlanner::plan_with_input(request, large_source),
+            Err(PlanError::BudgetExceeded { .. })
+        ));
     }
 
     #[test]
@@ -1238,7 +1352,7 @@ mod tests {
         let plan = ExecutionPlanner::plan(request).unwrap();
         let pixels = 2048u64 * 1536;
         let owners = &plan.certificate.owner_bytes;
-        assert_eq!(owners["decoded_input"], pixels * 3 * 8);
+        assert_eq!(owners["decoded_input"], pixels * 3 * 4);
         assert_eq!(owners["host_staging"], pixels * 3 * 4);
         assert_eq!(
             owners["host_conversion_scratch"],
@@ -1480,10 +1594,12 @@ mod tests {
         let owners = &plan.certificate.owner_bytes;
         let decoded = owners["decoded_input"];
         let execution: u64 = owners.values().sum::<u64>() - decoded;
-        let ingestion = decoded + owners["host_staging"];
+        let phases = plan.certificate().phases;
         assert_eq!(
             plan.certificate.total_predicted_bytes,
-            execution.max(ingestion)
+            execution
+                .max(phases.upload_bytes)
+                .max(phases.conversion_bytes)
         );
     }
 

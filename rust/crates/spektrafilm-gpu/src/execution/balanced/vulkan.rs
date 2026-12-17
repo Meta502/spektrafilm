@@ -625,22 +625,72 @@ struct DiffusionScratchLevel {
     destination: Arc<GpuBuffer>,
 }
 
+#[cfg(test)]
 pub(crate) fn simulate(
     context: Arc<GpuContext>,
     image: RgbImage,
     parameters: &spektrafilm::RuntimePhotoParams,
     seed: u64,
 ) -> Result<BalancedOutput> {
-    let width = image.width;
-    let height = image.height;
-    let data = image.data.iter().map(|value| *value as f32).collect();
-    drop(image);
-    simulate_f32(context, width, height, data, parameters, seed)
+    simulate_decoded(context, image, parameters, seed, 0)
 }
 
-/// Balanced entry point for a caller that has already converted the decoded
-/// image to f32 and released the f64 buffer. The upload never retains the host
-/// image, so this is the production mobile path for a shared input canvas.
+pub(crate) fn simulate_decoded(
+    context: Arc<GpuContext>,
+    image: RgbImage,
+    parameters: &spektrafilm::RuntimePhotoParams,
+    seed: u64,
+    preparation_peak_bytes: u64,
+) -> Result<BalancedOutput> {
+    let budget = super::adaptive_budget(&context);
+    simulate_decoded_with_budget(
+        context,
+        image,
+        parameters,
+        seed,
+        preparation_peak_bytes,
+        budget,
+    )
+}
+
+fn simulate_decoded_with_budget(
+    context: Arc<GpuContext>,
+    image: RgbImage,
+    parameters: &spektrafilm::RuntimePhotoParams,
+    seed: u64,
+    preparation_peak_bytes: u64,
+    budget: crate::execution::ResourceBudget,
+) -> Result<BalancedOutput> {
+    let recipe = BalancedRecipe::new(parameters)?;
+    let geometry = input_geometry(image.width, image.height, image.data.len())?;
+    let f64_bytes = (image.data.capacity() * std::mem::size_of::<f64>()) as u64;
+    let facts = DeviceFacts::from_context(&context);
+    let plan = recipe.plan_for_input(
+        geometry,
+        facts,
+        budget,
+        seed,
+        crate::execution::FrameInputMemory::DecodedF64 {
+            bytes: f64_bytes,
+            preparation_peak_bytes,
+        },
+    )?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(image.data.len()).map_err(|error| {
+        Error::Internal(format!(
+            "MobileBalanced f32 input allocation failed: {error}"
+        ))
+    })?;
+    data.extend(image.data.iter().map(|value| *value as f32));
+    let conversion_payload_bytes =
+        f64_bytes + (data.capacity() * std::mem::size_of::<f32>()) as u64;
+    drop(image);
+    let mut output = execute_input(context, recipe, data, &plan, seed)?;
+    output.report.conversion_payload_bytes = conversion_payload_bytes;
+    Ok(output)
+}
+
+/// Entry point for a caller already holding interleaved f32 RGB.
 pub(crate) fn simulate_f32(
     context: Arc<GpuContext>,
     width: usize,
@@ -649,14 +699,55 @@ pub(crate) fn simulate_f32(
     parameters: &spektrafilm::RuntimePhotoParams,
     seed: u64,
 ) -> Result<BalancedOutput> {
+    let budget = super::adaptive_budget(&context);
+    simulate_f32_with_budget(context, width, height, image, parameters, seed, budget)
+}
+
+fn simulate_f32_with_budget(
+    context: Arc<GpuContext>,
+    width: usize,
+    height: usize,
+    image: Vec<f32>,
+    parameters: &spektrafilm::RuntimePhotoParams,
+    seed: u64,
+    budget: crate::execution::ResourceBudget,
+) -> Result<BalancedOutput> {
     let recipe = BalancedRecipe::new(parameters)?;
+    let geometry = input_geometry(width, height, image.len())?;
+    let facts = DeviceFacts::from_context(&context);
+    let plan = recipe.plan_for_input(
+        geometry,
+        facts,
+        budget,
+        seed,
+        crate::execution::FrameInputMemory::DirectF32 {
+            bytes: (image.capacity() * std::mem::size_of::<f32>()) as u64,
+        },
+    )?;
+    execute_input(context, recipe, image, &plan, seed)
+}
+
+fn input_geometry(width: usize, height: usize, samples: usize) -> Result<FrameGeometry> {
     let geometry =
         FrameGeometry::new(width, height).map_err(|error| unsupported_geometry(&error))?;
-    let facts = DeviceFacts::from_context(&context);
-    let budget = super::adaptive_budget(&context);
-    let plan = recipe.plan_with_budget(geometry, facts, budget, seed)?;
-    let adapter = VulkanAdapter::new_f32(context, recipe, image, &plan, seed)?;
-    let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan)
+    if geometry.pixels().checked_mul(3) != Some(samples) {
+        return Err(Error::InvalidParameter(
+            "MobileBalanced RGB input length does not match geometry".to_string(),
+        ));
+    }
+    Ok(geometry)
+}
+
+fn execute_input(
+    context: Arc<GpuContext>,
+    recipe: BalancedRecipe,
+    image: Vec<f32>,
+    plan: &ExecutionPlan,
+    seed: u64,
+) -> Result<BalancedOutput> {
+    let geometry = plan.geometry();
+    let adapter = VulkanAdapter::new_f32(context, recipe, image, plan, seed)?;
+    let mut shell = crate::execution::ExecutionShell::bind(adapter, plan)
         .map_err(|error| Error::Unsupported(format!("MobileBalanced binding failed: {error:?}")))?;
     shell.prepare_stages().map_err(|error| {
         Error::Internal(format!("MobileBalanced preparation failed: {error:?}"))
@@ -3087,7 +3178,7 @@ impl ExecutionAdapter for VulkanAdapter {
             )));
         }
         let actual = match owner {
-            "decoded_input" => (self.image.len() * std::mem::size_of::<f32>()) as u64,
+            "decoded_input" => (self.image.capacity() * std::mem::size_of::<f32>()) as u64,
             "prepared_recipe" => self.reserve_prepared()?,
             "frame_local_device" => self.reserve_frame_device()?,
             "host_conversion_scratch" => HOST_CONVERSION_SCRATCH_BYTES,
@@ -4746,7 +4837,12 @@ mod tests {
         )
         .unwrap();
         let first = simulate(context.clone(), input.clone(), &parameters, 0).unwrap();
-        let second = simulate(context, input, &parameters, 0).unwrap();
+        let direct = input.data.iter().map(|value| *value as f32).collect();
+        let second = simulate_f32(context, 19, 13, direct, &parameters, 0).unwrap();
+        assert_eq!(
+            second.report.resources.predicted_bytes["decoded_input"],
+            19 * 13 * 12
+        );
         assert_eq!(first.rgb8, second.rgb8);
         assert_eq!((first.width, first.height), (19, 13));
         assert_eq!(first.report.executed_stages, 5);
@@ -7896,5 +7992,165 @@ mod tests {
                 "{label}: fused vs unfused max code-value diff {max_diff} > 1"
             );
         }
+    }
+
+    #[test]
+    fn fixed_256_mib_and_adaptive_verdicts_and_pixels_are_consistent() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let fixed_budget =
+            crate::execution::ResourceBudget::native_working_set(super::super::WORKING_SET_BUDGET);
+        let adaptive = super::super::adaptive_budget(&context);
+
+        for (label, params, expected_shared) in [
+            ("pointwise", super::super::vertical_fixture(), true),
+            ("spatial", super::super::spatial_envelope_fixture(), false),
+        ] {
+            let input = RgbImage::filled(128, 96, [0.184; 3]);
+            let direct_vec: Vec<f32> = input.data.iter().map(|v| *v as f32).collect();
+            let direct = simulate_f32_with_budget(
+                context.clone(),
+                128,
+                96,
+                direct_vec,
+                &params,
+                3,
+                fixed_budget,
+            )
+            .unwrap_or_else(|e| panic!("{label} direct f32: {e}"));
+            let decoded_fixed = simulate_decoded_with_budget(
+                context.clone(),
+                input.clone(),
+                &params,
+                3,
+                0,
+                fixed_budget,
+            )
+            .unwrap_or_else(|e| panic!("{label} decoded fixed: {e}"));
+            let decoded_adaptive =
+                simulate_decoded_with_budget(context.clone(), input, &params, 3, 0, adaptive)
+                    .unwrap_or_else(|e| panic!("{label} decoded adaptive: {e}"));
+
+            assert_eq!(
+                direct.rgb8, decoded_fixed.rgb8,
+                "{label}: fixed f32 vs f64 pixels"
+            );
+            assert_eq!(
+                decoded_fixed.rgb8, decoded_adaptive.rgb8,
+                "{label}: fixed vs adaptive pixels"
+            );
+            assert_eq!(
+                direct.report.shared_input_canvas, expected_shared,
+                "{label}"
+            );
+            assert_eq!(direct.report.conversion_payload_bytes, 0, "{label}");
+            assert_eq!(
+                decoded_fixed.report.conversion_payload_bytes,
+                (128 * 96 * 3 * (8 + 4)) as u64,
+                "{label}"
+            );
+            for report in [
+                &direct.report,
+                &decoded_fixed.report,
+                &decoded_adaptive.report,
+            ] {
+                assert!(
+                    report.upload_reserved_bytes <= report.predicted_phases.upload_bytes,
+                    "{label}: upload {} > {}",
+                    report.upload_reserved_bytes,
+                    report.predicted_phases.upload_bytes
+                );
+                assert!(
+                    report.execution_reserved_bytes <= report.predicted_phases.execution_bytes,
+                    "{label}: execution {} > {}",
+                    report.execution_reserved_bytes,
+                    report.predicted_phases.execution_bytes
+                );
+                assert!(
+                    report.resources.actual_bytes["final_readback"]
+                        >= (128 * 96 * 4 + 16 + 128 * 96 * 3) as u64,
+                    "{label}: final_readback must cover packed output, status and host RGB8"
+                );
+            }
+        }
+
+        // At 3072x2304 pointwise, DirectF32 fits 256 MiB while DecodedF64 exceeds
+        // 256 MiB and is rejected before any GPU buffer allocation, yet succeeds
+        // under adaptive admission with identical pixels.
+        let pointwise = super::super::vertical_fixture();
+        let f32_3072 = vec![0.184f32; 3072 * 2304 * 3];
+        let direct_3072 = simulate_f32_with_budget(
+            context.clone(),
+            3072,
+            2304,
+            f32_3072,
+            &pointwise,
+            5,
+            fixed_budget,
+        )
+        .expect("direct f32 3072 fits 256 MiB");
+        assert!(direct_3072.report.shared_input_canvas);
+        assert_eq!(
+            direct_3072.report.resources.actual_bytes["frame_local_device"],
+            0
+        );
+
+        let before_live = GpuContext::allocation_stats().live_bytes;
+        let f64_3072 = RgbImage::filled(3072, 2304, [0.184; 3]);
+        let rejected = simulate_decoded_with_budget(
+            context.clone(),
+            f64_3072.clone(),
+            &pointwise,
+            5,
+            0,
+            fixed_budget,
+        )
+        .expect_err("decoded f64 3072 must reject under fixed 256 MiB");
+        assert!(rejected.to_string().contains("256 MiB"), "{rejected}");
+        assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
+
+        if adaptive.native_working_set_bytes >= 300 * 1024 * 1024 {
+            let adaptive_3072 =
+                simulate_decoded_with_budget(context, f64_3072, &pointwise, 5, 0, adaptive)
+                    .expect("decoded f64 3072 fits adaptive budget");
+            assert_eq!(adaptive_3072.rgb8, direct_3072.rgb8);
+        }
+    }
+
+    #[test]
+    fn device_limit_and_budget_rejections_precede_unsafe_submission() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let params = super::super::vertical_fixture();
+        let before = GpuContext::allocation_stats().live_bytes;
+        let err = simulate_decoded(
+            context.clone(),
+            RgbImage::filled(32, 24, [0.184; 3]),
+            &params,
+            0,
+            4 * 1024 * 1024 * 1024,
+        )
+        .expect_err("excessive preparation peak must reject before GPU allocation");
+        assert!(err.to_string().contains("accepted envelope"), "{err}");
+        assert_eq!(GpuContext::allocation_stats().live_bytes, before);
+
+        let recipe = super::super::BalancedRecipe::new(&params).unwrap();
+        let mut facts = DeviceFacts::from_context(&context);
+        facts.max_storage_buffer_range = 1024;
+        let err = recipe
+            .plan_for_input(
+                super::FrameGeometry::new(128, 96).unwrap(),
+                facts,
+                super::super::adaptive_budget(&context),
+                0,
+                crate::execution::FrameInputMemory::DirectF32 {
+                    bytes: 128 * 96 * 12,
+                },
+            )
+            .expect_err("undersized maxStorageBufferRange must reject before submission");
+        assert!(err.to_string().contains("maxStorageBufferRange"), "{err}");
+        assert_eq!(GpuContext::allocation_stats().live_bytes, before);
     }
 }

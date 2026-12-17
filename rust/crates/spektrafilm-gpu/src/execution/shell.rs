@@ -66,6 +66,11 @@ pub struct ExecutionReport {
     /// allocated. The gate uses this to distinguish a shared plan from a
     /// genuinely missing canvas.
     pub shared_input_canvas: bool,
+    pub budget_bytes: u64,
+    pub predicted_phases: super::ResourcePhases,
+    pub conversion_payload_bytes: u64,
+    pub upload_reserved_bytes: u64,
+    pub execution_reserved_bytes: u64,
 }
 
 pub trait ExecutionAdapter {
@@ -152,6 +157,21 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
                 }
             }
             if let Some(actual) = deferred_decoded_input {
+                let upload = actual.saturating_add(
+                    resources
+                        .actual_bytes
+                        .get("host_staging")
+                        .copied()
+                        .unwrap_or(0),
+                );
+                let predicted = self.plan.certificate.phases.upload_bytes;
+                if upload > predicted {
+                    return Err(ShellError::ResourcePredictionExceeded {
+                        owner: "upload_phase",
+                        predicted,
+                        actual: upload,
+                    });
+                }
                 resources.actual_bytes.insert("decoded_input", actual);
             }
             if self
@@ -240,7 +260,28 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
     }
 
     fn report(&self, resources: ResourceReservation, executed_stages: usize) -> ExecutionReport {
+        let upload_reserved_bytes = resources
+            .actual_bytes
+            .get("decoded_input")
+            .copied()
+            .unwrap_or(0)
+            + resources
+                .actual_bytes
+                .get("host_staging")
+                .copied()
+                .unwrap_or(0);
+        let execution_reserved_bytes = resources
+            .actual_bytes
+            .iter()
+            .filter(|(owner, _)| **owner != "decoded_input")
+            .map(|(_, bytes)| bytes)
+            .sum();
         ExecutionReport {
+            budget_bytes: self.plan.certificate.budget.native_working_set_bytes,
+            predicted_phases: self.plan.certificate.phases,
+            conversion_payload_bytes: 0,
+            upload_reserved_bytes,
+            execution_reserved_bytes,
             plan_id: self.plan.certificate.plan_id.clone(),
             resources,
             prepared_stages: self.plan.stages.len(),
