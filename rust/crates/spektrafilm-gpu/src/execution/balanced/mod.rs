@@ -18,7 +18,7 @@ use spektrafilm::runtime::params_builder::digest_params;
 
 use super::{
     DeviceFacts, ExecutionPlan, ExecutionPlanner, FrameGeometry, NumericalContract,
-    PipelineProfile, PlanError, PlanRequest, ResourceBudget, StageContract,
+    PersistentPlane, PipelineProfile, PlanError, PlanRequest, ResourceBudget, StageContract,
 };
 
 const MODEL_REVISION: u32 = 1;
@@ -175,7 +175,7 @@ impl BalancedRecipe {
                     gaussian.output_domain = crate::execution::ImageDomain::FilmDensity;
                     gaussian.finite_support_scratch_bytes = Some(0);
                     gaussian.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
-                    gaussian.frame_planes = 1;
+                    gaussian.persistent_plane = PersistentPlane::Rgb;
                     stages.push(gaussian);
                     if dir.has_tail() {
                         let mut tail = StageContract::finite_support("dir_tail", dir.tail_halo()?);
@@ -183,7 +183,7 @@ impl BalancedRecipe {
                         tail.output_domain = crate::execution::ImageDomain::FilmDensity;
                         tail.finite_support_scratch_bytes = Some(0);
                         tail.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
-                        tail.frame_planes = 1;
+                        tail.persistent_plane = PersistentPlane::Rgb;
                         stages.push(tail);
                     }
                 }
@@ -191,7 +191,9 @@ impl BalancedRecipe {
                 final_stage.input_domain = crate::execution::ImageDomain::FilmDensity;
                 final_stage.output_domain = crate::execution::ImageDomain::FilmDensity;
                 final_stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
-                final_stage.frame_planes = u8::from(dir.has_diffusion());
+                if dir.has_diffusion() {
+                    final_stage.persistent_plane = PersistentPlane::Rgb;
+                }
                 stages.push(final_stage);
             }
         } else {
@@ -202,7 +204,7 @@ impl BalancedRecipe {
             if self.parameters.film_render.grain.sublayers_active {
                 // Layered grain keeps one persistent full-frame plane (A) and
                 // reuses the stage destination canvas as filter scratch.
-                grain.frame_planes = 1;
+                grain.persistent_plane = PersistentPlane::Scalar;
             }
             stages.push(grain);
             if let Some(spec) = &grain_blur {
@@ -1330,12 +1332,12 @@ mod tests {
                 .find(|stage| stage.contract.name == name)
                 .unwrap()
                 .contract
-                .frame_planes
+                .persistent_plane
         };
-        assert_eq!(planes("dir_correction"), 0);
-        assert_eq!(planes("dir_gaussian"), 1);
-        assert_eq!(planes("dir_tail"), 1);
-        assert_eq!(planes("develop_final"), 1);
+        assert_eq!(planes("dir_correction"), PersistentPlane::None);
+        assert_eq!(planes("dir_gaussian"), PersistentPlane::Rgb);
+        assert_eq!(planes("dir_tail"), PersistentPlane::Rgb);
+        assert_eq!(planes("develop_final"), PersistentPlane::Rgb);
         let pointwise = BalancedRecipe::new(&dir_fixture(false, false)).unwrap();
         let pointwise = pointwise
             .plan(
@@ -1356,8 +1358,8 @@ mod tests {
             .find(|stage| stage.contract.name == "develop_final")
             .unwrap()
             .contract
-            .frame_planes;
-        assert_eq!(final_planes, 0);
+            .persistent_plane;
+        assert_eq!(final_planes, PersistentPlane::None);
     }
 
     #[test]
@@ -1417,14 +1419,14 @@ mod tests {
                 .find(|stage| stage.contract.name == "grain")
                 .unwrap()
                 .contract
-                .frame_planes
+                .persistent_plane
         };
 
         // The layered model always keeps one persistent plane and blurs for any
         // positive grain blur.
         let mut layered = layered_grain_fixture();
         layered.film_render.grain.blur = 0.1;
-        assert_eq!(grain_planes(&layered), 1);
+        assert_eq!(grain_planes(&layered), PersistentPlane::Scalar);
         assert!(plan(&layered)
             .stages()
             .iter()
@@ -1432,7 +1434,7 @@ mod tests {
 
         // An exact zero blur is the model's own no-op.
         let layered_zero = layered_grain_fixture();
-        assert_eq!(grain_planes(&layered_zero), 1);
+        assert_eq!(grain_planes(&layered_zero), PersistentPlane::Scalar);
         assert!(!plan(&layered_zero)
             .stages()
             .iter()
@@ -1444,7 +1446,7 @@ mod tests {
         single.film_render.grain.active = true;
         single.film_render.grain.sublayers_active = false;
         single.film_render.grain.blur = 0.0;
-        assert_eq!(grain_planes(&single), 0);
+        assert_eq!(grain_planes(&single), PersistentPlane::None);
         assert!(!plan(&single)
             .stages()
             .iter()
@@ -1500,6 +1502,120 @@ mod tests {
     }
 
     #[test]
+    fn layered_grain_requires_only_one_scalar_plane_at_3072() {
+        let plan = BalancedRecipe::new(&layered_grain_fixture())
+            .unwrap()
+            .plan_with_budget(
+                FrameGeometry::new(3072, 2304).unwrap(),
+                DeviceFacts {
+                    max_shared_memory_bytes: 64 * 1024,
+                    max_workgroup_invocations: 1024,
+                    max_workgroup_count: [65535, 65535, 1],
+                    max_workgroup_size: [256, 256, 64],
+                    max_storage_buffer_range: u32::MAX as u64,
+                },
+                ResourceBudget::native_working_set(512 * 1024 * 1024),
+                3,
+            )
+            .unwrap();
+        // Two 81 MiB RGB canvases and a single 27 MiB channel.
+        assert_eq!(
+            plan.certificate().owner_bytes["frame_local_device"],
+            198_180_864
+        );
+    }
+
+    #[test]
+    fn persistent_plane_requirement_is_typed_and_certified_exactly() {
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 64 * 1024,
+            max_workgroup_invocations: 1024,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [256, 256, 64],
+            max_storage_buffer_range: u32::MAX as u64,
+        };
+        let with_grain = |mut params: RuntimePhotoParams| {
+            params.film_render.grain = layered_grain_fixture().film_render.grain;
+            params
+        };
+        let inactive_dir = {
+            let mut params = dir_fixture(false, false);
+            params.film_render.dir_couplers.active = false;
+            params
+        };
+        let cases = [
+            ("grain", layered_grain_fixture(), PersistentPlane::Scalar),
+            (
+                "spatial DIR",
+                dir_fixture(false, true),
+                PersistentPlane::Rgb,
+            ),
+            (
+                "spatial DIR and grain",
+                with_grain(dir_fixture(false, true)),
+                PersistentPlane::Rgb,
+            ),
+            (
+                "non-spatial DIR",
+                dir_fixture(false, false),
+                PersistentPlane::None,
+            ),
+            (
+                "non-spatial DIR and grain",
+                with_grain(dir_fixture(false, false)),
+                PersistentPlane::Scalar,
+            ),
+            ("inactive DIR", inactive_dir.clone(), PersistentPlane::None),
+            (
+                "inactive DIR and grain",
+                with_grain(inactive_dir),
+                PersistentPlane::Scalar,
+            ),
+        ];
+        // 3072x2304: 27 MiB scalar versus 81 MiB RGB; 131x65 exercises the
+        // 256-byte alignment of each plane independently.
+        for (width, height, scalar, rgb) in [
+            (3072usize, 2304usize, 28_311_552u64, 84_934_656u64),
+            (131, 65, 34_304, 102_400),
+        ] {
+            let geometry = FrameGeometry::new(width, height).unwrap();
+            for (label, params, expected) in &cases {
+                let recipe = BalancedRecipe::new(params).unwrap();
+                let plan_at = |budget| {
+                    recipe.plan_with_budget(
+                        geometry,
+                        device,
+                        ResourceBudget::native_working_set(budget),
+                        3,
+                    )
+                };
+                let roomy = plan_at(1024 * 1024 * 1024).unwrap();
+                let certificate = roomy.certificate();
+                assert_eq!(certificate.persistent_plane, *expected, "{label}");
+                let plane = match expected {
+                    PersistentPlane::None => 0,
+                    PersistentPlane::Scalar => scalar,
+                    PersistentPlane::Rgb => rgb,
+                };
+                let canvases = if roomy.shared_input_canvas() { 0 } else { 2 };
+                assert_eq!(
+                    certificate.owner_bytes["frame_local_device"],
+                    canvases * rgb + plane,
+                    "{label} {width}x{height}"
+                );
+                let required = certificate.total_predicted_bytes;
+                assert!(plan_at(required).is_ok(), "{label}: certified total");
+                let rejected = plan_at(required - 1).unwrap_err().to_string();
+                assert!(
+                    rejected.contains(&format!("needs {required} bytes")),
+                    "{label}: {rejected}"
+                );
+            }
+        }
+        assert_eq!(84_934_656 - 28_311_552, 54 * 1024 * 1024);
+    }
+
+    #[test]
     fn dir_couplers_and_layered_grain_share_one_persistent_plane() {
         let mut parameters = dir_fixture(false, true);
         parameters.film_render.grain.active = true;
@@ -1541,16 +1657,16 @@ mod tests {
         let maximum_planes = plan
             .stages()
             .iter()
-            .map(|stage| stage.contract.frame_planes)
+            .map(|stage| stage.contract.persistent_plane)
             .max()
             .unwrap();
-        assert_eq!(maximum_planes, 1);
+        assert_eq!(maximum_planes, PersistentPlane::Rgb);
         let grain = plan
             .stages()
             .iter()
             .find(|stage| stage.contract.name == "grain")
             .unwrap();
-        assert_eq!(grain.contract.frame_planes, 1);
+        assert_eq!(grain.contract.persistent_plane, PersistentPlane::Scalar);
         // Grain still consumes the post-DIR density and keeps its identity.
         assert_eq!(
             grain.contract.input_domain,
@@ -1730,7 +1846,6 @@ mod tests {
         parameters.camera.diffusion_filter.active = true;
         parameters.camera.diffusion_filter.filter_family = "pro_mist".to_string();
         parameters.camera.diffusion_filter.strength = 1.0;
-        let recipe = BalancedRecipe::new(&parameters).unwrap();
         let device = DeviceFacts {
             max_shared_memory_bytes: 64 * 1024,
             max_workgroup_invocations: 1024,
@@ -1929,8 +2044,8 @@ mod tests {
         );
         assert!(camera.contract.finite_support_scratch_bytes.unwrap() > 0);
         assert!(enlarger.contract.finite_support_scratch_bytes.unwrap() > 0);
-        assert_eq!(camera.contract.frame_planes, 0);
-        assert_eq!(enlarger.contract.frame_planes, 0);
+        assert_eq!(camera.contract.persistent_plane, PersistentPlane::None);
+        assert_eq!(enlarger.contract.persistent_plane, PersistentPlane::None);
         // No double application: each placement owns one prepared fit.
         let spatial = super::spatial::get(&parameters, "combined", 2048, 1536).unwrap();
         assert!(spatial.camera_diffusion.is_some());
@@ -2210,7 +2325,7 @@ mod tests {
             .iter()
             .find(|stage| stage.contract.name == "boost")
             .expect("boost stage");
-        assert_eq!(boost.contract.frame_planes, 0);
+        assert_eq!(boost.contract.persistent_plane, PersistentPlane::None);
         assert!(plan.shared_input_canvas());
         assert_eq!(
             boost.contract.input_domain,

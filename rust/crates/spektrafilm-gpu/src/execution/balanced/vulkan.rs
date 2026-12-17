@@ -19,8 +19,8 @@ use super::spatial::SpatialPreparation;
 use super::{BalancedRecipe, MODEL_REVISION};
 use crate::execution::{
     DeviceFacts, DeviceGeneration, EpochImageResult, ExecutionAdapter, ExecutionPlan,
-    ExecutionReport, FrameGeometry, PlannedStage, ResultConsumer, ShellError, StageContract, Tile,
-    HOST_CONVERSION_SCRATCH_BYTES,
+    ExecutionReport, FrameGeometry, PersistentPlane, PlannedStage, ResultConsumer, ShellError,
+    StageContract, Tile, HOST_CONVERSION_SCRATCH_BYTES,
 };
 
 #[cfg(test)]
@@ -724,8 +724,8 @@ struct VulkanAdapter {
     dir_pre_curves: Option<Arc<GpuBuffer>>,
     dir_gaussian_filter: Option<PreparedSpatialFilter>,
     dir_tail_filters: Vec<PreparedSpatialFilter>,
-    persistent_planes: usize,
-    persistent_frames: Vec<Arc<GpuBuffer>>,
+    persistent_plane: PersistentPlane,
+    persistent_frame: Option<Arc<GpuBuffer>>,
     shared_input_canvas: bool,
     develop_epoch: Option<usize>,
     grain: Option<Arc<GpuBuffer>>,
@@ -834,12 +834,6 @@ impl VulkanAdapter {
             });
         let halation_fit = spatial.halation.clone();
         let halation_canonical = spatial.halation_canonical.clone();
-        let persistent_planes = plan
-            .stages()
-            .iter()
-            .map(|stage| stage.contract.frame_planes as usize)
-            .max()
-            .unwrap_or(0);
         let develop_epoch = plan
             .stages()
             .iter()
@@ -902,8 +896,8 @@ impl VulkanAdapter {
             dir_pre_curves: None,
             dir_gaussian_filter: None,
             dir_tail_filters: Vec::new(),
-            persistent_planes,
-            persistent_frames: Vec::new(),
+            persistent_plane: plan.certificate().persistent_plane,
+            persistent_frame: None,
             shared_input_canvas: plan.shared_input_canvas(),
             develop_epoch,
             grain: None,
@@ -2218,52 +2212,35 @@ impl VulkanAdapter {
         Ok(actual)
     }
 
+    fn reserve_plane(
+        &mut self,
+        plane: PersistentPlane,
+    ) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
+        let size_error = |error| ShellError::Adapter(format!("invalid frame plane: {error:?}"));
+        let bytes = plane.buffer_bytes(self.geometry).map_err(size_error)?;
+        let certified = plane.certified_bytes(self.geometry).map_err(size_error)?;
+        let buffer = self
+            .context
+            .bounded_device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, certified)
+            .map_err(shell_error)?;
+        self.own(buffer)
+    }
+
     fn reserve_frame_device(&mut self) -> std::result::Result<u64, ShellError> {
-        let samples =
-            self.geometry.pixels().checked_mul(3).ok_or_else(|| {
-                ShellError::Adapter("frame RGB sample count overflow".to_string())
-            })?;
-        let bytes = samples
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| ShellError::Adapter("frame RGB byte count overflow".to_string()))?
-            as u64;
         let mut total = 0u64;
         if !self.shared_input_canvas {
-            let first = self
-                .context
-                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                .map_err(shell_error)?;
-            let (first, first_actual) = self.own(first)?;
-            self.canvases[0] = Some(first);
-            let second = self
-                .context
-                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                .map_err(shell_error)?;
-            let (second, second_actual) = self.own(second)?;
-            self.canvases[1] = Some(second);
-            total = first_actual.checked_add(second_actual).ok_or_else(|| {
-                ShellError::Adapter("canvas allocation total overflow".to_string())
-            })?;
+            for index in 0..2 {
+                let (canvas, actual) = self.reserve_plane(PersistentPlane::Rgb)?;
+                self.canvases[index] = Some(canvas);
+                total = total.checked_add(actual).ok_or_else(|| {
+                    ShellError::Adapter("canvas allocation total overflow".to_string())
+                })?;
+            }
         }
-        let scalar_persistent_only = self.dir.is_none() && self.layered_grain.is_some();
-        let persistent_bytes = if scalar_persistent_only {
-            self.geometry
-                .pixels()
-                .checked_mul(std::mem::size_of::<f32>())
-                .ok_or_else(|| {
-                    ShellError::Adapter("scalar plane byte count overflow".to_string())
-                })? as u64
-        } else {
-            bytes
-        };
-        for _ in 0..self.persistent_planes {
-            let plane = self
-                .context
-                .device_buffer(persistent_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                .map_err(shell_error)?;
-            let (plane, plane_actual) = self.own(plane)?;
-            self.persistent_frames.push(plane);
-            total = total.checked_add(plane_actual).ok_or_else(|| {
+        if self.persistent_plane != PersistentPlane::None {
+            let (plane, actual) = self.reserve_plane(self.persistent_plane)?;
+            self.persistent_frame = Some(plane);
+            total = total.checked_add(actual).ok_or_else(|| {
                 ShellError::Adapter("persistent plane total overflow".to_string())
             })?;
         }
@@ -2819,10 +2796,7 @@ impl VulkanAdapter {
         let prepared = required(self.dir_gaussian_filter.clone(), "DIR Gaussian filter")?;
         // One reusable plane stores the combined correction. The Gaussian
         // component overwrites it with weight (1 - tail_weight).
-        let destination = required(
-            self.persistent_frames.first().cloned(),
-            "DIR correction plane",
-        )?;
+        let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
         let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
         let kernel = self
@@ -2845,10 +2819,7 @@ impl VulkanAdapter {
     }
 
     fn execute_dir_tail(&mut self, source: Arc<GpuBuffer>) -> std::result::Result<(), ShellError> {
-        let destination = required(
-            self.persistent_frames.first().cloned(),
-            "DIR correction plane",
-        )?;
+        let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
         let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
         if self.dir_tail_filters.is_empty() {
@@ -2890,10 +2861,7 @@ impl VulkanAdapter {
     ) -> std::result::Result<(), ShellError> {
         let layered = required(self.layered_grain.clone(), "layered grain plan")?;
         let source = self.input_canvas(stage.epoch)?;
-        let work_a = required(
-            self.persistent_frames.first().cloned(),
-            "layered grain plane",
-        )?;
+        let work_a = required(self.persistent_frame.clone(), "layered grain plane")?;
         // The uploaded frame is free after exposure/development; use it as the
         // summed layer accumulation plane instead of a second full-frame plane.
         let accumulated = required(self.input.clone(), "layered grain accumulation plane")?;
@@ -3667,10 +3635,7 @@ impl ExecutionAdapter for VulkanAdapter {
                 let pre_dir = required(self.dir_pre_curves.clone(), "DIR pre-DIR curves")?;
                 let diffusion = self.dir.as_ref().is_some_and(DirPlan::has_diffusion);
                 let correction = if diffusion {
-                    required(
-                        self.persistent_frames.first().cloned(),
-                        "DIR correction plane",
-                    )?
+                    required(self.persistent_frame.clone(), "DIR correction plane")?
                 } else {
                     raw.clone()
                 };
@@ -4095,7 +4060,7 @@ impl ExecutionAdapter for VulkanAdapter {
         self.dir_pre_curves = None;
         self.dir_gaussian_filter = None;
         self.dir_tail_filters.clear();
-        self.persistent_frames.clear();
+        self.persistent_frame = None;
         self.grain = None;
         self.layered_grain = None;
         self.output = None;
@@ -4723,6 +4688,241 @@ mod tests {
                 assert!(difference < 0.005, "channel {channel} point {point}");
             }
         }
+    }
+
+    #[test]
+    fn persistent_plane_reservations_at_certified_budget() {
+        use sha2::{Digest, Sha256};
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let device = DeviceFacts::from_context(&context);
+        let geometry = FrameGeometry::new(131, 65).unwrap();
+        let input = RgbImage::from_fn(geometry.width(), geometry.height(), |x, y| {
+            [0.04 + x as f64 / 250.0, 0.03 + y as f64 / 150.0, 0.25]
+        });
+        let seed = 42;
+        let grain = super::super::layered_grain_fixture();
+        let spatial = super::super::dir_fixture(false, true);
+        let pointwise = super::super::dir_fixture(false, false);
+        let inactive = {
+            let mut params = super::super::dir_fixture(false, false);
+            params.film_render.dir_couplers.active = false;
+            params
+        };
+        let combine = |mut params: spektrafilm::RuntimePhotoParams| {
+            params.film_render.grain = grain.film_render.grain.clone();
+            params
+        };
+        let cases = [
+            ("grain", grain.clone(), 238_420, 239_104),
+            ("spatial DIR", spatial.clone(), 306_540, 307_200),
+            ("spatial DIR and grain", combine(spatial), 306_540, 307_200),
+            ("nonspatial DIR", pointwise.clone(), 204_360, 204_800),
+            (
+                "nonspatial DIR and grain",
+                combine(pointwise),
+                238_420,
+                239_104,
+            ),
+            ("inactive DIR", inactive.clone(), 0, 0),
+            (
+                "inactive DIR and grain",
+                combine(inactive),
+                238_420,
+                239_104,
+            ),
+        ];
+        for (label, params, logical_frame, certified_frame) in cases {
+            let recipe = BalancedRecipe::new(&params).unwrap();
+            let plan_at = |budget| {
+                recipe.plan_with_budget(
+                    geometry,
+                    device,
+                    crate::execution::ResourceBudget::native_working_set(budget),
+                    seed,
+                )
+            };
+            let roomy = plan_at(512 * 1024 * 1024).unwrap();
+            let required = roomy.certificate().total_predicted_bytes;
+            let before = GpuContext::completed_submissions();
+            let rejected = plan_at(required - 1).unwrap_err().to_string();
+            assert!(
+                rejected.contains(&format!("needs {required} bytes")),
+                "{label}: {rejected}"
+            );
+            assert_eq!(GpuContext::completed_submissions(), before, "{label}");
+            let plan = plan_at(required).unwrap();
+            assert_eq!(
+                plan.certificate().owner_bytes["frame_local_device"],
+                certified_frame,
+                "{label}"
+            );
+            let adapter =
+                VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, seed).unwrap();
+            let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+            let preparation = shell.prepare_stages().unwrap();
+            let actual_frame = preparation.resources.actual_bytes["frame_local_device"];
+            assert!(
+                (logical_frame..=certified_frame).contains(&actual_frame),
+                "{label}: {actual_frame}"
+            );
+            let report = shell.execute_stages().unwrap();
+            let output = shell.adapter_mut().read_output().unwrap();
+            assert_eq!(output.len(), geometry.pixels() * 3);
+            for channel in 0..3 {
+                assert!(
+                    output
+                        .iter()
+                        .skip(channel)
+                        .step_by(3)
+                        .any(|value| *value > 0),
+                    "{label}"
+                );
+            }
+            eprintln!(
+                "{label} {}x{}: seed {seed}, stages {:?}, plan {}, total {required}, frame predicted {}, observed {}, RGB8 {:x}",
+                geometry.width(),
+                geometry.height(),
+                report.stage_names,
+                report.plan_id,
+                report.resources.predicted_bytes["frame_local_device"],
+                actual_frame,
+                Sha256::digest(&output),
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_plane_3072_evidence() {
+        use sha2::{Digest, Sha256};
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let device = DeviceFacts::from_context(&context);
+        let geometry = FrameGeometry::new(3072, 2304).unwrap();
+        let input = RgbImage::from_fn(geometry.width(), geometry.height(), |x, y| {
+            [0.04 + x as f64 / 6_000.0, 0.03 + y as f64 / 5_000.0, 0.25]
+        });
+        let seed = 42;
+        let grain = super::super::layered_grain_fixture();
+        let spatial = super::super::dir_fixture(false, true);
+        let pointwise = super::super::dir_fixture(false, false);
+        let inactive = {
+            let mut params = super::super::dir_fixture(false, false);
+            params.film_render.dir_couplers.active = false;
+            params
+        };
+        let combine = |mut params: spektrafilm::RuntimePhotoParams| {
+            params.film_render.grain = grain.film_render.grain.clone();
+            params
+        };
+        let cases = [
+            ("grain", grain.clone(), 198_180_864u64, 198_180_864u64),
+            ("spatial DIR", spatial.clone(), 254_803_968, 254_803_968),
+            (
+                "spatial DIR and grain",
+                combine(spatial),
+                254_803_968,
+                254_803_968,
+            ),
+            (
+                "nonspatial DIR",
+                pointwise.clone(),
+                169_869_312,
+                169_869_312,
+            ),
+            (
+                "nonspatial DIR and grain",
+                combine(pointwise),
+                198_180_864,
+                198_180_864,
+            ),
+            ("inactive DIR", inactive.clone(), 0, 0),
+            (
+                "inactive DIR and grain",
+                combine(inactive),
+                198_180_864,
+                198_180_864,
+            ),
+        ];
+        for (label, params, logical_frame, certified_frame) in cases {
+            let recipe = BalancedRecipe::new(&params).unwrap();
+            let plan_at = |budget| {
+                recipe.plan_with_budget(
+                    geometry,
+                    device,
+                    crate::execution::ResourceBudget::native_working_set(budget),
+                    seed,
+                )
+            };
+            let roomy = plan_at(512 * 1024 * 1024).unwrap();
+            let required = roomy.certificate().total_predicted_bytes;
+            let before = GpuContext::completed_submissions();
+            let rejected = plan_at(required - 1).unwrap_err().to_string();
+            assert!(
+                rejected.contains(&format!("needs {required} bytes")),
+                "{label}: {rejected}"
+            );
+            assert_eq!(GpuContext::completed_submissions(), before, "{label}");
+            let plan = plan_at(required).unwrap();
+            assert_eq!(
+                plan.certificate().owner_bytes["frame_local_device"],
+                certified_frame,
+                "{label}"
+            );
+            let adapter =
+                VulkanAdapter::new(context.clone(), recipe, input.clone(), &plan, seed).unwrap();
+            let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+            let preparation = shell.prepare_stages().unwrap();
+            let actual_frame = preparation.resources.actual_bytes["frame_local_device"];
+            assert!(
+                (logical_frame..=certified_frame).contains(&actual_frame),
+                "{label}: {actual_frame}"
+            );
+            let report = shell.execute_stages().unwrap();
+            let output = shell.adapter_mut().read_output().unwrap();
+            assert_eq!(output.len(), geometry.pixels() * 3);
+            for channel in 0..3 {
+                assert!(
+                    output
+                        .iter()
+                        .skip(channel)
+                        .step_by(3)
+                        .any(|value| *value > 0),
+                    "{label}"
+                );
+            }
+            eprintln!(
+                "{label} {}x{}: seed {seed}, stages {:?}, plan {}, total {required}, frame predicted {}, observed {}, RGB8 {:x}",
+                geometry.width(),
+                geometry.height(),
+                report.stage_names,
+                report.plan_id,
+                report.resources.predicted_bytes["frame_local_device"],
+                actual_frame,
+                Sha256::digest(&output),
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_device_buffer_rejects_under_certified_alignment() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let before = GpuContext::completed_submissions();
+        let error = context
+            .bounded_device_buffer(1024, vk::BufferUsageFlags::STORAGE_BUFFER, 1)
+            .err()
+            .expect("buffer needing more than certified alignment must reject");
+        assert!(
+            error.to_string().contains("certified for 1"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(GpuContext::completed_submissions(), before);
     }
 
     #[test]
