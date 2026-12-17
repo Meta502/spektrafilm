@@ -103,11 +103,23 @@ flowchart TD
 
 ### Conditional rules
 
-- `sensor_chroma_denoise` is the first stage when
-  `camera.sensor_chroma_denoise > 0`: one luma-guided chroma bilateral pass
+- `sensor_chroma_denoise` is the first stage when `camera.sensor_denoise` is on
+  or `camera.sensor_chroma_denoise > 0`: one luma-guided chroma bilateral pass
   over the uploaded scene-linear frame after metering and before `base`/`expose`.
   It uses the two-canvas spatial path, adds no persistent frame plane, and is
-  absent at strength zero.
+  absent at explicit strength zero when automatic denoise is off. In automatic
+  mode it first runs one device-resident Laplacian-quantile reduction that
+  estimates per-channel noise sigma and scales the gate from the estimate or
+  capture ISO, matching the CPU denoise model; no statistic is read back to the
+  host. When the mobile request carries Camera2 `SENSOR_NOISE_PROFILE` shot/read
+  coefficients for a RAW capture, both denoise stages use that per-channel
+  `S*signal + O` noise model directly and skip the Laplacian reduction; missing
+  or JPEG input keeps the measured-estimate fallback.
+- `sensor_luma_denoise` follows the chroma pass when `camera.sensor_denoise` is
+  on: a radius-2 luma-guided self-guided filter regularised by the estimated
+  luma sigma and shot-noise scale, blended as a low-strength residual over the
+  whole RGB frame so chroma differences and edges stay intact. It uses the same
+  two-canvas path, no persistent plane and no host readback.
 - `base` is used only when there is no camera spatial effect, DIR or highlight
   boost. `expose` then `develop` is forced when any of camera diffusion, camera
   lens blur, halation, DIR or highlight boost is active.

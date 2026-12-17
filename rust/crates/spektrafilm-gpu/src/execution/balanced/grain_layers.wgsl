@@ -62,6 +62,7 @@ const OP_LAYER_GENERATE: u32 = 0u;
 const OP_LAYER_ACCUMULATE: u32 = 1u;
 const OP_MICRO: u32 = 2u;
 const OP_LAYER_FINISH: u32 = 3u;
+const OP_LAYER_GENERATE_AND_ACCUMULATE: u32 = 4u;
 
 const EFFECT_GRAIN: u32 = 0x47524149u;
 const EFFECT_MICRO: u32 = 0x4d494352u;
@@ -94,22 +95,22 @@ fn philox(counter_in: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
     return counter;
 }
 
-fn random_u32(effect: u32, channel: u32, sublayer: u32, pixel: u32, draw: u32) -> u32 {
+fn philox_block(effect: u32, channel: u32, sublayer: u32, pixel: u32, block_index: u32) -> vec4<u32> {
     let coordinates = ((channel & 0xffffu) << 16u) | (sublayer & 0xffffu);
-    let block = philox(
-        vec4<u32>(effect, coordinates, pixel, draw >> 2u),
+    return philox(
+        vec4<u32>(effect, coordinates, pixel, block_index),
         vec2<u32>(params.seed_lo, params.seed_hi),
     );
-    return block[draw & 3u];
 }
 
-fn uniform_open(effect: u32, channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
-    return (f32(random_u32(effect, channel, sublayer, pixel, draw) >> 8u) + 0.5) * INV_2_24;
+fn uniform_from_u32(word: u32) -> f32 {
+    return (f32(word >> 8u) + 0.5) * INV_2_24;
 }
 
-fn normal_draw(effect: u32, channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
-    let u1 = uniform_open(effect, channel, sublayer, pixel, draw);
-    let u2 = uniform_open(effect, channel, sublayer, pixel, draw + 1u);
+fn normal_draw_zero(effect: u32, channel: u32, sublayer: u32, pixel: u32) -> f32 {
+    let block = philox_block(effect, channel, sublayer, pixel, 0u);
+    let u1 = uniform_from_u32(block.x);
+    let u2 = uniform_from_u32(block.y);
     return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
 }
 
@@ -127,14 +128,19 @@ fn balanced_poisson(lambda: f32, channel: u32, sublayer: u32, pixel: u32, valid:
     if (lambda < 30.0) {
         let limit = exp(-lambda);
         var product = 1.0;
+        var block = vec4<u32>(0u);
         for (var draw = 0u; draw < MAX_BALANCED_DRAWS; draw += 1u) {
-            product *= uniform_open(EFFECT_GRAIN, channel, sublayer, pixel, draw);
+            let lane = draw & 3u;
+            if (lane == 0u) {
+                block = philox_block(EFFECT_GRAIN, channel, sublayer, pixel, draw >> 2u);
+            }
+            product *= uniform_from_u32(block[lane]);
             if (product <= limit) { return draw; }
         }
         *valid = false;
         return 0u;
     }
-    let z = normal_draw(EFFECT_GRAIN, channel, sublayer, pixel, 0u);
+    let z = normal_draw_zero(EFFECT_GRAIN, channel, sublayer, pixel);
     let estimate = max(0.0, lambda + sqrt(lambda) * z);
     if (!finite_value(estimate) || estimate > MAX_BALANCED_COUNT) {
         *valid = false;
@@ -211,7 +217,7 @@ fn micro_cell_normal(ix: i32, iy: i32, band: u32) -> f32 {
     let key = (bitcast<u32>(ix) * 0x9E3779B1u)
         ^ (bitcast<u32>(iy) * 0x85EBCA77u)
         ^ (band * 0x27D4EB2Du);
-    return normal_draw(EFFECT_MICRO, band, 0u, key, 0u);
+    return normal_draw_zero(EFFECT_MICRO, band, 0u, key);
 }
 
 fn micro_value_noise(x_um: f32, y_um: f32, cell_um: f32, band: u32) -> f32 {
@@ -241,10 +247,7 @@ fn micro_factor(x_um: f32, y_um: f32) -> f32 {
 }
 
 fn write_scalar(pixel: u32, value: f32) {
-    let base = pixel * 3u;
-    work_a[base] = value;
-    work_a[base + 1u] = value;
-    work_a[base + 2u] = value;
+    work_a[pixel] = value;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -257,31 +260,39 @@ fn main(
     let pixel = absolute.y * params.width + absolute.x;
     let base = pixel * 3u;
 
-    if (params.operation == OP_LAYER_GENERATE) {
+    if (params.operation == OP_LAYER_GENERATE
+        || params.operation == OP_LAYER_GENERATE_AND_ACCUMULATE) {
         let channel = params.channel;
         let sublayer = params.sublayer;
         let raw = input[base + channel];
         let x = select(raw, -raw, params.positive != 0u);
-        if (!finite_value(x)) {
-            write_scalar(pixel, bitcast<f32>(0x7fc00000u));
-            return;
+        var out_value = bitcast<f32>(0x7fc00000u);
+        if (finite_value(x)) {
+            let density = interp_layer(x, channel, sublayer) + params.minimum;
+            var valid = true;
+            let value = particle_density(density, channel, sublayer, pixel, &valid);
+            if (valid
+                && params.particles > 0.0 && finite_value(params.particles)
+                && params.maximum > 0.0 && finite_value(params.maximum)
+                && finite_value(value)) {
+                out_value = value;
+            }
         }
-        let density = interp_layer(x, channel, sublayer) + params.minimum;
-        var valid = true;
-        let value = particle_density(density, channel, sublayer, pixel, &valid);
-        if (!valid
-            || !(params.particles > 0.0) || !finite_value(params.particles)
-            || !(params.maximum > 0.0) || !finite_value(params.maximum)
-            || !finite_value(value)) {
-            write_scalar(pixel, bitcast<f32>(0x7fc00000u));
+        if (params.operation == OP_LAYER_GENERATE_AND_ACCUMULATE) {
+            let index = base + channel;
+            if (params.overwrite != 0u) {
+                accumulated[index] = out_value;
+            } else {
+                accumulated[index] = accumulated[index] + out_value;
+            }
         } else {
-            write_scalar(pixel, value);
+            write_scalar(pixel, out_value);
         }
         return;
     }
 
     if (params.operation == OP_LAYER_ACCUMULATE) {
-        let value = work_a[base];
+        let value = work_a[pixel];
         let index = base + params.channel;
         if (params.overwrite != 0u) {
             accumulated[index] = value;
@@ -294,18 +305,21 @@ fn main(
     if (params.operation == OP_MICRO) {
         let x_um = (f32(absolute.x) + 0.5) * params.pixel_size_um;
         let y_um = (f32(absolute.y) + 0.5) * params.pixel_size_um;
-        let value = micro_factor(x_um, y_um);
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            work_a[base + channel] = value;
-        }
+        work_a[pixel] = micro_factor(x_um, y_um);
         return;
     }
 
     if (params.operation == OP_LAYER_FINISH) {
+        var micro = 1.0;
+        if (params.micro_active != 0u) {
+            let x_um = (f32(absolute.x) + 0.5) * params.pixel_size_um;
+            let y_um = (f32(absolute.y) + 0.5) * params.pixel_size_um;
+            micro = micro_factor(x_um, y_um);
+        }
         for (var channel = 0u; channel < 3u; channel += 1u) {
             var value = accumulated[base + channel];
             if (params.micro_active != 0u) {
-                value *= work_a[base + channel];
+                value *= micro;
             }
             output[base + channel] = value - params.density_min[channel];
         }

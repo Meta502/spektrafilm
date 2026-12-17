@@ -1,9 +1,11 @@
 // Canonical halation resampling and residual composition.
 //
-// mode 0: area-minify native source -> canonical destination by `factor`
+// mode 0: area-minify native source -> canonical destination
 // mode 1: bilinear-upsample canonical source -> native destination
 // mode 2: native destination = source - auxiliary (high-pass residual)
 // mode 3: native destination = source + auxiliary (base + detail)
+// mode 4: fused high-pass: destination = auxiliary - bilinear_upsample(source)
+// mode 5: fused compose:   destination = auxiliary + bilinear_upsample(source)
 
 struct HalationResampleParams {
     width: u32,
@@ -29,14 +31,37 @@ fn reflect_index(value: i32, size: i32) -> u32 {
     return u32(wrapped);
 }
 
-fn load_source(x: u32, y: u32, channel: u32) -> f32 {
+fn load_source_rgb(x: u32, y: u32) -> vec3<f32> {
     let cx = min(x, params.source_width - 1u);
     let cy = min(y, params.source_height - 1u);
-    return source[(cy * params.source_width + cx) * 3u + channel];
+    let idx = (cy * params.source_width + cx) * 3u;
+    return vec3<f32>(source[idx], source[idx + 1u], source[idx + 2u]);
 }
 
-fn load_auxiliary(x: u32, y: u32, channel: u32) -> f32 {
-    return auxiliary[(y * params.width + x) * 3u + channel];
+fn load_auxiliary_rgb(base: u32) -> vec3<f32> {
+    return vec3<f32>(auxiliary[base], auxiliary[base + 1u], auxiliary[base + 2u]);
+}
+
+fn store_rgb(base: u32, value: vec3<f32>) {
+    destination[base] = value.x;
+    destination[base + 1u] = value.y;
+    destination[base + 2u] = value.z;
+}
+
+fn sample_upsampled(x: u32, y: u32) -> vec3<f32> {
+    let scale_x = f32(params.source_width) / f32(params.width);
+    let scale_y = f32(params.source_height) / f32(params.height);
+    let position = (vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5))
+        * vec2<f32>(scale_x, scale_y) - vec2<f32>(0.5);
+    let lower = vec2<i32>(floor(position));
+    let fraction = position - vec2<f32>(lower);
+    let x0 = reflect_index(lower.x, i32(params.source_width));
+    let x1 = reflect_index(lower.x + 1, i32(params.source_width));
+    let y0 = reflect_index(lower.y, i32(params.source_height));
+    let y1 = reflect_index(lower.y + 1, i32(params.source_height));
+    let top = mix(load_source_rgb(x0, y0), load_source_rgb(x1, y0), fraction.x);
+    let bottom = mix(load_source_rgb(x0, y1), load_source_rgb(x1, y1), fraction.x);
+    return mix(top, bottom, fraction.y);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -57,53 +82,43 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ix1 = i32(ceil(x1));
         let iy0 = i32(floor(y0));
         let iy1 = i32(ceil(y1));
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            var total = 0.0;
-            var weight = 0.0;
-            for (var sy = iy0; sy < iy1; sy += 1) {
-                let wy = min(f32(sy + 1), y1) - max(f32(sy), y0);
-                if (wy <= 0.0) { continue; }
-                for (var sx = ix0; sx < ix1; sx += 1) {
-                    let wx = min(f32(sx + 1), x1) - max(f32(sx), x0);
-                    if (wx <= 0.0) { continue; }
-                    let w = wx * wy;
-                    total += load_source(
-                        clamp(u32(sx), 0u, params.source_width - 1u),
-                        clamp(u32(sy), 0u, params.source_height - 1u),
-                        channel,
-                    ) * w;
-                    weight += w;
-                }
+        var total = vec3<f32>(0.0);
+        var weight = 0.0;
+        let max_sx = params.source_width - 1u;
+        let max_sy = params.source_height - 1u;
+        for (var sy = iy0; sy < iy1; sy += 1) {
+            let wy = min(f32(sy + 1), y1) - max(f32(sy), y0);
+            if (wy <= 0.0) { continue; }
+            let cy = clamp(u32(sy), 0u, max_sy);
+            for (var sx = ix0; sx < ix1; sx += 1) {
+                let wx = min(f32(sx + 1), x1) - max(f32(sx), x0);
+                if (wx <= 0.0) { continue; }
+                let w = wx * wy;
+                let cx = clamp(u32(sx), 0u, max_sx);
+                total += load_source_rgb(cx, cy) * w;
+                weight += w;
             }
-            destination[base + channel] = total / max(weight, 1.0e-12);
         }
+        store_rgb(base, total / max(weight, 1.0e-12));
         return;
     }
     if (params.mode == 1u) {
-        let scale_x = f32(params.source_width) / f32(params.width);
-        let scale_y = f32(params.source_height) / f32(params.height);
-        let position = (vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5))
-            * vec2<f32>(scale_x, scale_y) - vec2<f32>(0.5);
-        let lower = vec2<i32>(floor(position));
-        let fraction = position - vec2<f32>(lower);
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            let x0 = reflect_index(lower.x, i32(params.source_width));
-            let x1 = reflect_index(lower.x + 1, i32(params.source_width));
-            let y0 = reflect_index(lower.y, i32(params.source_height));
-            let y1 = reflect_index(lower.y + 1, i32(params.source_height));
-            let top = mix(load_source(x0, y0, channel), load_source(x1, y0, channel), fraction.x);
-            let bottom = mix(load_source(x0, y1, channel), load_source(x1, y1, channel), fraction.x);
-            destination[base + channel] = mix(top, bottom, fraction.y);
-        }
+        store_rgb(base, sample_upsampled(x, y));
         return;
     }
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        let first = source[base + channel];
-        let second = load_auxiliary(x, y, channel);
-        if (params.mode == 2u) {
-            destination[base + channel] = first - second;
-        } else {
-            destination[base + channel] = first + second;
-        }
+    if (params.mode == 4u) {
+        store_rgb(base, load_auxiliary_rgb(base) - sample_upsampled(x, y));
+        return;
+    }
+    if (params.mode == 5u) {
+        store_rgb(base, load_auxiliary_rgb(base) + sample_upsampled(x, y));
+        return;
+    }
+    let first = vec3<f32>(source[base], source[base + 1u], source[base + 2u]);
+    let second = load_auxiliary_rgb(base);
+    if (params.mode == 2u) {
+        store_rgb(base, first - second);
+    } else {
+        store_rgb(base, first + second);
     }
 }

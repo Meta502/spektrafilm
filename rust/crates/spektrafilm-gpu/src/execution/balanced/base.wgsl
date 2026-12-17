@@ -84,7 +84,9 @@ fn main(
     if (contrast != 1.0) { rgb = 0.184 * pow(max(rgb, vec3<f32>(0.0)) / 0.184, vec3<f32>(contrast)); }
     rgb *= params.grade.z;
     if (params.exposure.z != 0.0) { rgb = decode_rgb(rgb); }
-    let linear_srgb = params.output_matrix * (params.adaptation_matrix * (params.input_matrix * rgb));
+    // `input_matrix` carries the host-premultiplied `output * adaptation * input`
+    // transform in f64 precision, avoiding two extra per-pixel 3x3 matmuls.
+    let linear_srgb = params.input_matrix * rgb;
     for (var channel = 0u; channel < 3u; channel += 1u) {
         var raw = dot(linear_srgb, params.mallett_matrix[channel]) / params.midgray_divisor.x;
         if (!finite_value(raw)) {

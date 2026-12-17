@@ -39,16 +39,6 @@ pub(super) struct BaseParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct MidgrayParams {
-    pub width: u32,
-    pub height: u32,
-    pub point_count: u32,
-    pub flags: u32,
-    pub layout: TableLayout,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct GrainParams {
     pub width: u32,
     pub height: u32,
@@ -108,7 +98,6 @@ pub(super) struct GrainLayerParams {
 
 pub(super) const GRAIN_LAYER_GENERATE: u32 = 0;
 pub(super) const GRAIN_LAYER_ACCUMULATE: u32 = 1;
-pub(super) const GRAIN_LAYER_MICRO: u32 = 2;
 pub(super) const GRAIN_LAYER_FINISH: u32 = 3;
 
 /// Host-side preparation for the three-layer grain model.
@@ -120,11 +109,9 @@ pub(super) struct LayeredGrain {
     /// One static uniform per channel-major `(channel, layer)` pass.
     pub generate: Vec<GrainLayerParams>,
     pub accumulate: Vec<GrainLayerParams>,
-    pub micro: GrainLayerParams,
     pub finish: GrainLayerParams,
     /// Per `(channel, layer)` dye-cloud filter sigma in pixels, if active.
     pub dye_sigmas: Vec<Option<f64>>,
-    pub micro_active: bool,
 }
 
 #[repr(C)]
@@ -214,6 +201,16 @@ fn transfer_id(name: Option<&str>, direction: &str) -> Result<u32> {
             Ok(id)
         }
     }
+}
+
+fn mul_mat3(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0f64; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            out[row][col] = a[row][0] * b[0][col] + a[row][1] * b[1][col] + a[row][2] * b[2][col];
+        }
+    }
+    out
 }
 
 pub(super) fn base_params(
@@ -306,6 +303,12 @@ pub(super) fn base_params(
     } else {
         1.0
     };
+    // Fold `output_matrix * adaptation_matrix * input_matrix` once in f64 on
+    // the host so `base.wgsl` runs a single 3x3 matmul per pixel.
+    let combined_color = mul_mat3(
+        &linear_srgb.matrix_xyz_to_rgb,
+        &mul_mat3(&adaptation, &input_space.matrix_rgb_to_xyz),
+    );
     Ok(BaseParams {
         width: u32::try_from(width).map_err(|_| unsupported("width exceeds u32 indexing"))?,
         height: u32::try_from(height).map_err(|_| unsupported("height exceeds u32 indexing"))?,
@@ -324,7 +327,7 @@ pub(super) fn base_params(
             u8::from(parameters.io.input_cctf_decoding && adjustment.is_identity()) as f32,
             0.0,
         ],
-        input_matrix: shader_matrix(input_space.matrix_rgb_to_xyz),
+        input_matrix: shader_matrix(combined_color),
         adaptation_matrix: shader_matrix(adaptation),
         output_matrix: shader_matrix(linear_srgb.matrix_xyz_to_rgb),
         mallett_matrix: shader_matrix(mallett_matrix),
@@ -789,10 +792,10 @@ pub(super) fn layered_grain(
     let micro = microstructure::bands(grain.micro_structure, pixel_size);
     let micro_active = micro.active();
     let gpu = micro.gpu_values();
-    let micro_params = GrainLayerParams {
+    let finish = GrainLayerParams {
         width: width as u32,
         height: height as u32,
-        operation: GRAIN_LAYER_MICRO,
+        operation: GRAIN_LAYER_FINISH,
         channel: 0,
         sublayer: 0,
         positive,
@@ -820,19 +823,12 @@ pub(super) fn layered_grain(
         micro_band_pad: 0.0,
         density_min,
     };
-    let finish = GrainLayerParams {
-        operation: GRAIN_LAYER_FINISH,
-        micro_active: u32::from(micro_active),
-        ..micro_params
-    };
     Ok(Some(LayeredGrain {
         layer_curves,
         axes,
         generate,
         accumulate,
-        micro: micro_params,
         finish,
         dye_sigmas,
-        micro_active,
     }))
 }

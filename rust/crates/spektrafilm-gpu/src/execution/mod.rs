@@ -572,6 +572,7 @@ fn validate_named_contract(stage: &StageContract) -> Result<(), PlanError> {
             | "expose"
             | "develop"
             | "sensor_chroma_denoise"
+            | "sensor_luma_denoise"
             | "halation"
             | "boost"
             | "camera_diffusion"
@@ -622,7 +623,7 @@ fn validate_named_contract(stage: &StageContract) -> Result<(), PlanError> {
                 && stage.output_domain == ImageDomain::FilmExposure
                 && stage.preparation_lifetime == PreparationLifetime::RecipeLocal
         }
-        "sensor_chroma_denoise" => {
+        "sensor_chroma_denoise" | "sensor_luma_denoise" => {
             stage.dependency == DependencyKind::FiniteSupport
                 && stage.input_domain == ImageDomain::SceneLinearRgb
                 && stage.output_domain == ImageDomain::SceneLinearRgb

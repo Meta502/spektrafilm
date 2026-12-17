@@ -4,6 +4,7 @@
 //! SPIR-V 1.3 for Vulkan 1.1, and `ash` owns every runtime object. No `wgpu`
 //! instance, adapter, device, or queue is involved.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -228,11 +229,11 @@ pub(crate) fn compile_vulkan_11(source: &str, label: &str) -> Result<Vec<u32>> {
         .map_err(|error| internal(format!("{label} SPIR-V compilation failed: {error:?}")))
 }
 
-/// Compile with strict numerical semantics for error-free transformations.
-/// Naga does not expose this per-kernel policy, so annotate generated FP
-/// arithmetic after lowering. Compatibility shaders do not pay this cost.
-#[allow(dead_code)] // Used by the strict reference slices before their public interface is promoted.
-pub(crate) fn compile_vulkan_11_conforming(source: &str, label: &str) -> Result<Vec<u32>> {
+/// Compile with `NoContraction` on FP arithmetic without making every
+/// function-local variable volatile. This preserves Kahan/error-free
+/// compensation sums without forcing mobile drivers to spill loop variables to
+/// private scratch DRAM.
+pub(crate) fn compile_vulkan_11_no_contraction(source: &str, label: &str) -> Result<Vec<u32>> {
     let mut words = compile_vulkan_11(source, label)?;
     const OP_EXT_INST: u32 = 12;
     const OP_TYPE_VOID: u32 = 19;
@@ -265,6 +266,15 @@ pub(crate) fn compile_vulkan_11_conforming(source: &str, label: &str) -> Result<
         )));
     }
     words.splice(insertion..insertion, decorations);
+    Ok(words)
+}
+
+/// Compile with strict numerical semantics for error-free transformations.
+/// Naga does not expose this per-kernel policy, so annotate generated FP
+/// arithmetic after lowering. Compatibility shaders do not pay this cost.
+#[allow(dead_code)] // Used by the strict reference slices before their public interface is promoted.
+pub(crate) fn compile_vulkan_11_conforming(source: &str, label: &str) -> Result<Vec<u32>> {
+    let mut words = compile_vulkan_11_no_contraction(source, label)?;
 
     // Volatile function-local accesses prohibit optimization across individual
     // rounding steps used by TwoSum/TwoProduct. Descriptor/global accesses stay
@@ -417,6 +427,7 @@ pub(crate) struct BufferBacking {
     raw: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: Option<usize>,
+    coherent: bool,
     size: vk::DeviceSize,
 }
 
@@ -597,7 +608,38 @@ impl GpuBuffer {
         unsafe {
             std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), mapped as *mut u8, bytes);
         }
+        self.flush_host_cache()?;
         Ok(())
+    }
+
+    /// Flush CPU writes into device-visible memory when backed by non-coherent
+    /// host-cached memory. No-op for host-coherent buffers.
+    pub(crate) fn flush_host_cache(&self) -> Result<()> {
+        let backing = &self.view()?.backing;
+        if backing.coherent || backing.mapped.is_none() {
+            return Ok(());
+        }
+        let range = vk::MappedMemoryRange::default()
+            .memory(backing.memory)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        unsafe { backing.device.flush_mapped_memory_ranges(&[range]) }
+            .map_err(|error| vk_error("mapped-memory flush", error))
+    }
+
+    /// Invalidate CPU caches before reading GPU writes from non-coherent
+    /// host-cached readback memory. No-op for host-coherent buffers.
+    pub(crate) fn invalidate_host_cache(&self) -> Result<()> {
+        let backing = &self.view()?.backing;
+        if backing.coherent || backing.mapped.is_none() {
+            return Ok(());
+        }
+        let range = vk::MappedMemoryRange::default()
+            .memory(backing.memory)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        unsafe { backing.device.invalidate_mapped_memory_ranges(&[range]) }
+            .map_err(|error| vk_error("mapped-memory invalidate", error))
     }
 
     pub(crate) fn read_raw<T: Copy>(&self, output: &mut [T]) -> Result<()> {
@@ -800,6 +842,10 @@ impl UniformArena {
         })
     }
 
+    pub(crate) fn allocated_bytes(&self) -> Result<u64> {
+        self.buffer.allocated_bytes()
+    }
+
     pub(crate) fn push<T: Copy>(&mut self, value: &T) -> Result<Arc<GpuBuffer>> {
         let mask = self.alignment - 1;
         let offset = self
@@ -898,12 +944,33 @@ impl Kernel {
         Ok(kernel)
     }
 
-    fn new_internal(
+    pub(crate) fn from_spirv(
         context: &GpuContext,
         label: &str,
-        source: &str,
+        spirv_bytes: &[u8],
         binding_count: usize,
-        conforming: bool,
+        dispatch_size: [usize; 2],
+    ) -> Result<Self> {
+        if !spirv_bytes.len().is_multiple_of(4) {
+            return Err(internal(format!(
+                "{label} precompiled SPIR-V byte length is not 4-byte aligned"
+            )));
+        }
+        let words: Vec<u32> = spirv_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| u32::from_le_bytes(chunk))
+            .collect();
+        Self::from_spirv_words(context, label, &words, binding_count, dispatch_size)
+    }
+
+    fn from_spirv_words(
+        context: &GpuContext,
+        label: &str,
+        words: &[u32],
+        binding_count: usize,
+        dispatch_size: [usize; 2],
     ) -> Result<Self> {
         if binding_count == 0 {
             return Err(internal(format!("{label} has no WGSL bindings")));
@@ -941,26 +1008,16 @@ impl Kernel {
                 return Err(vk_error("pipeline-layout creation", error));
             }
         };
-        let shader_result = (|| {
-            let words = if conforming {
-                compile_vulkan_11_conforming(source, label)?
-            } else {
-                compile_vulkan_11(source, label)?
-            };
-            unsafe {
-                device
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-            }
-            .map_err(|error| vk_error("shader-module creation", error))
-        })();
-        let shader = match shader_result {
+        let shader = match unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+        } {
             Ok(shader) => shader,
             Err(error) => {
                 unsafe {
                     device.destroy_pipeline_layout(pipeline_layout, None);
                     device.destroy_descriptor_set_layout(descriptor_layout, None);
                 }
-                return Err(error);
+                return Err(vk_error("shader-module creation", error));
             }
         };
         let stages = [vk::PipelineShaderStageCreateInfo::default()
@@ -990,8 +1047,23 @@ impl Kernel {
             pipeline_layout,
             pipeline,
             binding_count,
-            dispatch_size: [8, 8],
+            dispatch_size,
         })
+    }
+
+    fn new_internal(
+        context: &GpuContext,
+        label: &str,
+        source: &str,
+        binding_count: usize,
+        conforming: bool,
+    ) -> Result<Self> {
+        let words = if conforming {
+            compile_vulkan_11_conforming(source, label)?
+        } else {
+            compile_vulkan_11(source, label)?
+        };
+        Self::from_spirv_words(context, label, &words, binding_count, [8, 8])
     }
 
     /// Dispatch one kernel using its logical extent divisor and wait for its
@@ -1117,10 +1189,20 @@ impl Drop for Kernel {
     }
 }
 
+/// Process-wide Vulkan loader handle. Keeping `libvulkan` loaded for the
+/// lifetime of the process avoids repeated `dlopen`/`dlclose` cycles across
+/// context lifecycles, which can exhaust glibc TLS slots or leave dangling
+/// ICD function pointers in vendor loaders.
+static VULKAN_ENTRY: OnceLock<Option<ash::Entry>> = OnceLock::new();
+
+fn vulkan_entry() -> Option<&'static ash::Entry> {
+    VULKAN_ENTRY
+        .get_or_init(|| unsafe { ash::Entry::load() }.ok())
+        .as_ref()
+}
+
 /// A headless direct Vulkan 1.1 compute device.
 pub struct GpuContext {
-    #[allow(dead_code)]
-    entry: ash::Entry,
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
     context_id: u64,
@@ -1149,6 +1231,7 @@ pub struct GpuContext {
     timestamp_period_ns: f32,
     kernel: OnceLock<std::result::Result<Kernel, String>>,
     effects: OnceLock<std::result::Result<crate::pipeline::EffectsKernels, String>>,
+    balanced_kernels: Mutex<BTreeMap<&'static str, Arc<Kernel>>>,
 }
 
 impl GpuContext {
@@ -1159,7 +1242,7 @@ impl GpuContext {
     }
 
     pub fn with_options(options: &GpuContextOptions) -> Option<Self> {
-        let entry = unsafe { ash::Entry::load() }.ok()?;
+        let entry = vulkan_entry()?;
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"spektrafilm")
             .application_version(1)
@@ -1173,18 +1256,14 @@ impl GpuContext {
             )
         }
         .ok()?;
-        let context = Self::create(entry, &instance, options);
+        let context = Self::create(&instance, options);
         if context.is_none() {
             unsafe { instance.destroy_instance(None) };
         }
         context
     }
 
-    fn create(
-        entry: ash::Entry,
-        instance: &ash::Instance,
-        options: &GpuContextOptions,
-    ) -> Option<Self> {
+    fn create(instance: &ash::Instance, options: &GpuContextOptions) -> Option<Self> {
         let physical_devices = unsafe { instance.enumerate_physical_devices() }.ok()?;
         let mut candidates = Vec::new();
         for physical_device in physical_devices {
@@ -1347,7 +1426,6 @@ impl GpuContext {
             .min(max_binding_bytes)
             .min(max_buffer_size);
         Some(Self {
-            entry,
             instance: instance.clone(),
             physical_device,
             context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -1376,6 +1454,7 @@ impl GpuContext {
             timestamp_period_ns: limits.timestamp_period,
             kernel: OnceLock::new(),
             effects: OnceLock::new(),
+            balanced_kernels: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1586,12 +1665,38 @@ impl GpuContext {
         Ok(())
     }
 
+    pub(crate) fn balanced_kernel(
+        &self,
+        key: &'static str,
+        spirv_bytes: &[u8],
+        binding_count: usize,
+        dispatch_size: [usize; 2],
+    ) -> Result<Arc<Kernel>> {
+        if let Ok(cache) = self.balanced_kernels.lock() {
+            if let Some(kernel) = cache.get(key) {
+                return Ok(Arc::clone(kernel));
+            }
+        }
+        let compiled = Arc::new(Kernel::from_spirv(
+            self,
+            key,
+            spirv_bytes,
+            binding_count,
+            dispatch_size,
+        )?);
+        let mut cache = self
+            .balanced_kernels
+            .lock()
+            .map_err(|_| internal("balanced kernel cache lock is poisoned"))?;
+        Ok(Arc::clone(cache.entry(key).or_insert(compiled)))
+    }
+
     pub(crate) fn allocate_backing(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<Arc<BufferBacking>> {
-        self.allocate_backing_impl(size, usage, true)
+        self.allocate_backing_impl(size, usage, MemoryPreference::HostCoherent)
     }
 
     /// Allocate frame intermediates in device-local memory when the adapter
@@ -1601,14 +1706,14 @@ impl GpuContext {
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<Arc<BufferBacking>> {
-        self.allocate_backing_impl(size, usage, false)
+        self.allocate_backing_impl(size, usage, MemoryPreference::DeviceOnly)
     }
 
     fn allocate_backing_impl(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
-        host_access: bool,
+        preference: MemoryPreference,
     ) -> Result<Arc<BufferBacking>> {
         if size == 0 {
             return Err(Error::InvalidParameter(
@@ -1644,8 +1749,12 @@ impl GpuContext {
             self.instance
                 .get_physical_device_memory_properties(self.physical_device)
         };
-        let host_flags =
+        let host_coherent =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let host_cached =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
+        let host_cached_coherent = host_coherent | vk::MemoryPropertyFlags::HOST_CACHED;
+        let device_host_coherent = vk::MemoryPropertyFlags::DEVICE_LOCAL | host_coherent;
         let find_memory_type = |required| {
             (0..memory_properties.memory_type_count).find(|index| {
                 requirements.memory_type_bits & (1 << index) != 0
@@ -1654,22 +1763,33 @@ impl GpuContext {
                         .contains(required)
             })
         };
-        let memory_type = if host_access {
-            find_memory_type(host_flags)
-        } else {
-            // Some unified-memory adapters expose only host-visible device
-            // memory. That remains a GPU allocation, not a CPU-model fallback.
-            find_memory_type(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .or_else(|| find_memory_type(host_flags))
+        let host_access = preference != MemoryPreference::DeviceOnly;
+        let memory_type = match preference {
+            MemoryPreference::HostCoherent => find_memory_type(host_coherent),
+            MemoryPreference::HostUpload => {
+                find_memory_type(device_host_coherent).or_else(|| find_memory_type(host_coherent))
+            }
+            MemoryPreference::HostReadback => find_memory_type(host_cached_coherent)
+                .or_else(|| find_memory_type(host_cached))
+                .or_else(|| find_memory_type(host_coherent)),
+            MemoryPreference::DeviceOnly => {
+                // Some unified-memory adapters expose only host-visible device
+                // memory. That remains a GPU allocation, not a CPU-model fallback.
+                find_memory_type(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .or_else(|| find_memory_type(host_coherent))
+            }
         };
         let Some(memory_type) = memory_type else {
             unsafe { self.device.destroy_buffer(raw, None) };
             return Err(internal(if host_access {
-                "no host-coherent Vulkan memory for a compute buffer"
+                "no host-visible Vulkan memory for a compute buffer"
             } else {
                 "no compatible Vulkan memory for a GPU-only compute buffer"
             }));
         };
+        let coherent = memory_properties.memory_types[memory_type as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
         let memory = match unsafe {
             self.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -1714,6 +1834,7 @@ impl GpuContext {
             raw,
             memory,
             mapped,
+            coherent,
             size: requirements.size,
         }))
     }
@@ -1723,6 +1844,35 @@ impl GpuContext {
             size,
             usage,
             self.allocate_backing(size, usage)?,
+        ))
+    }
+
+    /// Host-visible upload buffer preferring device-local UMA memory when
+    /// exposed so compute stages reading/updating it get device-local bandwidth.
+    pub(crate) fn upload_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<GpuBuffer> {
+        Ok(GpuBuffer::eager(
+            size,
+            usage,
+            self.allocate_backing_impl(size, usage, MemoryPreference::HostUpload)?,
+        ))
+    }
+
+    /// Host-visible readback buffer preferring `HOST_CACHED` memory so ARM CPU
+    /// reads avoid slow uncached/write-combined stalls. Callers must invoke
+    /// `invalidate_host_cache` after GPU completion and before host reads.
+    pub(crate) fn readback_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<GpuBuffer> {
+        Ok(GpuBuffer::eager(
+            size,
+            usage,
+            self.allocate_backing_impl(size, usage, MemoryPreference::HostReadback)?,
         ))
     }
 
@@ -1931,6 +2081,9 @@ impl Drop for GpuContext {
         }
         drop(self.kernel.take());
         drop(self.effects.take());
+        if let Ok(mut cache) = self.balanced_kernels.lock() {
+            cache.clear();
+        }
         self.flush_pipeline_cache();
         unsafe {
             if self.pipeline_cache != vk::PipelineCache::null() {
@@ -1942,6 +2095,14 @@ impl Drop for GpuContext {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryPreference {
+    HostCoherent,
+    HostUpload,
+    HostReadback,
+    DeviceOnly,
 }
 
 fn supported_timestamp_properties(valid_bits: u32, period_ns: f32) -> Option<(u32, f32)> {

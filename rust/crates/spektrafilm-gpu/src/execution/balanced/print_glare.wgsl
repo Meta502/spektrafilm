@@ -74,27 +74,24 @@ fn philox4x32_10(counter_in: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
     return counter;
 }
 
-fn random_u32(channel: u32, sublayer: u32, pixel: u32, draw: u32) -> u32 {
+fn uniform_from_u32(word: u32) -> f32 {
+    return (f32(word >> 8u) + 0.5) * INV_2_24;
+}
+
+fn normal_draw_zero(channel: u32, sublayer: u32, pixel: u32) -> f32 {
     let coordinates = ((channel & 0xffffu) << 16u) | (sublayer & 0xffffu);
-    let counter = vec4<u32>(EFFECT_GLARE, coordinates, pixel, draw >> 2u);
-    let block = philox4x32_10(counter, vec2<u32>(params.seed_lo, params.seed_hi));
-    return block[draw & 3u];
-}
-
-fn uniform_open(channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
-    let integer = random_u32(channel, sublayer, pixel, draw) >> 8u;
-    return (f32(integer) + 0.5) * INV_2_24;
-}
-
-fn normal_draw(channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
-    let u1 = uniform_open(channel, sublayer, pixel, draw);
-    let u2 = uniform_open(channel, sublayer, pixel, draw + 1u);
+    let block = philox4x32_10(
+        vec4<u32>(EFFECT_GLARE, coordinates, pixel, 0u),
+        vec2<u32>(params.seed_lo, params.seed_hi),
+    );
+    let u1 = uniform_from_u32(block.x);
+    let u2 = uniform_from_u32(block.y);
     return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
 }
 
-// One scalar draw is replicated onto all three XYZ components, exactly as the
-// Reference field does. The lognormal is parameterized by its mean and
-// deviation so roughness keeps its relative meaning.
+// One scalar draw is shared across all three XYZ components, matching the
+// Reference field. The lognormal is parameterized by its mean and deviation
+// so roughness keeps its relative meaning.
 fn glare_field(pixel: u32) -> f32 {
     let mean = params.percent;
     let deviation = params.roughness * params.percent;
@@ -107,7 +104,7 @@ fn glare_field(pixel: u32) -> f32 {
     if (sigma2 < 1.0e-12) {
         return exp(mu);
     }
-    return exp(mu + sqrt(sigma2) * normal_draw(0u, 0u, pixel, 0u));
+    return exp(mu + sqrt(sigma2) * normal_draw_zero(0u, 0u, pixel));
 }
 
 // scipy.ndimage mode='reflect', shared with the Reference filter kernel.
@@ -136,45 +133,35 @@ fn main(
 
     if (params.operation == OP_FIELD) {
         let value = glare_field(pixel);
-        if (!finite_value(value)) {
-            destination[base] = bitcast<f32>(0x7fc00000u);
-            destination[base + 1u] = bitcast<f32>(0x7fc00000u);
-            destination[base + 2u] = bitcast<f32>(0x7fc00000u);
-            return;
-        }
-        destination[base] = value;
-        destination[base + 1u] = value;
-        destination[base + 2u] = value;
+        destination[pixel] = select(bitcast<f32>(0x7fc00000u), value, finite_value(value));
         return;
     }
 
     if (params.operation == OP_VERTICAL) {
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            var sum = 0.0;
-            for (var tap = 0u; tap <= 2u * params.radius; tap += 1u) {
-                let y = reflect_index(
-                    i32(absolute.y) + i32(tap) - i32(params.radius),
-                    i32(params.height),
-                );
-                sum += source[(y * params.width + absolute.x) * 3u + channel]
-                    * kernel_weight(tap);
-            }
-            destination[base + channel] = sum;
+        var sum = 0.0;
+        for (var tap = 0u; tap <= 2u * params.radius; tap += 1u) {
+            let y = reflect_index(
+                i32(absolute.y) + i32(tap) - i32(params.radius),
+                i32(params.height),
+            );
+            sum += source[y * params.width + absolute.x] * kernel_weight(tap);
         }
+        destination[pixel] = sum;
         return;
     }
 
     if (params.operation == OP_ADD) {
-        // IIR branch: destination already holds the blurred field.
+        // IIR branch: `scratch` holds the scalar blurred glare field, keeping
+        // the RGB write to `destination` completely race-free.
+        let field = scratch[pixel];
+        let amount = field / 100.0;
         for (var channel = 0u; channel < 3u; channel += 1u) {
             let log_xyz = source[base + channel];
-            let field = destination[base + channel];
             if (!finite_value(log_xyz) || !finite_value(field)) {
                 destination[base + channel] = bitcast<f32>(0x7fc00000u);
                 continue;
             }
             let linear_xyz = exp(log_xyz * LN10);
-            let amount = field / 100.0;
             let result = linear_xyz + amount * params.illuminant_xyz[channel];
             if (!finite_value(result)) {
                 destination[base + channel] = bitcast<f32>(0x7fc00000u);
@@ -186,23 +173,22 @@ fn main(
     }
 
     if (params.operation == OP_HORIZONTAL_ADD) {
+        var sum = 0.0;
+        for (var tap = 0u; tap <= 2u * params.radius; tap += 1u) {
+            let x = reflect_index(
+                i32(absolute.x) + i32(tap) - i32(params.radius),
+                i32(params.width),
+            );
+            sum += scratch[absolute.y * params.width + x] * kernel_weight(tap);
+        }
+        let amount = sum / 100.0;
         for (var channel = 0u; channel < 3u; channel += 1u) {
-            var sum = 0.0;
-            for (var tap = 0u; tap <= 2u * params.radius; tap += 1u) {
-                let x = reflect_index(
-                    i32(absolute.x) + i32(tap) - i32(params.radius),
-                    i32(params.width),
-                );
-                sum += scratch[(absolute.y * params.width + x) * 3u + channel]
-                    * kernel_weight(tap);
-            }
             let log_xyz = source[base + channel];
-            if (!finite_value(log_xyz)) {
+            if (!finite_value(log_xyz) || !finite_value(sum)) {
                 destination[base + channel] = bitcast<f32>(0x7fc00000u);
                 continue;
             }
             let linear_xyz = exp(log_xyz * LN10);
-            let amount = sum / 100.0;
             let result = linear_xyz + amount * params.illuminant_xyz[channel];
             if (!finite_value(result)) {
                 destination[base + channel] = bitcast<f32>(0x7fc00000u);

@@ -1,3 +1,10 @@
+// Balanced separable fitted halation pass.
+//
+// Keeps shared memory compact (2,064 B for the fitted tap table only) so
+// mobile GPUs (e.g. Adreno 710 with 32 KiB LM/SP) run at full wave occupancy
+// while L1/UCHE serves the coalesced neighbor reads. Interior pixels skip
+// reflected-index modulo arithmetic entirely and process RGB together.
+
 struct HalationPassParams {
     width: u32,
     height: u32,
@@ -23,7 +30,11 @@ struct HalationPassParams {
 
 const MAX_RADIUS: u32 = 128u;
 const AXIS_STRIDE: u32 = 129u;
+
+var<workgroup> wg_taps: array<vec4<f32>, 129>;
+
 fn reflect_index(value: i32, size: i32) -> u32 {
+    if (value >= 0 && value < size) { return u32(value); }
     if (size <= 1) { return 0u; }
     let period = 2 * size;
     var wrapped = value % period;
@@ -31,54 +42,114 @@ fn reflect_index(value: i32, size: i32) -> u32 {
     if (wrapped >= size) { wrapped = period - 1 - wrapped; }
     return u32(wrapped);
 }
-fn sample(pixel: vec2<u32>, channel: u32) -> f32 {
-    let index = (pixel.y * params.width + pixel.x) * 3u + channel;
-    return source[index];
+
+fn load_rgb_at(base: u32) -> vec3<f32> {
+    return vec3<f32>(source[base], source[base + 1u], source[base + 2u]);
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn main(
     @builtin(workgroup_id) workgroup: vec3<u32>,
     @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
 ) {
+    let radii = params.scatter_radii;
+    let max_r = min(MAX_RADIUS, max(radii.x, max(radii.y, radii.z)));
+    let table_base = params.kernel_offset + params.bounce * AXIS_STRIDE;
+
+    for (var i = tid; i <= max_r; i += 64u) {
+        wg_taps[i] = fitted_taps[table_base + i];
+    }
+    workgroupBarrier();
+
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
     if (absolute.x >= params.width || absolute.y >= params.height) { return; }
     let base = (absolute.y * params.width + absolute.x) * 3u;
-    let radii = params.scatter_radii;
-    let table_base = params.kernel_offset + params.bounce * AXIS_STRIDE;
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        var filtered = fitted_taps[table_base][channel] * sample(absolute, channel);
-        for (var offset = 1u; offset <= MAX_RADIUS; offset += 1u) {
-            if (offset <= radii[channel]) {
-                let delta = i32(offset);
-                var low = absolute;
-                var high = absolute;
-                if (params.axis == 0u) {
-                    low.x = reflect_index(i32(absolute.x) - delta, i32(params.width));
-                    high.x = reflect_index(i32(absolute.x) + delta, i32(params.width));
-                } else {
-                    low.y = reflect_index(i32(absolute.y) - delta, i32(params.height));
-                    high.y = reflect_index(i32(absolute.y) + delta, i32(params.height));
-                }
-                let weight = fitted_taps[table_base + offset][channel];
-                filtered += weight * (sample(low, channel) + sample(high, channel));
+    let stride = select(params.width * 3u, 3u, params.axis == 0u);
+    let coord = select(absolute.y, absolute.x, params.axis == 0u);
+    let extent = select(params.height, params.width, params.axis == 0u);
+
+    var filtered = wg_taps[0].xyz * load_rgb_at(base);
+    if (coord >= max_r && coord + max_r < extent) {
+        // Interior fast path: zero modulo/reflection and single offset arithmetic.
+        var low_base = base;
+        var high_base = base;
+        for (var offset = 1u; offset <= max_r; offset += 1u) {
+            low_base -= stride;
+            high_base += stride;
+            let tap = wg_taps[offset];
+            if (offset <= radii.x) {
+                filtered.x += tap.x * (source[low_base] + source[high_base]);
+            }
+            if (offset <= radii.y) {
+                filtered.y += tap.y * (source[low_base + 1u] + source[high_base + 1u]);
+            }
+            if (offset <= radii.z) {
+                filtered.z += tap.z * (source[low_base + 2u] + source[high_base + 2u]);
             }
         }
-        if (params.pad0 != 0u) {
-            filtered *= params.weights[channel];
+    } else {
+        let size = i32(extent);
+        let row_base = absolute.y * params.width * 3u;
+        let col_base = absolute.x * 3u;
+        let row_stride = params.width * 3u;
+        for (var offset = 1u; offset <= max_r; offset += 1u) {
+            let delta = i32(offset);
+            let low_c = reflect_index(i32(coord) - delta, size);
+            let high_c = reflect_index(i32(coord) + delta, size);
+            let low_base = select(low_c * row_stride + col_base, row_base + low_c * 3u, params.axis == 0u);
+            let high_base = select(high_c * row_stride + col_base, row_base + high_c * 3u, params.axis == 0u);
+            let tap = wg_taps[offset];
+            if (offset <= radii.x) {
+                filtered.x += tap.x * (source[low_base] + source[high_base]);
+            }
+            if (offset <= radii.y) {
+                filtered.y += tap.y * (source[low_base + 1u] + source[high_base + 1u]);
+            }
+            if (offset <= radii.z) {
+                filtered.z += tap.z * (source[low_base + 2u] + source[high_base + 2u]);
+            }
         }
-        if (params.compose == 1u) {
-            filtered += accumulation_source[base + channel];
-        } else if (params.compose == 2u) {
-            filtered += params.identity[channel] * compose_source[base + channel];
-        } else if (params.compose == 3u) {
-            filtered = (compose_source[base + channel] + params.amount[channel] * filtered)
-                / params.divisor[channel];
-        } else if (params.compose == 4u) {
-            let accumulated = accumulation_source[base + channel] + filtered;
-            filtered = (compose_source[base + channel] + params.amount[channel] * accumulated)
-                / params.divisor[channel];
-        }
-        destination[base + channel] = filtered;
     }
+
+    if (params.pad0 != 0u) {
+        filtered *= params.weights.xyz;
+    }
+    if (params.compose == 1u) {
+        let acc = vec3<f32>(
+            accumulation_source[base],
+            accumulation_source[base + 1u],
+            accumulation_source[base + 2u],
+        );
+        filtered += acc;
+    } else if (params.compose == 2u) {
+        let comp = vec3<f32>(
+            compose_source[base],
+            compose_source[base + 1u],
+            compose_source[base + 2u],
+        );
+        filtered += params.identity.xyz * comp;
+    } else if (params.compose == 3u) {
+        let comp = vec3<f32>(
+            compose_source[base],
+            compose_source[base + 1u],
+            compose_source[base + 2u],
+        );
+        filtered = (comp + params.amount.xyz * filtered) / params.divisor.xyz;
+    } else if (params.compose == 4u) {
+        let acc = vec3<f32>(
+            accumulation_source[base],
+            accumulation_source[base + 1u],
+            accumulation_source[base + 2u],
+        );
+        let comp = vec3<f32>(
+            compose_source[base],
+            compose_source[base + 1u],
+            compose_source[base + 2u],
+        );
+        filtered = (comp + params.amount.xyz * (acc + filtered)) / params.divisor.xyz;
+    }
+    destination[base] = filtered.x;
+    destination[base + 1u] = filtered.y;
+    destination[base + 2u] = filtered.z;
 }

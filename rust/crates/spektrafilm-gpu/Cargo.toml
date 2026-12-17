@@ -8,6 +8,7 @@ build = "build.rs"
 
 [build-dependencies]
 sha2 = "0.10"
+naga = { version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }
 
 [dependencies]
 sha2 = "0.10"

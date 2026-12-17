@@ -48,17 +48,20 @@ fn philox(counter_in: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
     }
     return counter;
 }
-fn random_u32(channel: u32, sublayer: u32, pixel: u32, draw: u32) -> u32 {
+fn philox_block(channel: u32, sublayer: u32, pixel: u32, block_index: u32) -> vec4<u32> {
     let coordinates = ((channel & 0xffffu) << 16u) | (sublayer & 0xffffu);
-    let block = philox(vec4<u32>(EFFECT_GRAIN, coordinates, pixel, draw >> 2u), vec2<u32>(params.seed_lo, params.seed_hi));
-    return block[draw & 3u];
+    return philox(
+        vec4<u32>(EFFECT_GRAIN, coordinates, pixel, block_index),
+        vec2<u32>(params.seed_lo, params.seed_hi),
+    );
 }
-fn uniform_open(channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
-    return (f32(random_u32(channel, sublayer, pixel, draw) >> 8u) + 0.5) * INV_2_24;
+fn uniform_from_u32(word: u32) -> f32 {
+    return (f32(word >> 8u) + 0.5) * INV_2_24;
 }
-fn normal_draw(channel: u32, sublayer: u32, pixel: u32, draw: u32) -> f32 {
-    let u1 = uniform_open(channel, sublayer, pixel, draw);
-    let u2 = uniform_open(channel, sublayer, pixel, draw + 1u);
+fn normal_draw_zero(channel: u32, sublayer: u32, pixel: u32) -> f32 {
+    let block = philox_block(channel, sublayer, pixel, 0u);
+    let u1 = uniform_from_u32(block.x);
+    let u2 = uniform_from_u32(block.y);
     return sqrt(-2.0 * log(u1)) * cos(TWO_PI * u2);
 }
 // Exact Poisson-thinning mean/variance, avoiding the seed-then-binomial pair.
@@ -77,14 +80,19 @@ fn balanced_poisson(lambda: f32, channel: u32, sublayer: u32, pixel: u32, valid:
     if (lambda < 30.0) {
         let limit = exp(-lambda);
         var product = 1.0;
+        var block = vec4<u32>(0u);
         for (var draw = 0u; draw < MAX_BALANCED_DRAWS; draw += 1u) {
-            product *= uniform_open(channel, sublayer, pixel, draw);
+            let lane = draw & 3u;
+            if (lane == 0u) {
+                block = philox_block(channel, sublayer, pixel, draw >> 2u);
+            }
+            product *= uniform_from_u32(block[lane]);
             if (product <= limit) { return draw; }
         }
         *valid = false;
         return 0u;
     }
-    let z = normal_draw(channel, sublayer, pixel, 0u);
+    let z = normal_draw_zero(channel, sublayer, pixel);
     let estimate = max(0.0, lambda + sqrt(lambda) * z);
     if (!finite_value(estimate) || estimate > MAX_BALANCED_COUNT) {
         *valid = false;

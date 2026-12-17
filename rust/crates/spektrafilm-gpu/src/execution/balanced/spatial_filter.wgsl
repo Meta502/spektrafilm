@@ -2,9 +2,14 @@
 //
 // One continuous area-integrated kernel serves the camera and scanner lens
 // blurs, the grain-density blur and the scanner unsharp mask. The recursive
-// branch is retained only for the legacy large-sigma Print-glare plan, whose
-// canonical revision is a separate ticket; no lens/scanner/grain filter switches
-// algorithm at a pixel-domain sigma threshold.
+// branch is retained for DIR couplers and legacy Print-glare. Setting
+// `params.scalar == 1u` selects single-channel scalar storage (`pixels` floats)
+// instead of interleaved RGB (`pixels * 3` floats), cutting bandwidth and
+// compute by 3x for layered grain dye clouds and Print glare.
+//
+// Shared memory is kept to 512 B (tap cache only) so mobile GPUs maintain full
+// wave occupancy across both FIR and IIR passes, while interior pixels take a
+// modulo-free stride fast path.
 
 struct SpatialFilterParams {
     width: u32,
@@ -14,7 +19,8 @@ struct SpatialFilterParams {
     sigma: f32,
     amount: f32,
     pad0: u32,
-    pad1: u32,
+    // 0 = interleaved RGB (3 floats/pixel), 1 = scalar (1 float/pixel)
+    scalar: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: SpatialFilterParams;
@@ -35,8 +41,12 @@ const OP_UNSHARP: u32 = 4u;
 const OP_IIR_VERTICAL_ACCUMULATE: u32 = 6u;
 const OP_FIR_HORIZONTAL_ACCUMULATE: u32 = 7u;
 
+const MAX_CACHED_TAPS: u32 = 128u;
+var<workgroup> wg_taps: array<f32, 128>;
+
 // scipy.ndimage mode='reflect', shared with the Reference filter kernel.
 fn reflect_index(value: i32, size: i32) -> u32 {
+    if (value >= 0 && value < size) { return u32(value); }
     if (size <= 1) { return 0u; }
     let period = 2 * size;
     var wrapped = value % period;
@@ -91,73 +101,211 @@ fn recurrence() -> vec4<f32> {
 fn main(
     @builtin(workgroup_id) workgroup: vec3<u32>,
     @builtin(local_invocation_id) local: vec3<u32>,
-    @builtin(global_invocation_id) global: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
     @builtin(num_workgroups) group_count: vec3<u32>,
 ) {
     if (params.operation == OP_FIR_VERTICAL) {
+        let tap_count = 2u * params.radius + 1u;
+        let cache_taps = tap_count <= MAX_CACHED_TAPS;
+        if (cache_taps) {
+            for (var i = tid; i < tap_count; i += 64u) {
+                wg_taps[i] = taps[i];
+            }
+            workgroupBarrier();
+        }
         let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
         if (absolute.x >= params.width || absolute.y >= params.height) { return; }
         let pixel = absolute.y * params.width + absolute.x;
-        for (var channel = 0u; channel < 3u; channel += 1u) {
+        let radius = i32(params.radius);
+        let h = i32(params.height);
+        let interior = absolute.y >= params.radius && absolute.y + params.radius < params.height;
+        if (params.scalar != 0u) {
             var sum = 0.0;
-            for (var tap = 0u; tap <= 2u * params.radius; tap += 1u) {
-                let y = reflect_index(
-                    i32(absolute.y) + i32(tap) - i32(params.radius),
-                    i32(params.height),
-                );
-                sum += source[(y * params.width + absolute.x) * 3u + channel] * taps[tap];
+            if (interior) {
+                var idx = (absolute.y - params.radius) * params.width + absolute.x;
+                if (cache_taps) {
+                    for (var tap = 0u; tap < tap_count; tap += 1u) {
+                        sum += source[idx] * wg_taps[tap];
+                        idx += params.width;
+                    }
+                } else {
+                    for (var tap = 0u; tap < tap_count; tap += 1u) {
+                        sum += source[idx] * taps[tap];
+                        idx += params.width;
+                    }
+                }
+            } else if (cache_taps) {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
+                    sum += source[y * params.width + absolute.x] * wg_taps[tap];
+                }
+            } else {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
+                    sum += source[y * params.width + absolute.x] * taps[tap];
+                }
             }
-            scratch[pixel * 3u + channel] = sum;
+            scratch[pixel] = sum;
+            return;
         }
+        var sum = vec3<f32>(0.0);
+        if (interior) {
+            var idx = (absolute.y - params.radius) * params.width + absolute.x;
+            if (cache_taps) {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    sum += load_pixel(idx) * wg_taps[tap];
+                    idx += params.width;
+                }
+            } else {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    sum += load_pixel(idx) * taps[tap];
+                    idx += params.width;
+                }
+            }
+        } else if (cache_taps) {
+            for (var tap = 0u; tap < tap_count; tap += 1u) {
+                let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
+                sum += load_pixel(y * params.width + absolute.x) * wg_taps[tap];
+            }
+        } else {
+            for (var tap = 0u; tap < tap_count; tap += 1u) {
+                let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
+                sum += load_pixel(y * params.width + absolute.x) * taps[tap];
+            }
+        }
+        store_scratch(pixel, sum);
         return;
     }
 
     if (params.operation == OP_FIR_HORIZONTAL
         || params.operation == OP_FIR_HORIZONTAL_ACCUMULATE) {
+        let tap_count = 2u * params.radius + 1u;
+        let cache_taps = tap_count <= MAX_CACHED_TAPS;
+        if (cache_taps) {
+            for (var i = tid; i < tap_count; i += 64u) {
+                wg_taps[i] = taps[i];
+            }
+            workgroupBarrier();
+        }
         let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
         if (absolute.x >= params.width || absolute.y >= params.height) { return; }
         let pixel = absolute.y * params.width + absolute.x;
-        for (var channel = 0u; channel < 3u; channel += 1u) {
+        let radius = i32(params.radius);
+        let w = i32(params.width);
+        let row_base = absolute.y * params.width;
+        let interior = absolute.x >= params.radius && absolute.x + params.radius < params.width;
+        if (params.scalar != 0u) {
             var sum = 0.0;
-            for (var tap = 0u; tap <= 2u * params.radius; tap += 1u) {
-                let x = reflect_index(
-                    i32(absolute.x) + i32(tap) - i32(params.radius),
-                    i32(params.width),
-                );
-                sum += scratch[(absolute.y * params.width + x) * 3u + channel] * taps[tap];
+            if (interior) {
+                let start = row_base + absolute.x - params.radius;
+                if (cache_taps) {
+                    for (var tap = 0u; tap < tap_count; tap += 1u) {
+                        sum += scratch[start + tap] * wg_taps[tap];
+                    }
+                } else {
+                    for (var tap = 0u; tap < tap_count; tap += 1u) {
+                        sum += scratch[start + tap] * taps[tap];
+                    }
+                }
+            } else if (cache_taps) {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    let x = reflect_index(i32(absolute.x) + i32(tap) - radius, w);
+                    sum += scratch[row_base + x] * wg_taps[tap];
+                }
+            } else {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    let x = reflect_index(i32(absolute.x) + i32(tap) - radius, w);
+                    sum += scratch[row_base + x] * taps[tap];
+                }
             }
             if (params.operation == OP_FIR_HORIZONTAL_ACCUMULATE) {
-                let index = pixel * 3u + channel;
-                let initial = select(destination[index], 0.0, params.pad0 == 1u);
-                destination[index] = initial + params.amount * sum;
+                let initial = select(destination[pixel], 0.0, params.pad0 == 1u);
+                destination[pixel] = initial + params.amount * sum;
             } else {
-                destination[pixel * 3u + channel] = sum;
+                destination[pixel] = sum;
             }
+            return;
+        }
+        var sum = vec3<f32>(0.0);
+        if (interior) {
+            let start = row_base + absolute.x - params.radius;
+            if (cache_taps) {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    sum += load_scratch(start + tap) * wg_taps[tap];
+                }
+            } else {
+                for (var tap = 0u; tap < tap_count; tap += 1u) {
+                    sum += load_scratch(start + tap) * taps[tap];
+                }
+            }
+        } else if (cache_taps) {
+            for (var tap = 0u; tap < tap_count; tap += 1u) {
+                let x = reflect_index(i32(absolute.x) + i32(tap) - radius, w);
+                sum += load_scratch(row_base + x) * wg_taps[tap];
+            }
+        } else {
+            for (var tap = 0u; tap < tap_count; tap += 1u) {
+                let x = reflect_index(i32(absolute.x) + i32(tap) - radius, w);
+                sum += load_scratch(row_base + x) * taps[tap];
+            }
+        }
+        if (params.operation == OP_FIR_HORIZONTAL_ACCUMULATE) {
+            let initial = select(load_destination(pixel), vec3<f32>(0.0), params.pad0 == 1u);
+            store_destination(pixel, initial + params.amount * sum);
+        } else {
+            store_destination(pixel, sum);
         }
         return;
     }
 
     if (params.operation == OP_IIR_HORIZONTAL) {
-        // Linearize the actual launch grid; a (1, H) launch covers each row
-        // exactly once and every invocation owns both dependent sweeps.
-        let row = global.y * group_count.x * 8u + global.x;
+        // Pack 64 rows per 8x8 workgroup so zero workgroups are wasted.
+        let row = (workgroup.y * group_count.x + workgroup.x) * 64u + tid;
         if (row >= params.height) { return; }
         let coefficients = recurrence();
         let b = coefficients.x;
         let b1 = coefficients.y;
         let b2 = coefficients.z;
         let b3 = coefficients.w;
-        var w1 = load_pixel(row * params.width);
+        let row_base = row * params.width;
+        if (params.scalar != 0u) {
+            var w1 = source[row_base];
+            var w2 = w1;
+            var w3 = w1;
+            for (var x = 0u; x < params.width; x += 1u) {
+                let w = b * source[row_base + x] + b1 * w1 + b2 * w2 + b3 * w3;
+                scratch[row_base + x] = w;
+                w3 = w2;
+                w2 = w1;
+                w1 = w;
+            }
+            let tail = scratch[row_base + params.width - 1u];
+            w1 = tail;
+            w2 = tail;
+            w3 = tail;
+            var x = params.width;
+            while (x > 0u) {
+                x -= 1u;
+                let pixel = row_base + x;
+                let w = b * scratch[pixel] + b1 * w1 + b2 * w2 + b3 * w3;
+                scratch[pixel] = w;
+                w3 = w2;
+                w2 = w1;
+                w1 = w;
+            }
+            return;
+        }
+        var w1 = load_pixel(row_base);
         var w2 = w1;
         var w3 = w1;
         for (var x = 0u; x < params.width; x += 1u) {
-            let w = b * load_pixel(row * params.width + x) + b1 * w1 + b2 * w2 + b3 * w3;
-            store_scratch(row * params.width + x, w);
+            let w = b * load_pixel(row_base + x) + b1 * w1 + b2 * w2 + b3 * w3;
+            store_scratch(row_base + x, w);
             w3 = w2;
             w2 = w1;
             w1 = w;
         }
-        let last = row * params.width + params.width - 1u;
+        let last = row_base + params.width - 1u;
         let tail = load_scratch(last);
         w1 = tail;
         w2 = tail;
@@ -165,7 +313,7 @@ fn main(
         var x = params.width;
         while (x > 0u) {
             x -= 1u;
-            let pixel = row * params.width + x;
+            let pixel = row_base + x;
             let w = b * load_scratch(pixel) + b1 * w1 + b2 * w2 + b3 * w3;
             store_scratch(pixel, w);
             w3 = w2;
@@ -178,22 +326,58 @@ fn main(
     if (params.operation == OP_IIR_VERTICAL
         || params.operation == OP_IIR_VERTICAL_ACCUMULATE) {
         let accumulate = params.operation == OP_IIR_VERTICAL_ACCUMULATE;
-        let column = global.y * group_count.x * 8u + global.x;
+        let column = (workgroup.y * group_count.x + workgroup.x) * 64u + tid;
         if (column >= params.width) { return; }
         let coefficients = recurrence();
         let b = coefficients.x;
         let b1 = coefficients.y;
         let b2 = coefficients.z;
         let b3 = coefficients.w;
+        if (params.scalar != 0u) {
+            var w1 = scratch[column];
+            var w2 = w1;
+            var w3 = w1;
+            for (var y = 0u; y < params.height; y += 1u) {
+                let pixel = y * params.width + column;
+                let w = b * scratch[pixel] + b1 * w1 + b2 * w2 + b3 * w3;
+                if (accumulate) {
+                    scratch[pixel] = w;
+                } else {
+                    destination[pixel] = w;
+                }
+                w3 = w2;
+                w2 = w1;
+                w1 = w;
+            }
+            let last = (params.height - 1u) * params.width + column;
+            let tail = select(destination[last], scratch[last], accumulate);
+            w1 = tail;
+            w2 = tail;
+            w3 = tail;
+            var y = params.height;
+            while (y > 0u) {
+                y -= 1u;
+                let pixel = y * params.width + column;
+                let src_val = select(destination[pixel], scratch[pixel], accumulate);
+                let w = b * src_val + b1 * w1 + b2 * w2 + b3 * w3;
+                if (accumulate) {
+                    let initial = select(destination[pixel], 0.0, params.pad0 == 1u);
+                    destination[pixel] = initial + params.amount * w;
+                } else {
+                    destination[pixel] = w;
+                }
+                w3 = w2;
+                w2 = w1;
+                w1 = w;
+            }
+            return;
+        }
         var w1 = load_scratch(column);
         var w2 = w1;
         var w3 = w1;
         for (var y = 0u; y < params.height; y += 1u) {
             let pixel = y * params.width + column;
             let w = b * load_scratch(pixel) + b1 * w1 + b2 * w2 + b3 * w3;
-            // The accumulating path must keep the destination's previous
-            // mixture value, so its forward sweep overwrites the horizontal
-            // scratch in place (each pixel is read before it is written).
             if (accumulate) {
                 store_scratch(pixel, w);
             } else {
@@ -218,11 +402,8 @@ fn main(
                 accumulate,
             );
             if (accumulate) {
-                for (var channel = 0u; channel < 3u; channel += 1u) {
-                    let index = pixel * 3u + channel;
-                    let initial = select(destination[index], 0.0, params.pad0 == 1u);
-                    destination[index] = initial + params.amount * w[channel];
-                }
+                let initial = select(load_destination(pixel), vec3<f32>(0.0), params.pad0 == 1u);
+                store_destination(pixel, initial + params.amount * w);
             } else {
                 store_destination(pixel, w);
             }
@@ -237,14 +418,9 @@ fn main(
         let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
         if (absolute.x >= params.width || absolute.y >= params.height) { return; }
         let pixel = absolute.y * params.width + absolute.x;
-        let base = pixel * 3u;
-        // destination already holds the blurred copy; write the combined value
-        // per pixel so the in-place update is race-free.
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            let original = source[base + channel];
-            let blurred = destination[base + channel];
-            destination[base + channel] = original + params.amount * (original - blurred);
-        }
+        let original = load_pixel(pixel);
+        let blurred = load_destination(pixel);
+        store_destination(pixel, original + params.amount * (original - blurred));
         return;
     }
 }

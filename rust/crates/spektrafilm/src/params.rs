@@ -50,7 +50,23 @@ pub struct CameraParams {
     pub filter_uv: [f64; 3],
     pub filter_ir: [f64; 3],
     pub diffusion_filter: DiffusionFilterParams,
-    /// Explicit pre-film sensor chroma cleanup strength. Zero is a true
+    /// Automatic balanced two-stage pre-film sensor denoise. When enabled,
+    /// MobileBalanced inserts a luma-guided chroma bilateral pass followed by
+    /// a small luma-guided self-guided filter. Strength is derived from the
+    /// measured per-channel noise sigma and capture ISO inside the GPU stages.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensor_denoise: bool,
+    /// Capture ISO supplied by the mobile request for automatic sensor-denoise
+    /// scaling. Zero means unknown; it is not a recipe creative value.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sensor_denoise_iso: f64,
+    /// Camera2 `SENSOR_NOISE_PROFILE` mapped to RGB shot/read coefficients:
+    /// `[S_r, O_r, S_g, O_g, S_b, O_b]`, where local noise variance is
+    /// `S * signal + O` for normalized scene-linear signal. None falls back to
+    /// the device-resident Laplacian sigma estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_denoise_noise_profile: Option<[f64; 6]>,
+    /// Legacy explicit pre-film sensor chroma cleanup strength. Zero is a true
     /// bypass and is omitted from serialized/digested parameters so existing
     /// recipes keep their hashes.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -59,6 +75,10 @@ pub struct CameraParams {
 
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for CameraParams {
@@ -72,6 +92,9 @@ impl Default for CameraParams {
             filter_uv: [0.0, 410.0, 8.0],
             filter_ir: [0.0, 675.0, 15.0],
             diffusion_filter: DiffusionFilterParams::default(),
+            sensor_denoise: false,
+            sensor_denoise_iso: 0.0,
+            sensor_denoise_noise_profile: None,
             sensor_chroma_denoise: 0.0,
         }
     }

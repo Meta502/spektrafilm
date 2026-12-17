@@ -406,13 +406,30 @@ fn validate_dispatch_group_counts(
     Ok(())
 }
 
+enum ContextRef<'context> {
+    Borrowed(&'context GpuContext),
+    Owned(Arc<GpuContext>),
+}
+
+impl std::ops::Deref for ContextRef<'_> {
+    type Target = GpuContext;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(context) => context,
+            Self::Owned(context) => context,
+        }
+    }
+}
+
 /// A bounded sequence of Vulkan operations recorded before one queue submit.
 pub(crate) struct ComputeGraph<'context> {
-    context: &'context GpuContext,
     capacity: usize,
     operations: Vec<Operation>,
     timestamp_marks: Vec<TimestampMark>,
     submit_individually: bool,
+    // Kept last so recorded Arc<GpuBuffer> resources drop before an owned GpuContext.
+    context: ContextRef<'context>,
 }
 
 impl<'context> ComputeGraph<'context> {
@@ -423,12 +440,45 @@ impl<'context> ComputeGraph<'context> {
             ));
         }
         Ok(Self {
-            context,
+            context: ContextRef::Borrowed(context),
             capacity,
             operations: Vec::with_capacity(capacity),
             timestamp_marks: Vec::new(),
             submit_individually: false,
         })
+    }
+
+    pub(crate) fn new_owned(
+        context: Arc<GpuContext>,
+        capacity: usize,
+    ) -> Result<ComputeGraph<'static>> {
+        if capacity == 0 {
+            return Err(Error::InvalidParameter(
+                "a Vulkan compute graph needs at least one operation slot".to_string(),
+            ));
+        }
+        Ok(ComputeGraph {
+            context: ContextRef::Owned(context),
+            capacity,
+            operations: Vec::with_capacity(capacity),
+            timestamp_marks: Vec::new(),
+            submit_individually: false,
+        })
+    }
+
+    pub(crate) fn ensure_capacity(&mut self, additional: usize) -> Result<()> {
+        let needed = self
+            .operations
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| {
+                Error::Unsupported("Vulkan compute graph operation count overflow".to_string())
+            })?;
+        if needed > self.capacity {
+            self.capacity = needed;
+            self.operations.reserve(additional);
+        }
+        Ok(())
     }
 
     /// Execute every operation in its own fenced submission without changing
@@ -623,9 +673,9 @@ impl<'context> ComputeGraph<'context> {
 
         let deferred = DeferredPlan::new(&self.operations)?;
         // Kept in scope through submission in addition to the Arc-owned views.
-        let _deferred_backings = deferred.bind(self.context)?;
+        let _deferred_backings = deferred.bind(&self.context)?;
         // No Vulkan descriptor pool/set exists before all deferred views are bound.
-        let descriptor_pool = DescriptorPool::new(self.context, &self.operations)?;
+        let descriptor_pool = DescriptorPool::new(&self.context, &self.operations)?;
         let mut recorded = Vec::with_capacity(self.operations.len());
         for operation in &self.operations {
             match operation {
@@ -763,7 +813,7 @@ impl<'context> ComputeGraph<'context> {
         // No query object exists on the normal production path. Automatic frame
         // begin/end queries make an unmarked graph useful as well.
         let timestamp_queries = if timestamps_enabled {
-            TimestampQueryPool::new(self.context, self.timestamp_marks.len() + 2)
+            TimestampQueryPool::new(&self.context, self.timestamp_marks.len() + 2)
         } else {
             None
         };

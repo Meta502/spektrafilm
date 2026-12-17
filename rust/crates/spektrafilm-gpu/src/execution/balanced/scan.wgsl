@@ -23,15 +23,21 @@ struct SpectrumParams {
 
 const LOG10: f32 = 2.302585092994046;
 
+var<workgroup> wg_base: array<f32, 81>;
+var<workgroup> wg_illum: array<f32, 81>;
+var<workgroup> wg_chan: array<f32, 243>;
+var<workgroup> wg_resp: array<f32, 243>;
+
 fn is_nan(value: f32) -> bool {
     let bits = bitcast<u32>(value);
     return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u;
 }
 fn finite(value: f32) -> bool { return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u; }
 fn reject_pixel(base: u32) {
-    for (var channel = 0u; channel < 3u; channel += 1u) {
-        output_xyz[base + channel] = bitcast<f32>(0x7fc00000u);
-    }
+    let qnan = bitcast<f32>(0x7fc00000u);
+    output_xyz[base] = qnan;
+    output_xyz[base + 1u] = qnan;
+    output_xyz[base + 2u] = qnan;
 }
 
 fn kahan_add(sum: f32, value: f32, compensation: f32) -> vec2<f32> {
@@ -44,7 +50,23 @@ fn kahan_add(sum: f32, value: f32, compensation: f32) -> vec2<f32> {
 fn main(
     @builtin(workgroup_id) workgroup: vec3<u32>,
     @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
 ) {
+    let cached = params.bands <= 81u;
+    if (cached) {
+        let bands = params.bands;
+        let bands3 = bands * 3u;
+        for (var i = tid; i < bands; i += 64u) {
+            wg_base[i] = base_density[i];
+            wg_illum[i] = illuminant[i];
+        }
+        for (var i = tid; i < bands3; i += 64u) {
+            wg_chan[i] = channel_density[i];
+            wg_resp[i] = response_weights[i];
+        }
+        workgroupBarrier();
+    }
+
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
     if (absolute.x >= params.width || absolute.y >= params.height) { return; }
     let base = (absolute.y * params.width + absolute.x) * 3u;
@@ -55,20 +77,41 @@ fn main(
     }
     var integrated = vec3<f32>(0.0);
     var compensation = vec3<f32>(0.0);
-    for (var band = 0u; band < params.bands; band += 1u) {
-        var density = base_density[band];
-        var density_compensation = 0.0;
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            let contribution = kahan_add(density, cmy[channel] * channel_density[band * 3u + channel], density_compensation);
-            density = contribution.x;
-            density_compensation = contribution.y;
+    if (cached) {
+        for (var band = 0u; band < params.bands; band += 1u) {
+            let b3 = band * 3u;
+            var density = wg_base[band];
+            var density_compensation = 0.0;
+            for (var channel = 0u; channel < 3u; channel += 1u) {
+                let contribution = kahan_add(density, cmy[channel] * wg_chan[b3 + channel], density_compensation);
+                density = contribution.x;
+                density_compensation = contribution.y;
+            }
+            let raw_transmitted = exp(-density * LOG10) * wg_illum[band];
+            let transmitted = select(raw_transmitted, 0.0, is_nan(raw_transmitted));
+            for (var channel = 0u; channel < 3u; channel += 1u) {
+                let contribution = kahan_add(integrated[channel], transmitted * wg_resp[b3 + channel], compensation[channel]);
+                integrated[channel] = contribution.x;
+                compensation[channel] = contribution.y;
+            }
         }
-        let raw_transmitted = exp(-density * LOG10) * illuminant[band];
-        let transmitted = select(raw_transmitted, 0.0, is_nan(raw_transmitted));
-        for (var channel = 0u; channel < 3u; channel += 1u) {
-            let contribution = kahan_add(integrated[channel], transmitted * response_weights[band * 3u + channel], compensation[channel]);
-            integrated[channel] = contribution.x;
-            compensation[channel] = contribution.y;
+    } else {
+        for (var band = 0u; band < params.bands; band += 1u) {
+            let b3 = band * 3u;
+            var density = base_density[band];
+            var density_compensation = 0.0;
+            for (var channel = 0u; channel < 3u; channel += 1u) {
+                let contribution = kahan_add(density, cmy[channel] * channel_density[b3 + channel], density_compensation);
+                density = contribution.x;
+                density_compensation = contribution.y;
+            }
+            let raw_transmitted = exp(-density * LOG10) * illuminant[band];
+            let transmitted = select(raw_transmitted, 0.0, is_nan(raw_transmitted));
+            for (var channel = 0u; channel < 3u; channel += 1u) {
+                let contribution = kahan_add(integrated[channel], transmitted * response_weights[b3 + channel], compensation[channel]);
+                integrated[channel] = contribution.x;
+                compensation[channel] = contribution.y;
+            }
         }
     }
     var output_linear = vec3<f32>(0.0);

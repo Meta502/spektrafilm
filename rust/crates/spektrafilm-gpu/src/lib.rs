@@ -83,4 +83,8 @@ mod shader_bundle {
     include!(concat!(env!("OUT_DIR"), "/shader_bundle.rs"));
 }
 
+pub(crate) mod balanced_spirv {
+    include!(concat!(env!("OUT_DIR"), "/balanced_spirv.rs"));
+}
+
 pub use shader_bundle::SHADER_BUNDLE_SHA256;
