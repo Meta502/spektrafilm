@@ -56,9 +56,10 @@ mod pipeline_cache;
 
 pub use backend::{
     configure_pipeline_cache_dir, gpu_available, gpu_info, is_pointwise,
-    max_mobile_balanced_dimension, plan_mobile_balanced_geometry, prewarm_diffusion_gpu,
-    prewarm_gpu, simulate_gpu, simulate_gpu_effects, simulate_gpu_owned,
-    simulate_gpu_owned_with_adapter, simulate_mobile_balanced_gpu_owned,
+    max_mobile_balanced_dimension, plan_mobile_balanced_geometry,
+    plan_mobile_balanced_geometry_with_input, prewarm_diffusion_gpu, prewarm_gpu, simulate_gpu,
+    simulate_gpu_effects, simulate_gpu_owned, simulate_gpu_owned_with_adapter,
+    simulate_mobile_balanced_gpu_owned, simulate_mobile_balanced_gpu_owned_decoded,
     simulate_mobile_balanced_gpu_owned_f32, simulate_with_backend, simulate_with_backend_owned,
     Backend, BackendUsed, BalancedGeometryAdmissionError, BalancedGeometryPlan, GpuOptions,
     GpuPrewarmReport,
@@ -72,7 +73,7 @@ pub use context::{
     GpuContextOptions, PipelineCacheStatus as GpuPipelineCacheStatus,
     PowerPreference as GpuPowerPreference,
 };
-pub use execution::BalancedOutput;
+pub use execution::{BalancedOutput, FrameInputMemory, ResourcePhases};
 pub use pipeline::{GpuPipeline, GrainGpuParams};
 
 mod reference;
