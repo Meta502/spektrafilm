@@ -131,6 +131,7 @@ class GpuMobileGateTest(unittest.TestCase):
             "modelRevision": 1,
             "preparedStages": 6,
             "executedStages": 6,
+            "sharedInputCanvas": False,
             "predictedOwnerBytes": {"frame_local_device": 16, "final_readback": 8},
             "actualOwnerBytes": {"frame_local_device": 32, "final_readback": 16},
         }
@@ -164,6 +165,7 @@ class GpuMobileGateTest(unittest.TestCase):
             "preparedStages": len(names),
             "executedStages": len(names),
             "stageNames": names,
+            "sharedInputCanvas": False,
             "predictedOwnerBytes": {},
             "actualOwnerBytes": {
                 "decoded_input": 48,
@@ -224,6 +226,7 @@ class GpuMobileGateTest(unittest.TestCase):
             "preparedStages": len(names),
             "executedStages": len(names),
             "stageNames": names,
+            "sharedInputCanvas": False,
             "predictedOwnerBytes": {},
             "actualOwnerBytes": {
                 "decoded_input": 48,
