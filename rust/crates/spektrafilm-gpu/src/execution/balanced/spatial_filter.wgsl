@@ -114,15 +114,18 @@ fn main(
             workgroupBarrier();
         }
         let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-        if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-        let pixel = absolute.y * params.width + absolute.x;
+        let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+        if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+        let storage_origin = vec2<u32>(tile_origin[2], tile_origin[3]);
+        let local_pos = local_pixel(absolute, storage_origin);
+        let pixel = local_pos.y * params.width + local_pos.x;
         let radius = i32(params.radius);
         let h = i32(params.height);
         let interior = absolute.y >= params.radius && absolute.y + params.radius < params.height;
         if (params.scalar != 0u) {
             var sum = 0.0;
             if (interior) {
-                var idx = (absolute.y - params.radius) * params.width + absolute.x;
+                var idx = (absolute.y - params.radius - storage_origin.y) * params.width + local_pos.x;
                 if (cache_taps) {
                     for (var tap = 0u; tap < tap_count; tap += 1u) {
                         sum += source[idx] * wg_taps[tap];
@@ -136,13 +139,13 @@ fn main(
                 }
             } else if (cache_taps) {
                 for (var tap = 0u; tap < tap_count; tap += 1u) {
-                    let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
-                    sum += source[y * params.width + absolute.x] * wg_taps[tap];
+                    let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h) - storage_origin.y;
+                    sum += source[y * params.width + local_pos.x] * wg_taps[tap];
                 }
             } else {
                 for (var tap = 0u; tap < tap_count; tap += 1u) {
-                    let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
-                    sum += source[y * params.width + absolute.x] * taps[tap];
+                    let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h) - storage_origin.y;
+                    sum += source[y * params.width + local_pos.x] * taps[tap];
                 }
             }
             scratch[pixel] = sum;
@@ -150,7 +153,7 @@ fn main(
         }
         var sum = vec3<f32>(0.0);
         if (interior) {
-            var idx = (absolute.y - params.radius) * params.width + absolute.x;
+            var idx = (absolute.y - params.radius - storage_origin.y) * params.width + local_pos.x;
             if (cache_taps) {
                 for (var tap = 0u; tap < tap_count; tap += 1u) {
                     sum += load_pixel(idx) * wg_taps[tap];
@@ -164,13 +167,13 @@ fn main(
             }
         } else if (cache_taps) {
             for (var tap = 0u; tap < tap_count; tap += 1u) {
-                let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
-                sum += load_pixel(y * params.width + absolute.x) * wg_taps[tap];
+                let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h) - storage_origin.y;
+                sum += load_pixel(y * params.width + local_pos.x) * wg_taps[tap];
             }
         } else {
             for (var tap = 0u; tap < tap_count; tap += 1u) {
-                let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h);
-                sum += load_pixel(y * params.width + absolute.x) * taps[tap];
+                let y = reflect_index(i32(absolute.y) + i32(tap) - radius, h) - storage_origin.y;
+                sum += load_pixel(y * params.width + local_pos.x) * taps[tap];
             }
         }
         store_scratch(pixel, sum);
@@ -188,16 +191,18 @@ fn main(
             workgroupBarrier();
         }
         let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-        if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-        let pixel = absolute.y * params.width + absolute.x;
+        let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+        if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+        let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+        let pixel = local_pos.y * params.width + local_pos.x;
         let radius = i32(params.radius);
         let w = i32(params.width);
-        let row_base = absolute.y * params.width;
+        let row_base = local_pos.y * params.width;
         let interior = absolute.x >= params.radius && absolute.x + params.radius < params.width;
         if (params.scalar != 0u) {
             var sum = 0.0;
             if (interior) {
-                let start = row_base + absolute.x - params.radius;
+                let start = row_base + local_pos.x - params.radius;
                 if (cache_taps) {
                     for (var tap = 0u; tap < tap_count; tap += 1u) {
                         sum += scratch[start + tap] * wg_taps[tap];
@@ -228,7 +233,7 @@ fn main(
         }
         var sum = vec3<f32>(0.0);
         if (interior) {
-            let start = row_base + absolute.x - params.radius;
+            let start = row_base + local_pos.x - params.radius;
             if (cache_taps) {
                 for (var tap = 0u; tap < tap_count; tap += 1u) {
                     sum += load_scratch(start + tap) * wg_taps[tap];
@@ -416,8 +421,10 @@ fn main(
 
     if (params.operation == OP_UNSHARP) {
         let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-        if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-        let pixel = absolute.y * params.width + absolute.x;
+        let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+        if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+        let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+        let pixel = local_pos.y * params.width + local_pos.x;
         let original = load_pixel(pixel);
         let blurred = load_destination(pixel);
         store_destination(pixel, original + params.amount * (original - blurred));

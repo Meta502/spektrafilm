@@ -127,12 +127,16 @@ fn main(
     @builtin(local_invocation_id) local: vec3<u32>,
 ) {
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-    let pixel = absolute.y * params.width + absolute.x;
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+    if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+    let abs_pixel = absolute.y * params.width + absolute.x;
+    let storage_origin = vec2<u32>(tile_origin[2], tile_origin[3]);
+    let local_pos = local_pixel(absolute, storage_origin);
+    let pixel = local_pos.y * params.width + local_pos.x;
     let base = pixel * 3u;
 
     if (params.operation == OP_FIELD) {
-        let value = glare_field(pixel);
+        let value = glare_field(abs_pixel);
         destination[pixel] = select(bitcast<f32>(0x7fc00000u), value, finite_value(value));
         return;
     }
@@ -143,8 +147,8 @@ fn main(
             let y = reflect_index(
                 i32(absolute.y) + i32(tap) - i32(params.radius),
                 i32(params.height),
-            );
-            sum += source[y * params.width + absolute.x] * kernel_weight(tap);
+            ) - storage_origin.y;
+            sum += source[y * params.width + local_pos.x] * kernel_weight(tap);
         }
         destination[pixel] = sum;
         return;
@@ -179,7 +183,7 @@ fn main(
                 i32(absolute.x) + i32(tap) - i32(params.radius),
                 i32(params.width),
             );
-            sum += scratch[absolute.y * params.width + x] * kernel_weight(tap);
+            sum += scratch[local_pos.y * params.width + x] * kernel_weight(tap);
         }
         let amount = sum / 100.0;
         for (var channel = 0u; channel < 3u; channel += 1u) {

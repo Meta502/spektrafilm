@@ -395,6 +395,8 @@ mod tests {
             device: facts(),
             budget: ResourceBudget::native_working_set(32 * 1024 * 1024),
             shared_input_canvas: false,
+            sensor_denoise_global_estimate: false,
+            print_glare_finite_support_halo: None,
             stages: vec![
                 StageContract::spectral("base"),
                 StageContract::absolute_stochastic("grain"),
@@ -589,6 +591,8 @@ mod tests {
                 device: facts(),
                 budget: ResourceBudget::native_working_set(32 * 1024 * 1024),
                 shared_input_canvas: true,
+                sensor_denoise_global_estimate: false,
+                print_glare_finite_support_halo: None,
                 stages: vec![base, scan, transform, output],
             },
             crate::execution::FrameInputMemory::UnspecifiedSource,

@@ -356,6 +356,27 @@ impl BalancedRecipe {
                 .expect("registered print glare");
             identity.seed = seed;
         }
+        let sensor_denoise_global_estimate = self.parameters.camera.sensor_denoise
+            && self
+                .parameters
+                .camera
+                .sensor_denoise_noise_profile
+                .is_none()
+            && !self.parameters.debug.deactivate_spatial_effects;
+        let print_glare_finite_support_halo =
+            if print_glare && self.parameters.print_render.glare.blur < 3.0 {
+                Some(if self.parameters.print_render.glare.blur <= 0.0 {
+                    0
+                } else {
+                    spektrafilm::util::fast_gaussian_filter::gaussian_kernel_area(
+                        self.parameters.print_render.glare.blur,
+                        spektrafilm::util::fast_gaussian_filter::GAUSSIAN_SUPPORT_TRUNCATE,
+                    )
+                    .1 as u32
+                })
+            } else {
+                None
+            };
         Ok(PlanRequest {
             geometry,
             profile: PipelineProfile::MobileBalanced,
@@ -364,6 +385,8 @@ impl BalancedRecipe {
             device,
             budget,
             shared_input_canvas: self.can_share_input_canvas(&stages),
+            sensor_denoise_global_estimate,
+            print_glare_finite_support_halo,
             stages,
         })
     }
