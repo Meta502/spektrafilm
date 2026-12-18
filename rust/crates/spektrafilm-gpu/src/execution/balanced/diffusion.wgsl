@@ -80,10 +80,12 @@ fn main(
     @builtin(local_invocation_index) tid: u32,
 ) {
     let origin = vec2<u32>(tile_origin[0], tile_origin[1]);
+    let storage_origin = vec2<u32>(tile_origin[2], tile_origin[3]);
 
     // 5x5 full-resolution core residual (op 0) or fused residual + all coarse
     // reconstructions + final scatter mix (op 7).
     if (params.operation == 0u || params.operation == 7u) {
+        let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
         let tile_dim = 12u; // 8 + 2 * 2
         let tile_pixels = 144u;
         let base_x = i32(origin.x + workgroup.x * 8u) - 2;
@@ -95,7 +97,14 @@ fn main(
             let ty = i32(idx / tile_dim);
             let sx = reflect_index(base_x + tx, sw);
             let sy = reflect_index(base_y + ty, sh);
-            wg_tile[idx] = vec4<f32>(load_rgb(vec2<u32>(sx, sy)), 0.0);
+            // The partial workgroup can load rows beyond its last output's
+            // residual support. Only load rows that can contribute.
+            wg_tile[idx] = vec4<f32>(0.0);
+            if (sy >= storage_origin.y && base_y + ty < i32(limit.y) + 2) {
+                wg_tile[idx] = vec4<f32>(
+                    load_rgb(local_pixel(vec2<u32>(sx, sy), storage_origin)), 0.0,
+                );
+            }
         }
         if (tid < 25u) {
             wg_residual_weights[tid] = fitted_weights[tid];
@@ -103,8 +112,9 @@ fn main(
         workgroupBarrier();
 
         let absolute = absolute_pixel(workgroup, local, origin);
-        if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-        let output_base = (absolute.y * params.width + absolute.x) * 3u;
+        if (any(absolute >= limit)) { return; }
+        let output_pixel = local_pixel(absolute, storage_origin);
+        let output_base = (output_pixel.y * params.width + output_pixel.x) * 3u;
 
         let cx = local.x + 2u;
         let cy = local.y + 2u;
@@ -203,7 +213,17 @@ fn main(
         return;
     }
 
-    let absolute = absolute_pixel(workgroup, local, origin);
+    var absolute = absolute_pixel(workgroup, local, origin);
+    if ((params.operation == 1u || params.operation == 5u) && params.pad.y != 0u) {
+        // The origin/limit identify the stripe's native core rows. Map them
+        // to coarse rows whose chunk starts here. Empty chunks in the final
+        // clipped block belong to the last stripe and still merge/finalize.
+        let first = max(origin.y, params.chunk_origin.y) - params.chunk_origin.y;
+        absolute.y = (first + params.factor - 1u) / params.factor
+            + workgroup.y * 8u + local.y;
+        let chunk_y = absolute.y * params.factor + params.chunk_origin.y;
+        if (min(chunk_y, params.source_height - 1u) >= tile_origin[5]) { return; }
+    }
     if (absolute.x >= params.width || absolute.y >= params.height) { return; }
     let output_base = (absolute.y * params.width + absolute.x) * 3u;
 
@@ -225,7 +245,7 @@ fn main(
         var sum = vec3<f32>(0.0);
         for (var y = y_start; y < y_end; y += 1u) {
             for (var x = x_start; x < x_end; x += 1u) {
-                sum += load_rgb(vec2<u32>(x, y));
+                sum += load_rgb(local_pixel(vec2<u32>(x, y), storage_origin));
             }
         }
         var total = sum;

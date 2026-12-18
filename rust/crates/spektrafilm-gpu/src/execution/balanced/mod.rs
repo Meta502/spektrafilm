@@ -177,10 +177,11 @@ impl BalancedRecipe {
             }
             if let Some(fit) = &fitted.camera_diffusion {
                 let mut stage =
-                    StageContract::finite_support("camera_diffusion", fit.reference_radius);
+                    StageContract::finite_support("camera_diffusion", fit.streaming_halo());
                 stage.input_domain = crate::execution::ImageDomain::FilmExposure;
                 stage.output_domain = crate::execution::ImageDomain::FilmExposure;
                 stage.finite_support_scratch_bytes = Some(fit.scratch_bytes());
+                stage.shared_memory_bytes = 4496;
                 stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(stage);
             }
@@ -278,10 +279,11 @@ impl BalancedRecipe {
                 expose.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(expose);
                 let mut stage =
-                    StageContract::finite_support("enlarger_diffusion", fit.reference_radius);
+                    StageContract::finite_support("enlarger_diffusion", fit.streaming_halo());
                 stage.input_domain = crate::execution::ImageDomain::PrintExposure;
                 stage.output_domain = crate::execution::ImageDomain::PrintExposure;
                 stage.finite_support_scratch_bytes = Some(fit.scratch_bytes());
+                stage.shared_memory_bytes = 4496;
                 stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(stage);
                 let mut develop = StageContract::pointwise("print_develop");

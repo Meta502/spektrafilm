@@ -391,12 +391,12 @@ struct DiffusionSlabEntry {
 
 fn diffusion_slab_layout(
     geometry: FrameGeometry,
-    camera: &Option<PreparedDiffusion>,
-    enlarger: &Option<PreparedDiffusion>,
+    camera: Option<&PreparedDiffusion>,
+    enlarger: Option<&PreparedDiffusion>,
 ) -> (Vec<DiffusionSlabEntry>, u64) {
     let factors = camera
-        .iter()
-        .chain(enlarger.iter())
+        .into_iter()
+        .chain(enlarger)
         .flat_map(|prepared| &prepared.fit.levels)
         .map(|level| level.factor)
         .collect::<BTreeSet<_>>();
@@ -641,7 +641,15 @@ struct PreparedLayeredGrain {
 struct DiffusionScratchLevel {
     factor: u32,
     source: Arc<GpuBuffer>,
-    destination: Arc<GpuBuffer>,
+    destination: Option<Arc<GpuBuffer>>,
+    enlarger_destination: Option<Arc<GpuBuffer>>,
+}
+
+#[derive(Clone, Copy)]
+enum DiffusionPasses {
+    FullFrame,
+    MinifyStripe(crate::execution::Stripe),
+    FinishPyramid,
 }
 
 #[cfg(test)]
@@ -842,6 +850,7 @@ struct VulkanAdapter {
     enlarger_diffusion: Option<PreparedDiffusion>,
     diffusion_scratch: Vec<DiffusionScratchLevel>,
     diffusion_dst_slab: Option<Arc<GpuBuffer>>,
+    enlarger_diffusion_dst_slab: Option<Arc<GpuBuffer>>,
     dir: Option<DirPlan>,
     dir_correction_params: Option<Arc<GpuBuffer>>,
     dir_final_params: Option<Arc<GpuBuffer>>,
@@ -1028,6 +1037,7 @@ impl VulkanAdapter {
             enlarger_diffusion,
             diffusion_scratch: Vec::new(),
             diffusion_dst_slab: None,
+            enlarger_diffusion_dst_slab: None,
             dir,
             dir_correction_params: None,
             dir_final_params: None,
@@ -1183,11 +1193,8 @@ impl VulkanAdapter {
         .map(|prepared| prepared.fit.clone()) else {
             return Ok(0);
         };
-        let (slab_entries, _) = diffusion_slab_layout(
-            self.geometry,
-            &self.camera_diffusion,
-            &self.enlarger_diffusion,
-        );
+        let (camera, print) = self.diffusion_destination_fits(enlarger);
+        let (slab_entries, _) = diffusion_slab_layout(self.geometry, camera, print);
         let width = self.geometry.width() as u32;
         let height = self.geometry.height() as u32;
         let scatter = [fit.scatter; 4];
@@ -1230,12 +1237,8 @@ impl VulkanAdapter {
             // previous level's factor, build it hierarchically with exact
             // area-weighted averaging (1 tiny pass instead of reading the full
             // frame again or running 16 serial 64x64 chunks for factor 256).
-            let hierarchical_parent = level_index.checked_sub(1).and_then(|prev_idx| {
+            if let Some(prev_idx) = fit.hierarchical_parent(level_index) {
                 let prev = &fit.levels[prev_idx];
-                (prev.factor > 0 && level.factor > prev.factor && level.factor % prev.factor == 0)
-                    .then_some((prev_idx, prev))
-            });
-            if let Some((prev_idx, prev)) = hierarchical_parent {
                 let params = DiffusionPassParams {
                     width: level.width,
                     height: level.height,
@@ -1277,7 +1280,7 @@ impl VulkanAdapter {
                             radius: level.radius,
                             kernel_offset,
                             chunk_origin: [chunk_x * 64, chunk_y * 64],
-                            pad: [0, 0],
+                            pad: [0, u32::from(!self.stripes.is_empty())],
                             scatter,
                             ..DiffusionPassParams::default()
                         };
@@ -1424,6 +1427,21 @@ impl VulkanAdapter {
         Ok(actual)
     }
 
+    fn diffusion_destination_fits(
+        &self,
+        enlarger: bool,
+    ) -> (Option<&PreparedDiffusion>, Option<&PreparedDiffusion>) {
+        let camera = self.camera_diffusion.as_ref();
+        let print = self.enlarger_diffusion.as_ref();
+        if self.stripes.is_empty() || camera.is_none() || print.is_none() {
+            (camera, print)
+        } else if enlarger {
+            (None, print)
+        } else {
+            (camera, None)
+        }
+    }
+
     fn reserve_spatial_scratch(&mut self) -> std::result::Result<u64, ShellError> {
         let mut actual = 0u64;
         let mut canonical_alias: Option<(Arc<GpuBuffer>, u64)> = None;
@@ -1514,55 +1532,75 @@ impl VulkanAdapter {
                 add,
             });
         }
-        let (slab_entries, slab_bytes) = diffusion_slab_layout(
+        let (source_entries, source_bytes) = diffusion_slab_layout(
             self.geometry,
-            &self.camera_diffusion,
-            &self.enlarger_diffusion,
+            self.camera_diffusion.as_ref(),
+            self.enlarger_diffusion.as_ref(),
         );
-        if slab_bytes > 0 {
-            // Diffusion and canonical halation stages never overlap, so reuse
-            // canonical buffer 0 when both slabs fit inside it.
-            let (src_slab, dst_slab) = match canonical_alias {
-                Some((canonical_buf, canonical_bytes))
-                    if canonical_bytes >= slab_bytes.saturating_mul(2) =>
-                {
-                    let src = canonical_buf.subview(0, slab_bytes).map_err(shell_error)?;
-                    let dst = canonical_buf
-                        .subview(slab_bytes, slab_bytes)
-                        .map_err(shell_error)?;
-                    (src, dst)
-                }
-                _ => {
-                    let src = self
-                        .context
-                        .device_buffer(slab_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                        .map_err(shell_error)?;
-                    let (src, src_bytes) = self.own(src)?;
-                    actual += src_bytes;
-                    let dst = self
-                        .context
-                        .device_buffer(slab_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
-                        .map_err(shell_error)?;
-                    let (dst, dst_bytes) = self.own(dst)?;
-                    actual += dst_bytes;
-                    (src, dst)
-                }
-            };
-            for entry in slab_entries {
-                let source = src_slab
-                    .subview(entry.offset, entry.bytes)
-                    .map_err(shell_error)?;
-                let destination = dst_slab
-                    .subview(entry.offset, entry.bytes)
-                    .map_err(shell_error)?;
-                self.diffusion_scratch.push(DiffusionScratchLevel {
-                    factor: entry.factor,
-                    source,
-                    destination,
-                });
-            }
-            self.diffusion_dst_slab = Some(dst_slab);
+        if source_bytes == 0 {
+            return Ok(actual);
         }
+        let (camera, print) = self.diffusion_destination_fits(false);
+        let (primary_entries, primary_bytes) = diffusion_slab_layout(self.geometry, camera, print);
+        let split = !self.stripes.is_empty()
+            && self.camera_diffusion.is_some()
+            && self.enlarger_diffusion.is_some();
+        let (enlarger_entries, enlarger_bytes) = if split {
+            diffusion_slab_layout(self.geometry, None, self.enlarger_diffusion.as_ref())
+        } else {
+            (Vec::new(), 0)
+        };
+        let mut allocate_slab = |bytes| -> std::result::Result<Arc<GpuBuffer>, ShellError> {
+            let buffer = self
+                .context
+                .device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let (buffer, reserved) = self.own(buffer)?;
+            actual += reserved;
+            Ok(buffer)
+        };
+        // Whole-frame diffusion and canonical halation use these slabs in
+        // disjoint stages and can alias canonical buffer 0.
+        let (source_slab, primary_slab) = match canonical_alias {
+            Some((buffer, bytes)) if bytes >= source_bytes + primary_bytes => (
+                buffer.subview(0, source_bytes).map_err(shell_error)?,
+                Some(
+                    buffer
+                        .subview(source_bytes, primary_bytes)
+                        .map_err(shell_error)?,
+                ),
+            ),
+            _ => (
+                allocate_slab(source_bytes)?,
+                (primary_bytes > 0)
+                    .then(|| allocate_slab(primary_bytes))
+                    .transpose()?,
+            ),
+        };
+        // In striped execution both convolved pyramids can be read in one
+        // stripe, while minification builds only one pyramid at a time.
+        let enlarger_slab = (enlarger_bytes > 0)
+            .then(|| allocate_slab(enlarger_bytes))
+            .transpose()?;
+        let level_view = |slab: &Option<Arc<GpuBuffer>>, entries: &[DiffusionSlabEntry], factor| {
+            slab.as_ref()
+                .zip(entries.iter().find(|entry| entry.factor == factor))
+                .map(|(slab, entry)| slab.subview(entry.offset, entry.bytes))
+                .transpose()
+                .map_err(shell_error)
+        };
+        for entry in source_entries {
+            self.diffusion_scratch.push(DiffusionScratchLevel {
+                factor: entry.factor,
+                source: source_slab
+                    .subview(entry.offset, entry.bytes)
+                    .map_err(shell_error)?,
+                destination: level_view(&primary_slab, &primary_entries, entry.factor)?,
+                enlarger_destination: level_view(&enlarger_slab, &enlarger_entries, entry.factor)?,
+            });
+        }
+        self.diffusion_dst_slab = primary_slab;
+        self.enlarger_diffusion_dst_slab = enlarger_slab;
         Ok(actual)
     }
 
@@ -2963,25 +3001,91 @@ impl VulkanAdapter {
         stage: &PlannedStage,
         destination: Arc<GpuBuffer>,
     ) -> std::result::Result<(), ShellError> {
-        let prepared = if name == "camera_diffusion" {
-            required(self.camera_diffusion.clone(), "camera diffusion fit")?
-        } else {
-            required(self.enlarger_diffusion.clone(), "enlarger diffusion fit")?
-        };
+        if self.current_stripe.is_none() {
+            return self.dispatch_diffusion(stage, destination, DiffusionPasses::FullFrame);
+        }
+        let (prepared, slab) = self.diffusion_resources(name)?;
+        let pass = required(
+            prepared.passes.last().filter(|pass| pass.operation == 7),
+            "fused diffusion reconstruction",
+        )?;
         let input = self.input_canvas(stage.epoch)?;
         let weights = required(prepared.weights.clone(), "diffusion fitted weights")?;
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
+        let slab = slab.unwrap_or_else(|| input.clone());
+        let kernel = self.kernels[name].clone();
+        let context = self.context.clone();
+        let (width, height, tiles, origins, full_origin, striped) =
+            self.active_dispatch_window_for_slot(stage.epoch)?;
+        let graph = self.batch_graph(1)?;
+        dispatch_window_tiles(
+            graph,
+            &context,
+            &kernel,
+            &[&pass.parameters, &input, &destination, &weights, &slab],
+            width,
+            height,
+            stage,
+            &tiles,
+            &origins,
+            full_origin.as_ref(),
+            striped,
+        )
+    }
+
+    fn diffusion_resources(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(PreparedDiffusion, Option<Arc<GpuBuffer>>), ShellError> {
+        let primary_slab = self.diffusion_dst_slab.clone();
+        if name == "camera_diffusion" {
+            Ok((
+                required(self.camera_diffusion.clone(), "camera diffusion fit")?,
+                primary_slab,
+            ))
+        } else {
+            Ok((
+                required(self.enlarger_diffusion.clone(), "enlarger diffusion fit")?,
+                self.enlarger_diffusion_dst_slab.clone().or(primary_slab),
+            ))
+        }
+    }
+
+    fn dispatch_diffusion(
+        &mut self,
+        stage: &PlannedStage,
+        destination: Arc<GpuBuffer>,
+        passes: DiffusionPasses,
+    ) -> std::result::Result<(), ShellError> {
+        let name = stage.contract.name;
+        let (prepared, diffusion_dst_slab) = self.diffusion_resources(name)?;
+        let input = self.input_canvas(stage.epoch)?;
+        let weights = required(prepared.weights.clone(), "diffusion fitted weights")?;
+        let origin = if let DiffusionPasses::MinifyStripe(stripe) = passes {
+            // The final output slot has exactly the unexpanded core rows.
+            required(
+                self.stripe_stage_origin_views[stripe.index][self.downstream_halos.len() - 1]
+                    .first()
+                    .cloned(),
+                "diffusion minification stripe origin",
+            )?
         } else {
             required(self.tile_origin_views.first().cloned(), "first tile origin")?
         };
+        let use_enlarger_slab =
+            name == "enlarger_diffusion" && self.enlarger_diffusion_dst_slab.is_some();
         let kernel = self.kernels[name].clone();
         let diffusion_scratch = self.diffusion_scratch.clone();
-        let diffusion_dst_slab = self.diffusion_dst_slab.clone();
         let frame_width = self.geometry.width();
         let frame_height = self.geometry.height();
-        let graph = self.batch_graph(prepared.passes.len())?;
         for pass in &prepared.passes {
+            let selected = match passes {
+                DiffusionPasses::FullFrame => true,
+                DiffusionPasses::MinifyStripe(_) => matches!(pass.operation, 1 | 5),
+                DiffusionPasses::FinishPyramid => matches!(pass.operation, 2 | 6),
+            };
+            if !selected {
+                continue;
+            }
             let (source, target, auxiliary, width, height) = match pass.operation {
                 0 => (&input, &destination, &input, frame_width, frame_height),
                 7 => (
@@ -3010,13 +3114,25 @@ impl VulkanAdapter {
                                 level.factor
                             ))
                         })?;
+                    let convolved = if use_enlarger_slab {
+                        &scratch.enlarger_destination
+                    } else {
+                        &scratch.destination
+                    };
                     match pass.operation {
                         1 | 5 => (
                             &input,
                             &scratch.source,
                             &input,
                             level.width as usize,
-                            level.height as usize,
+                            match passes {
+                                DiffusionPasses::MinifyStripe(stripe) => {
+                                    let clipped_tail = usize::from(stripe.y1 == frame_height);
+                                    (stripe.height().div_ceil(level.factor as usize) + clipped_tail)
+                                        .min(level.height as usize)
+                                }
+                                _ => level.height as usize,
+                            },
                         ),
                         6 => {
                             let parent_idx =
@@ -3041,15 +3157,15 @@ impl VulkanAdapter {
                         }
                         2 => (
                             &scratch.source,
-                            &scratch.destination,
+                            required(convolved.as_ref(), "convolved diffusion level")?,
                             &scratch.source,
                             level.width as usize,
                             level.height as usize,
                         ),
                         3 => (
-                            &scratch.destination,
+                            required(convolved.as_ref(), "convolved diffusion level")?,
                             &destination,
-                            &scratch.destination,
+                            required(convolved.as_ref(), "convolved diffusion level")?,
                             frame_width,
                             frame_height,
                         ),
@@ -3061,7 +3177,7 @@ impl VulkanAdapter {
                     }
                 }
             };
-            graph
+            self.batch_graph(1)?
                 .dispatch(
                     &kernel,
                     &[
@@ -3076,6 +3192,7 @@ impl VulkanAdapter {
                     height,
                 )
                 .map_err(shell_error)?;
+            self.maybe_flush_batch(false)?;
         }
         Ok(())
     }
@@ -3470,6 +3587,43 @@ impl VulkanAdapter {
                 false,
             ))
         }
+    }
+
+    fn build_striped_diffusion_pyramids(
+        &mut self,
+        plan: &ExecutionPlan,
+    ) -> std::result::Result<(), ShellError> {
+        for stage in plan.stages().iter().filter(|stage| {
+            matches!(
+                stage.contract.name,
+                "camera_diffusion" | "enlarger_diffusion"
+            )
+        }) {
+            let destination = self.canvas(stage.epoch)?;
+            // Replay the photographic prefix at the original exposure
+            // boundary. During the enlarger build the camera pyramid is
+            // already complete and its reconstruction uses the same shader
+            // and halos as the final stripe sweep. Each replay uses the
+            // reserved upload, canvases and origins before the next stripe.
+            for stripe in plan.stripes() {
+                self.begin_stripe(*stripe)?;
+                for (prefix, result) in plan.stages()[..stage.epoch]
+                    .iter()
+                    .zip(plan.cross_epoch_results())
+                {
+                    self.execute(prefix, result)?;
+                }
+                self.dispatch_diffusion(
+                    stage,
+                    destination.clone(),
+                    DiffusionPasses::MinifyStripe(*stripe),
+                )?;
+            }
+            self.current_stripe = None;
+            self.dispatch_diffusion(stage, destination, DiffusionPasses::FinishPyramid)?;
+            self.flush_batch()?;
+        }
+        Ok(())
     }
 
     fn run_striped_global_stats(&mut self) -> std::result::Result<(), ShellError> {
@@ -3939,6 +4093,13 @@ impl ExecutionAdapter for VulkanAdapter {
                 "unsupported Balanced stage {other}"
             ))),
         }
+    }
+
+    fn prepare_striped_passes(
+        &mut self,
+        plan: &ExecutionPlan,
+    ) -> std::result::Result<(), ShellError> {
+        self.build_striped_diffusion_pyramids(plan)
     }
 
     fn begin_striped_execution(&mut self) -> std::result::Result<(), ShellError> {
@@ -4750,6 +4911,7 @@ impl ExecutionAdapter for VulkanAdapter {
         self.enlarger_diffusion = None;
         self.diffusion_scratch.clear();
         self.diffusion_dst_slab = None;
+        self.enlarger_diffusion_dst_slab = None;
         self.dir = None;
         self.dir_correction_params = None;
         self.dir_final_params = None;
@@ -9607,6 +9769,145 @@ mod tests {
             outputs.push(shell.adapter_mut().read_output().unwrap());
         }
         assert_eq!(outputs[0], outputs[1]);
+    }
+
+    #[test]
+    fn diffusion_stripes_are_admitted_under_a_full_frame_budget_shortfall() {
+        use crate::execution::{
+            ExecutionScheduleKind, FrameInputMemory, ResourceBudget, ScheduleOverride,
+        };
+        let mut params = super::super::vertical_fixture();
+        params.debug.deactivate_spatial_effects = false;
+        params.film_render.grain.active = false;
+        params.film_render.halation.active = false;
+        params.camera.diffusion_filter = family_parameters("black_pro_mist", 0.5);
+        let recipe = BalancedRecipe::new(&params).unwrap();
+        let geometry = FrameGeometry::new(513, 385).unwrap();
+        let facts = DeviceFacts {
+            max_shared_memory_bytes: 16 * 1024,
+            max_workgroup_invocations: 64,
+            max_workgroup_count: [65535, 65535, 1],
+            max_workgroup_size: [8, 8, 1],
+            max_storage_buffer_range: 128 * 1024 * 1024,
+        };
+        let input = FrameInputMemory::DirectF32 {
+            bytes: geometry.pixels() as u64 * 12,
+        };
+        let full = recipe
+            .plan_for_input_with_override(
+                geometry,
+                facts,
+                ResourceBudget::native_working_set(128 * 1024 * 1024),
+                42,
+                input,
+                ScheduleOverride::ForceFullFrame,
+            )
+            .unwrap();
+        let budget =
+            ResourceBudget::native_working_set(full.certificate().total_predicted_bytes - 1);
+        let plan = recipe
+            .plan_for_input(geometry, facts, budget, 42, input)
+            .unwrap();
+        assert!(matches!(
+            plan.schedule(),
+            ExecutionScheduleKind::StripedFiniteSupport { .. }
+        ));
+        assert!(plan.stripes().len() > 1);
+        assert!(plan.certificate().total_predicted_bytes <= budget.native_working_set_bytes);
+    }
+
+    #[test]
+    fn striped_diffusion_matches_full_frame_at_both_exposure_boundaries() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        use crate::execution::ScheduleOverride::{ForceFullFrame, ForceStriped};
+        let stripe_height = 19;
+        for (case, family) in spektrafilm::model::diffusion::DIFFUSION_FAMILIES
+            .into_iter()
+            .enumerate()
+        {
+            for positive in [false, true] {
+                let mut params = if positive {
+                    super::super::positive_fixture()
+                } else {
+                    super::super::vertical_fixture()
+                };
+                params.debug.deactivate_spatial_effects = false;
+                params.film_render.grain.active = false;
+                params.film_render.halation.active = false;
+                params.film_render.dir_couplers.active = false;
+                params.print_render.glare.active = false;
+                params.camera.diffusion_filter = family_parameters(family, 0.5);
+                params.enlarger.diffusion_filter = family_parameters(family, 1.0);
+                let (width, height) = match case {
+                    0 => (257, 193),
+                    3 => {
+                        params.camera.diffusion_filter.spatial_scale = 2.0;
+                        params.enlarger.diffusion_filter.spatial_scale = 2.0;
+                        (2501, 527)
+                    }
+                    _ => (2305, 193),
+                };
+                let image = RgbImage::from_fn(width, height, |x, y| {
+                    if (x == width / 2 || x == 0 || x + 1 == width)
+                        && (y == 0
+                            || y == stripe_height - 1
+                            || y == stripe_height
+                            || y + 1 == height)
+                    {
+                        [2.0, 1.1, 0.8]
+                    } else {
+                        [
+                            0.04 + ((x * 7 + y * 5) % 19) as f64 / 73.0,
+                            0.06 + ((x * 5 + y * 11) % 23) as f64 / 83.0,
+                            0.08 + ((x * 3 + y * 13) % 17) as f64 / 97.0,
+                        ]
+                    }
+                });
+                let (full, full_status) = simulate_with_schedule_and_status(
+                    context.clone(),
+                    &image,
+                    &params,
+                    42,
+                    ForceFullFrame,
+                    false,
+                )
+                .unwrap();
+                let (striped, striped_status) = simulate_with_schedule_and_status(
+                    context.clone(),
+                    &image,
+                    &params,
+                    42,
+                    ForceStriped { stripe_height },
+                    false,
+                )
+                .unwrap();
+                assert!(striped.report.stage_names.contains(&"camera_diffusion"));
+                assert_eq!(
+                    striped.report.stage_names.contains(&"enlarger_diffusion"),
+                    !positive
+                );
+                assert_eq!(striped.report.stripe_count, height.div_ceil(stripe_height));
+                assert!(striped.rgb8 == full.rgb8, "{family}, positive={positive}");
+                assert_eq!(striped_status, full_status, "{family}, positive={positive}");
+                for output in [full, striped] {
+                    let report = output.report;
+                    let owner = "finite_support_scratch";
+                    let certified = report.resources.predicted_bytes[owner];
+                    let observed = report.resources.actual_bytes[owner];
+                    assert!(observed > 0 && observed <= certified);
+                    assert!(
+                        report.execution_reserved_bytes <= report.predicted_phases.execution_bytes
+                    );
+                    eprintln!(
+                        "{family}, positive={positive}, {width}x{height}, {:?}, {}: scratch certified {certified}, reserved {observed}; execution certified {}, reserved {}",
+                        report.schedule, output.adapter_name, report.predicted_phases.execution_bytes,
+                        report.execution_reserved_bytes,
+                    );
+                }
+            }
+        }
     }
 
     #[test]
