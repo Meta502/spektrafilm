@@ -97,6 +97,33 @@ impl BalancedRecipe {
         seed: u64,
         input: FrameInputMemory,
     ) -> Result<ExecutionPlan> {
+        let request = self.build_plan_request(geometry, device, budget, seed)?;
+        ExecutionPlanner::plan_with_input(request, input)
+            .map_err(|error| Error::Unsupported(plan_error_message(geometry, &error)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_for_input_with_override(
+        &self,
+        geometry: FrameGeometry,
+        device: DeviceFacts,
+        budget: ResourceBudget,
+        seed: u64,
+        input: FrameInputMemory,
+        schedule_override: crate::execution::ScheduleOverride,
+    ) -> Result<ExecutionPlan> {
+        let request = self.build_plan_request(geometry, device, budget, seed)?;
+        ExecutionPlanner::plan_with_override(request, input, schedule_override)
+            .map_err(|error| Error::Unsupported(plan_error_message(geometry, &error)))
+    }
+
+    fn build_plan_request(
+        &self,
+        geometry: FrameGeometry,
+        device: DeviceFacts,
+        budget: ResourceBudget,
+        seed: u64,
+    ) -> Result<PlanRequest> {
         let fitted = spatial::get(
             &self.parameters,
             &self.sha256,
@@ -329,20 +356,16 @@ impl BalancedRecipe {
                 .expect("registered print glare");
             identity.seed = seed;
         }
-        ExecutionPlanner::plan_with_input(
-            PlanRequest {
-                geometry,
-                profile: PipelineProfile::MobileBalanced,
-                model_revision: MODEL_REVISION,
-                recipe_sha256: self.sha256.clone(),
-                device,
-                budget,
-                shared_input_canvas: self.can_share_input_canvas(&stages),
-                stages,
-            },
-            input,
-        )
-        .map_err(|error| Error::Unsupported(plan_error_message(geometry, &error)))
+        Ok(PlanRequest {
+            geometry,
+            profile: PipelineProfile::MobileBalanced,
+            model_revision: MODEL_REVISION,
+            recipe_sha256: self.sha256.clone(),
+            device,
+            budget,
+            shared_input_canvas: self.can_share_input_canvas(&stages),
+            stages,
+        })
     }
 
     /// The uploaded frame is only free to become the single in-place canvas
