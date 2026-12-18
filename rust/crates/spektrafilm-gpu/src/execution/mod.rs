@@ -1472,25 +1472,26 @@ fn select_striped_pointwise(
     if cap == 0 {
         return None;
     }
-    let candidate_height = if cap >= 8 { (cap / 8) * 8 } else { cap };
-    for stripe_height in [candidate_height, (candidate_height / 2).max(1), 1] {
+    let mut stripe_height = if cap >= 8 { (cap / 8) * 8 } else { cap };
+    loop {
         let stripes = generate_stripes(request.geometry, stripe_height, 0);
-        let Some(tile_count) = stripes
+        if let Some(tile_count) = stripes
             .len()
             .checked_mul(request.geometry.width().div_ceil(TILE_WIDTH))
-        else {
-            continue;
-        };
-        let Some(ops) = tile_count.checked_mul(request.stages.len()) else {
-            continue;
-        };
-        if ops > MAX_PLAN_TILES {
-            continue;
+        {
+            if let Some(ops) = tile_count.checked_mul(request.stages.len()) {
+                if ops <= MAX_PLAN_TILES {
+                    let sched = ExecutionScheduleKind::StripedPointwise { stripe_height };
+                    if let Ok(cert) = resource_certificate(request, tile_count, input, sched) {
+                        return Some((sched, stripes, cert));
+                    }
+                }
+            }
         }
-        let sched = ExecutionScheduleKind::StripedPointwise { stripe_height };
-        if let Ok(cert) = resource_certificate(request, tile_count, input, sched) {
-            return Some((sched, stripes, cert));
+        if stripe_height == 1 {
+            break;
         }
+        stripe_height = (stripe_height / 2).max(1);
     }
     None
 }
