@@ -13,6 +13,26 @@ use spektrafilm::model::couplers::{
 use spektrafilm::params::RuntimePhotoParams;
 
 use super::filters::FilterSpec;
+use crate::execution::{
+    DependencyKind, ImageDomain, PersistentPlane, PreparationLifetime, StageContract,
+};
+
+pub(super) fn filter_stage(name: &'static str, fir_radius: Option<u32>) -> StageContract {
+    let mut stage = match fir_radius {
+        Some(radius) => StageContract::finite_support(name, radius),
+        None => {
+            let mut stage = StageContract::pointwise(name);
+            stage.dependency = DependencyKind::AxisRecurrence;
+            stage
+        }
+    };
+    stage.input_domain = ImageDomain::FilmDensity;
+    stage.output_domain = ImageDomain::FilmDensity;
+    stage.finite_support_scratch_bytes = Some(0);
+    stage.preparation_lifetime = PreparationLifetime::RecipeLocal;
+    stage.persistent_plane = PersistentPlane::Rgb;
+    stage
+}
 
 /// Fixed three-Gaussian fit used by `fast_exponential_filter` (`EXP_FITS_3`).
 /// Kept as `f32` literals to match the Reference mixture amplitudes exactly.
@@ -59,15 +79,15 @@ impl DirPlan {
         Ok(fits)
     }
 
-    pub(super) fn tail_halo(&self) -> Result<u32> {
-        let mut halo = 0;
-        for (_, ratio) in EXPONENTIAL_FITS {
-            let sigma = f64::from((self.tail_px as f32) * ratio);
-            if let Some(spec) = FilterSpec::legacy_new(sigma)? {
-                halo = halo.max(spec.halo());
+    pub(super) fn tail_fir_radius(&self) -> Result<Option<u32>> {
+        let mut radius = 0;
+        for (spec, _) in self.tail_fits()? {
+            if spec.iir {
+                return Ok(None);
             }
+            radius = radius.max(spec.radius);
         }
-        Ok(halo)
+        Ok(Some(radius))
     }
 
     pub(super) fn has_diffusion(&self) -> bool {

@@ -215,21 +215,12 @@ impl BalancedRecipe {
                     let spec = dir.gaussian_spec()?.ok_or_else(|| {
                         unsupported("DIR Gaussian diffusion has no fitted filter")
                     })?;
-                    let mut gaussian = StageContract::finite_support("dir_gaussian", spec.halo());
-                    gaussian.input_domain = crate::execution::ImageDomain::FilmDensity;
-                    gaussian.output_domain = crate::execution::ImageDomain::FilmDensity;
-                    gaussian.finite_support_scratch_bytes = Some(0);
-                    gaussian.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
-                    gaussian.persistent_plane = PersistentPlane::Rgb;
-                    stages.push(gaussian);
+                    stages.push(dir::filter_stage(
+                        "dir_gaussian",
+                        (!spec.iir).then_some(spec.radius),
+                    ));
                     if dir.has_tail() {
-                        let mut tail = StageContract::finite_support("dir_tail", dir.tail_halo()?);
-                        tail.input_domain = crate::execution::ImageDomain::FilmDensity;
-                        tail.output_domain = crate::execution::ImageDomain::FilmDensity;
-                        tail.finite_support_scratch_bytes = Some(0);
-                        tail.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
-                        tail.persistent_plane = PersistentPlane::Rgb;
-                        stages.push(tail);
+                        stages.push(dir::filter_stage("dir_tail", dir.tail_fir_radius()?));
                     }
                 }
                 let mut final_stage = StageContract::pointwise("develop_final");

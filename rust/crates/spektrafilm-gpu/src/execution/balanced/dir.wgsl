@@ -1,7 +1,7 @@
 // Balanced DIR coupler pointwise stages.
 //
 // `dir_correction` projects the initial normalized film density through the
-// donor-major coupler matrix into a persistent correction plane. `develop_final`
+// donor-major coupler matrix in place. `develop_final`
 // re-evaluates the host-baked pre-DIR curves at `log10(exposure) - correction`,
 // blending the Gaussian and exponential-tail diffusion planes when enabled.
 
@@ -75,8 +75,10 @@ fn main(
     @builtin(local_invocation_id) local: vec3<u32>,
 ) {
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-    let base = (absolute.y * params.width + absolute.x) * 3u;
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+    if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+    let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+    let base = (local_pos.y * params.width + local_pos.x) * 3u;
 
     if (params.operation == OP_CORRECTION) {
         var silver = vec3<f32>(0.0);
