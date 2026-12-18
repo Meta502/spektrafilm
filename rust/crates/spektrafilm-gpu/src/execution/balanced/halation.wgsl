@@ -13,7 +13,7 @@ struct HalationPassParams {
     compose: u32,
     pad0: u32,
     kernel_offset: u32,
-    pad2: u32,
+    windowed: u32,
     scatter_radii: vec4<u32>,
     weights: vec4<f32>,
     amount: vec4<f32>,
@@ -64,7 +64,19 @@ fn main(
 
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
     if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-    let base = (absolute.y * params.width + absolute.x) * 3u;
+    var storage_y0 = 0u;
+    if (params.windowed != 0u) {
+        let y0 = tile_origin[1];
+        let y1 = tile_origin[5];
+        if (absolute.y >= y1) { return; }
+        // Discard the vertical pass's unsupported fringe at internal boundaries.
+        // The planned downstream rows only read complete support.
+        if (params.axis != 0u &&
+            ((y0 != 0u && absolute.y < y0 + max_r) ||
+             (y1 != params.height && absolute.y + max_r >= y1))) { return; }
+        storage_y0 = tile_origin[3];
+    }
+    let base = ((absolute.y - storage_y0) * params.width + absolute.x) * 3u;
     let stride = select(params.width * 3u, 3u, params.axis == 0u);
     let coord = select(absolute.y, absolute.x, params.axis == 0u);
     let extent = select(params.height, params.width, params.axis == 0u);
@@ -90,15 +102,15 @@ fn main(
         }
     } else {
         let size = i32(extent);
-        let row_base = absolute.y * params.width * 3u;
+        let row_base = (absolute.y - storage_y0) * params.width * 3u;
         let col_base = absolute.x * 3u;
         let row_stride = params.width * 3u;
         for (var offset = 1u; offset <= max_r; offset += 1u) {
             let delta = i32(offset);
             let low_c = reflect_index(i32(coord) - delta, size);
             let high_c = reflect_index(i32(coord) + delta, size);
-            let low_base = select(low_c * row_stride + col_base, row_base + low_c * 3u, params.axis == 0u);
-            let high_base = select(high_c * row_stride + col_base, row_base + high_c * 3u, params.axis == 0u);
+            let low_base = select((low_c - storage_y0) * row_stride + col_base, row_base + low_c * 3u, params.axis == 0u);
+            let high_base = select((high_c - storage_y0) * row_stride + col_base, row_base + high_c * 3u, params.axis == 0u);
             let tap = wg_taps[offset];
             if (offset <= radii.x) {
                 filtered.x += tap.x * (source[low_base] + source[high_base]);

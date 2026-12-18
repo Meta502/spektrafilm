@@ -13,14 +13,15 @@ struct HalationResampleParams {
     source_width: u32,
     source_height: u32,
     mode: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
+    destination_y0: u32,
+    destination_y1: u32,
+    source_y0: u32,
 };
 @group(0) @binding(0) var<uniform> params: HalationResampleParams;
 @group(0) @binding(1) var<storage, read> source: array<f32>;
 @group(0) @binding(2) var<storage, read_write> destination: array<f32>;
 @group(0) @binding(3) var<storage, read> auxiliary: array<f32>;
+@group(0) @binding(4) var<storage, read> tile_origin: array<u32>;
 
 fn reflect_index(value: i32, size: i32) -> u32 {
     if (size <= 1) { return 0u; }
@@ -34,7 +35,7 @@ fn reflect_index(value: i32, size: i32) -> u32 {
 fn load_source_rgb(x: u32, y: u32) -> vec3<f32> {
     let cx = min(x, params.source_width - 1u);
     let cy = min(y, params.source_height - 1u);
-    let idx = (cy * params.source_width + cx) * 3u;
+    let idx = ((cy - params.source_y0) * params.source_width + cx) * 3u;
     return vec3<f32>(source[idx], source[idx + 1u], source[idx + 2u]);
 }
 
@@ -67,9 +68,12 @@ fn sample_upsampled(x: u32, y: u32) -> vec3<f32> {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
-    let y = gid.y;
-    if (x >= params.width || y >= params.height) { return; }
-    let base = (y * params.width + x) * 3u;
+    let minify = params.mode == 0u;
+    let y = gid.y + select(tile_origin[1], params.destination_y0, minify);
+    let end_y = select(tile_origin[5], params.destination_y1, minify);
+    if (x >= params.width || y >= params.height || (end_y != 0u && y >= end_y)) { return; }
+    let storage_y0 = select(tile_origin[3], 0u, minify);
+    let base = ((y - storage_y0) * params.width + x) * 3u;
     if (params.mode == 0u) {
         // Fractional area minification onto the exact 2048-equivalent grid.
         let scale_x = f32(params.width) / f32(params.source_width);

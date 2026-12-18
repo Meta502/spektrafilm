@@ -374,6 +374,7 @@ impl HalationFit {
         })
     }
 
+    #[cfg(test)]
     pub fn maximum_radius(&self) -> u32 {
         self.scatter_components
             .iter()
@@ -381,6 +382,19 @@ impl HalationFit {
             .flat_map(|component| component.radii)
             .max()
             .unwrap_or(0)
+    }
+
+    pub fn vertical_halo(&self) -> u32 {
+        // Components within one response share an input, while bounce consumes
+        // the completed scatter response.
+        let radius = |components: &[AxisFit]| {
+            components
+                .iter()
+                .flat_map(|component| component.radii)
+                .max()
+                .unwrap_or(0)
+        };
+        radius(&self.scatter_components) + radius(&self.bounce_components)
     }
 
     pub fn heap_bytes(&self) -> u64 {

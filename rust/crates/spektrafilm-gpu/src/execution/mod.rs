@@ -377,6 +377,8 @@ pub struct PlanRequest {
     /// Internal finite-support halo for `print_glare` when `blur < 3.0` (FIR).
     /// `None` when `print_glare` is absent or uses the IIR recurrence.
     pub print_glare_finite_support_halo: Option<u32>,
+    /// Retained device grid for canonical halation, independent of stripe height.
+    pub halation_canonical: Option<FrameGeometry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -768,6 +770,7 @@ impl ExecutionPlanner {
                     Err(full_error) => {
                         let permits_budget_fallback = request.stages.iter().any(|stage| {
                             is_diffusion_stage(stage.name)
+                                || stage.name == "halation"
                                 || (stage.name == "grain"
                                     && stage.persistent_plane == PersistentPlane::Scalar)
                         });
@@ -1341,6 +1344,7 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
                         | "camera_diffusion"
                         | "enlarger_diffusion"
                         | "camera_lens_blur"
+                        | "halation"
                         | "grain"
                         | "grain_blur"
                         | "print_expose"
@@ -1569,7 +1573,15 @@ fn resource_certificate(
             })
             .ok_or(PlanError::AddressOverflow)
     })?;
-    for largest_single_allocation in range_candidates.into_iter().chain([diffusion_slab_bound]) {
+    let canonical_range = request
+        .halation_canonical
+        .map(|geometry| PersistentPlane::Rgb.certified_bytes(geometry))
+        .transpose()?
+        .unwrap_or(0);
+    for largest_single_allocation in range_candidates
+        .into_iter()
+        .chain([diffusion_slab_bound, canonical_range])
+    {
         if largest_single_allocation > request.device.max_storage_buffer_range {
             append_plan_error(
                 &mut violations,
@@ -1623,7 +1635,7 @@ fn resource_certificate(
                     | "dir_gaussian"
                     | "dir_tail"
             );
-            let groups = match schedule {
+            let mut groups = match schedule {
                 ExecutionScheduleKind::FullFrame => {
                     if uses_full_frame_dispatch {
                         [
@@ -1645,7 +1657,11 @@ fn resource_certificate(
                     stripe_height,
                     cumulative_halo,
                 } => [
-                    TILE_WIDTH.min(request.geometry.width()).div_ceil(8),
+                    if stage.name == "halation" {
+                        request.geometry.width().div_ceil(8)
+                    } else {
+                        TILE_WIDTH.min(request.geometry.width()).div_ceil(8)
+                    },
                     stripe_height
                         .saturating_add(cumulative_halo.saturating_mul(2))
                         .min(request.geometry.height())
@@ -1655,19 +1671,23 @@ fn resource_certificate(
             };
             // Striped diffusion still filters and hierarchically minifies
             // complete coarse levels. Revision 1 decimates by at least four.
-            let groups = if matches!(schedule, ExecutionScheduleKind::StripedFiniteSupport { .. })
+            if matches!(schedule, ExecutionScheduleKind::StripedFiniteSupport { .. })
                 && is_diffusion_stage(stage.name)
             {
-                groups.max(
+                groups = groups.max(
                     [
                         request.geometry.width().div_ceil(32) as u64,
                         request.geometry.height().div_ceil(32) as u64,
                         1,
                     ][axis],
-                )
-            } else {
-                groups
-            };
+                );
+            }
+            if stage.name == "halation" {
+                if let Some(grid) = request.halation_canonical {
+                    groups = groups
+                        .max([grid.width().div_ceil(8), grid.height().div_ceil(8), 1][axis] as u64);
+                }
+            }
             let maximum_groups = request.device.max_workgroup_count[axis];
             if groups > maximum_groups as u64 {
                 append_plan_error(
@@ -1881,6 +1901,7 @@ mod tests {
             shared_input_canvas: false,
             sensor_denoise_global_estimate: false,
             print_glare_finite_support_halo: None,
+            halation_canonical: None,
             stages,
         }
     }

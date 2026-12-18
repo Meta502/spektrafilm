@@ -402,6 +402,7 @@ mod tests {
             shared_input_canvas: false,
             sensor_denoise_global_estimate: false,
             print_glare_finite_support_halo: None,
+            halation_canonical: None,
             stages: vec![
                 StageContract::spectral("base"),
                 StageContract::absolute_stochastic("grain"),
@@ -598,6 +599,7 @@ mod tests {
                 shared_input_canvas: true,
                 sensor_denoise_global_estimate: false,
                 print_glare_finite_support_halo: None,
+                halation_canonical: None,
                 stages: vec![base, scan, transform, output],
             },
             crate::execution::FrameInputMemory::UnspecifiedSource,
