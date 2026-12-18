@@ -500,18 +500,7 @@ fn run_bounded_balanced_f32(
         );
         let _ = sender.send(output);
     });
-    match receiver.recv_timeout(BALANCED_WAIT_TIMEOUT) {
-        Ok(output) => output,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            context.invalidate_device();
-            Err(Error::Unsupported(
-                "MobileBalanced execution exceeded its finite wait bound; the device epoch was abandoned without fallback or partial output".to_string(),
-            ))
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Internal(
-            "MobileBalanced worker terminated before delivering an execution result".to_string(),
-        )),
-    }
+    wait_for_balanced_output(&context, receiver, BALANCED_WAIT_TIMEOUT)
 }
 
 fn run_bounded_balanced_with_timeout(
@@ -534,6 +523,14 @@ fn run_bounded_balanced_with_timeout(
         );
         let _ = sender.send(output);
     });
+    wait_for_balanced_output(&context, receiver, wait)
+}
+
+pub(crate) fn wait_for_balanced_output(
+    context: &GpuContext,
+    receiver: mpsc::Receiver<Result<crate::execution::BalancedOutput>>,
+    wait: Duration,
+) -> Result<crate::execution::BalancedOutput> {
     match receiver.recv_timeout(wait) {
         Ok(output) => output,
         Err(mpsc::RecvTimeoutError::Timeout) => {
