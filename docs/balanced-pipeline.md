@@ -213,22 +213,79 @@ flowchart LR
     A --> P["Persistent plane<br/>max capacity over stages<br/>RGB for spatial DIR, scalar for layered grain"]
     P --> B
     SINGLE --> RB
-    B --> RB["Final readback<br/>packed RGB32F + status"]
+    B --> RB["Final readback<br/>packed RGB8 + status"]
     RB --> ENC["JPEG/DNG staging<br/>validated and closed"]
     ENC --> PUB["NegativeStore publishes<br/>only the completed artifact"]
 ```
 
-The planner certifies the ingestion peak (`decoded + upload`) separately from
-the execution peak, because the decoded host image is released after upload and
-the two lifetimes are disjoint. The execution ledger counts the upload once. A
-pointwise-only plan reports `frame_local_device = 0` and reuses the upload as
-the single in-place canvas; otherwise the ledger counts both canvases plus the
-maximum persistent-plane count, finite-support scratch, prepared recipe, final
-readback, runtime reserve and schedule metadata.
+The planner certifies source preparation, conversion, upload, and execution
+separately. It charges warm resident allowances to each applicable phase and
+uses the largest phase for admission. Full-frame execution releases the host
+f32 source after upload. Striped execution retains it for stripe uploads and
+prefix replays. A pointwise-only plan can reuse the upload as the single
+in-place canvas and reports `frame_local_device = 0`.
 
-Production uses a 256 MiB planner budget. The default pointwise recipe admits
-3072×2304 under that budget; the heavy combined 3072 spatial recipe still
-exceeds 256 MiB for a genuine resource reason (not the diffusion fit), and full
-sensor is rejected by the ledger. The 2048 DIR/layered-grain plans are admitted
-by the decoder/GPU split but exceed the 4 s warm target. A test APK can raise
-only the budget without changing arithmetic or the stage graph.
+### Phase 4.12 complete striped Recipe validation
+
+At 3072×2304, the Portra 400 / Endura fixture executes calibrated sensor
+chroma and luma denoise, camera and enlarger diffusion, lens blur, canonical
+halation, recursive DIR, layered grain and grain blur, recursive print glare,
+scanner lens blur, and unsharp masking. Seed 42 is used for both schedules.
+On the GeForce RTX 3060 (Vulkan driver 580.196.07), the full-frame control and
+24 stripes of 96 core rows (106-row cumulative halo) produced identical
+21,233,664 pre-encoding RGB8 bytes and status
+`[7077888, 7077888, 7077888, 0]`. The full-frame control used a 1 GiB
+test budget. Striped execution gives canonical halation its own source
+buffer because it replays camera diffusion while building the halation
+field.
+
+- **Fixed 256 MiB (268,435,456 bytes)** rejects both direct f32 and decoded f64
+  before GPU reservation or submission. The planner reports the full-frame
+  requirement of 533,725,872 bytes after stripe fallback fails. Three
+  stripe-height-independent charges alone total **304,460,032 bytes**:
+  retained host f32 (84,934,656), final readback (49,545,472), and ordered
+  sweep buffers for DIR and glare (169,979,904).
+- **Adaptive on the tested adapter (1,073,741,824 bytes)** admits both
+  input paths and selects full-frame. Both execute with a certified peak of
+  **533,725,872 bytes** and observed execution reservations of
+  **503,577,876 bytes**. The forced striped control fits that same envelope
+  with **497,611,968 bytes** certified and **475,001,364 bytes** reserved.
+  Adaptive admission depends on the host and adapter.
+
+The table gives certified and observed reservation bytes by owner from the
+resource certificate and engine execution report. The full-frame owner values
+are identical for both input paths.
+
+| Owner | Full-frame certified | Full-frame observed | Striped certified | Striped observed |
+| --- | ---: | ---: | ---: | ---: |
+| `decoded_input` (f32 source) | 84,934,656 | 84,934,656 | 84,934,656 | 84,934,656 |
+| `host_staging` | 84,934,656 | 84,934,656 | 11,354,112 | 11,354,112 |
+| `host_conversion_scratch` | 16,384 | 16,384 | 16,384 | 16,384 |
+| `frame_local_device` | 254,803,968 | 254,803,968 | 34,062,336 | 34,062,336 |
+| `finite_support_scratch` | 123,338,752 | 113,266,848 | 293,318,656 | 290,796,960 |
+| `reduction_scratch` | 4,096 | 4,096 | 4,096 | 4,096 |
+| `prepared_recipe` | 4,194,304 | 896,100 | 4,194,304 | 896,100 |
+| `final_readback` | 49,545,472 | 49,545,232 | 49,545,472 | 49,545,232 |
+| `runtime_native_reserve` | 16,777,648 | 0 | 16,790,464 | 0 |
+| `schedule_metadata` | 110,592 | 110,592 | 3,391,488 | 3,391,488 |
+
+`FrameInputMemory::DirectF32` declares the 84,934,656-byte input.
+`FrameInputMemory::DecodedF64` declares 169,869,312 bytes of source payload
+and the same source preparation peak for the already-cropped fixture.
+The f64 source and f32 vector overlap for 254,803,968 bytes during conversion.
+The report records that conversion payload and the upload reservation.
+`ResourcePhases` also includes resident allowances.
+
+| Input and schedule | Source preparation certified | Conversion certified | Upload certified | Upload reserved |
+| --- | ---: | ---: | ---: | ---: |
+| Direct f32, adaptive full-frame | 21,082,544 | 0 | 190,951,856 | 169,869,312 |
+| Decoded f64, adaptive full-frame | 190,951,856 | 275,886,512 | 190,951,856 | 169,869,312 |
+| Decoded f64, forced stripes | 194,245,568 | 279,180,224 | 120,665,024 | 96,288,768 |
+
+These are engine ledger values. Third-party decoder and encoder buffers
+outside declared staging, shader and descriptor allocations, driver
+internals, and other contexts are excluded. The engine regression tests also
+cover cancellation after one completed stripe, a real allocation guard
+failure, simulated device epoch loss before validated readback, a timeout
+after queue submission and before the fence wait, and an explicit retry on a
+fresh context using the original input, Recipe, and seed.

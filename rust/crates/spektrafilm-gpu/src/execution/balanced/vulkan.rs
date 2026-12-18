@@ -703,6 +703,13 @@ fn simulate_decoded_with_budget(
             preparation_peak_bytes,
         },
     )?;
+    let (data, conversion_payload_bytes) = convert_decoded_input(image)?;
+    let mut output = execute_input(context, recipe, data, &plan, seed)?;
+    output.report.conversion_payload_bytes = conversion_payload_bytes;
+    Ok(output)
+}
+
+fn convert_decoded_input(image: RgbImage) -> Result<(Vec<f32>, u64)> {
     let mut data = Vec::new();
     data.try_reserve_exact(image.data.len()).map_err(|error| {
         Error::Internal(format!(
@@ -710,12 +717,9 @@ fn simulate_decoded_with_budget(
         ))
     })?;
     data.extend(image.data.iter().map(|value| *value as f32));
-    let conversion_payload_bytes =
-        f64_bytes + (data.capacity() * std::mem::size_of::<f32>()) as u64;
-    drop(image);
-    let mut output = execute_input(context, recipe, data, &plan, seed)?;
-    output.report.conversion_payload_bytes = conversion_payload_bytes;
-    Ok(output)
+    let conversion_payload_bytes = (image.data.capacity() * std::mem::size_of::<f64>()
+        + data.capacity() * std::mem::size_of::<f32>()) as u64;
+    Ok((data, conversion_payload_bytes))
 }
 
 /// Entry point for a caller already holding interleaved f32 RGB.
@@ -1523,7 +1527,11 @@ impl VulkanAdapter {
                 actual += bytes;
                 canonical_buffers.push(buffer);
             }
-            canonical_alias = Some((canonical_buffers[0].clone(), canonical_bytes));
+            // Striped halation replays camera diffusion while filling its
+            // canonical source. Both buffers must survive that replay.
+            if self.stripes.is_empty() {
+                canonical_alias = Some((canonical_buffers[0].clone(), canonical_bytes));
+            }
             let width = self.geometry.width() as u32;
             let height = self.geometry.height() as u32;
             let canonical_width = canonical.width as u32;
@@ -5422,6 +5430,7 @@ impl ExecutionAdapter for VulkanAdapter {
         self.luma_denoise = None;
         self.sensor_denoise_state = None;
         self.halation_fit = None;
+        self.halation_canonical_prepared = None;
         self.halation_taps = None;
         self.halation_passes = Vec::new();
         self.boost_reduce_pass1_params = None;
@@ -5446,6 +5455,13 @@ impl ExecutionAdapter for VulkanAdapter {
         self.sweep_dir_result = None;
         self.grain = None;
         self.layered_grain = None;
+        self.camera_lens_blur = None;
+        self.grain_blur = None;
+        self.scanner_lens_blur = None;
+        self.scanner_unsharp = None;
+        self.print_glare_filter = None;
+        self.print_glare_passes.clear();
+        self.print_glare_taps = None;
         self.output = None;
         self.output_expose = None;
         self.output_develop = None;
@@ -5473,6 +5489,8 @@ impl ExecutionAdapter for VulkanAdapter {
         self.current_stripe = None;
         self.stripe_tiles.clear();
         self.stripe_origin_views.clear();
+        self.stripe_stage_tiles.clear();
+        self.stripe_stage_origin_views.clear();
         self.stripe_full_origins.clear();
         self.image = Vec::new();
         self.readback = None;
@@ -7670,6 +7688,430 @@ mod tests {
                 0.55 * base + 0.5 * edge + detail + 0.25 * highlight,
             ]
         })
+    }
+
+    fn heavy_striped_recipe() -> spektrafilm::RuntimePhotoParams {
+        let mut parameters = super::super::complete_recipe_fixture();
+        parameters.camera.sensor_denoise = true;
+        parameters.camera.sensor_denoise_noise_profile =
+            Some([2.0e-4, 1.0e-5, 1.8e-4, 9.0e-6, 2.5e-4, 1.2e-5]);
+        let dir = &mut parameters.film_render.dir_couplers;
+        dir.diffusion_size_um = 48.0;
+        dir.diffusion_tail_um = 17.0;
+        dir.diffusion_tail_weight = 0.4;
+        parameters.print_render.glare.blur = 4.0;
+        parameters
+    }
+
+    #[test]
+    fn complete_striped_recipe_3072_capacity_and_pixel_parity() {
+        use crate::execution::{
+            ExecutionScheduleKind, ExecutionShell, FrameInputMemory, ResourceBudget,
+            ScheduleOverride,
+        };
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            eprintln!("no Vulkan compute adapter; skipping complete Recipe GPU validation");
+            return;
+        };
+        let geometry = FrameGeometry::new(3072, 2304).unwrap();
+        let device = DeviceFacts::from_context(&context);
+        let parameters = heavy_striped_recipe();
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let seed = 42;
+        let f32_bytes = geometry.pixels() as u64 * 12;
+        let fixed = ResourceBudget::native_working_set(super::super::WORKING_SET_BUDGET);
+        let adaptive = super::super::adaptive_budget(&context);
+        let headroom = ResourceBudget::native_working_set(1024 * 1024 * 1024);
+        let direct = FrameInputMemory::DirectF32 { bytes: f32_bytes };
+        let decoded = FrameInputMemory::DecodedF64 {
+            bytes: f32_bytes * 2,
+            // This fixture starts with an already cropped RGB image.
+            preparation_peak_bytes: f32_bytes * 2,
+        };
+        eprintln!(
+            "complete Recipe on {}, device {device:?}, adaptive {adaptive:?}",
+            context.info().name
+        );
+        let plan = |budget, input, schedule| {
+            recipe.plan_for_input_with_override(geometry, device, budget, seed, input, schedule)
+        };
+        let before = GpuContext::completed_submissions();
+        let allocations_before = GpuContext::allocation_stats().total_allocated_bytes;
+        let direct_error = simulate_f32_with_budget(
+            context.clone(),
+            geometry.width(),
+            geometry.height(),
+            vec![0.184; geometry.pixels() * 3],
+            &parameters,
+            seed,
+            fixed,
+        )
+        .unwrap_err();
+        let decoded_error = simulate_decoded_with_budget(
+            context.clone(),
+            RgbImage::filled(geometry.width(), geometry.height(), [0.184; 3]),
+            &parameters,
+            seed,
+            f32_bytes * 2,
+            fixed,
+        )
+        .unwrap_err();
+        for error in [direct_error, decoded_error] {
+            assert!(matches!(error, Error::Unsupported(_)));
+            assert!(error.to_string().contains("256 MiB"), "{error}");
+            eprintln!("fixed: {error}");
+        }
+        assert_eq!(GpuContext::completed_submissions(), before);
+        assert_eq!(
+            GpuContext::allocation_stats().total_allocated_bytes,
+            allocations_before
+        );
+
+        let full = plan(headroom, decoded, ScheduleOverride::ForceFullFrame).unwrap();
+        let stripe_schedule = ScheduleOverride::ForceStriped { stripe_height: 96 };
+        let striped = plan(headroom, decoded, stripe_schedule).unwrap();
+        let stripe_owners = &striped.certificate().owner_bytes;
+        // These three charges are independent of stripe height. Even without
+        // canvases, staging or metadata they exceed the fixed budget.
+        let fixed_stripe_floor = stripe_owners["decoded_input"]
+            + stripe_owners["final_readback"]
+            + super::super::super::OrderedSweepStorage::for_stages(
+                geometry,
+                striped.stages().iter().map(|stage| &stage.contract),
+            )
+            .map(|sweep| sweep.work + sweep.dir_result)
+            .unwrap();
+        assert!(fixed_stripe_floor > fixed.native_working_set_bytes);
+        eprintln!("fixed stripe floor: {fixed_stripe_floor} bytes");
+        assert_eq!(full.schedule(), ExecutionScheduleKind::FullFrame);
+        assert_eq!(striped.stripes().len(), 24);
+        let render = |plan: &ExecutionPlan| {
+            let image = complete_matrix_scene(geometry.width(), geometry.height());
+            let (data, conversion) = convert_decoded_input(image).unwrap();
+            let adapter =
+                VulkanAdapter::new_f32(context.clone(), recipe.clone(), data, plan, seed).unwrap();
+            let mut shell = ExecutionShell::bind(adapter, plan).unwrap();
+            shell.prepare_stages().unwrap();
+            let mut report = shell.execute_stages().unwrap();
+            report.conversion_payload_bytes = conversion;
+            assert_eq!(conversion, f32_bytes * 3);
+            assert!(conversion <= report.predicted_phases.conversion_bytes);
+            assert!(report.upload_reserved_bytes <= report.predicted_phases.upload_bytes);
+            assert!(report.execution_reserved_bytes <= report.predicted_phases.execution_bytes);
+            let rgb8 = shell.adapter_mut().read_output().unwrap();
+            let mut status = [0u32; 4];
+            shell
+                .adapter()
+                .readback_status
+                .as_ref()
+                .unwrap()
+                .read_raw(&mut status)
+                .unwrap();
+            assert_eq!(
+                status,
+                [
+                    geometry.pixels() as u32,
+                    geometry.pixels() as u32,
+                    geometry.pixels() as u32,
+                    0
+                ]
+            );
+            eprintln!(
+                "{:?}: certificate {:?}; report {report:?}",
+                plan.schedule(),
+                plan.certificate()
+            );
+            (rgb8, status, report.stage_names)
+        };
+        let (full_rgb, full_status, full_stages) = render(&full);
+        let (striped_rgb, striped_status, striped_stages) = render(&striped);
+        assert_eq!(full_stages, striped_stages);
+        for stage in [
+            "sensor_chroma_denoise",
+            "sensor_luma_denoise",
+            "camera_lens_blur",
+            "camera_diffusion",
+            "halation",
+            "dir_correction",
+            "dir_gaussian",
+            "dir_tail",
+            "grain",
+            "grain_blur",
+            "enlarger_diffusion",
+            "print_glare",
+            "scanner_lens_blur",
+            "scanner_unsharp",
+        ] {
+            assert!(
+                full_stages.contains(&stage),
+                "missing {stage} in {full_stages:?}"
+            );
+        }
+        assert_eq!(striped_status, full_status);
+        assert!(
+            striped_rgb == full_rgb,
+            "pre-encoding RGB8 differs: {:?}",
+            full_rgb
+                .iter()
+                .zip(&striped_rgb)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(12)
+                .collect::<Vec<_>>()
+        );
+        for input in [direct, decoded] {
+            let admission = recipe.plan_for_input(geometry, device, adaptive, seed, input);
+            eprintln!(
+                "adaptive {input:?}: {:?}",
+                admission
+                    .as_ref()
+                    .map(|plan| (plan.schedule(), plan.certificate()))
+            );
+            if let Ok(admitted) = admission {
+                let scene = complete_matrix_scene(geometry.width(), geometry.height());
+                let output = match input {
+                    FrameInputMemory::DecodedF64 {
+                        preparation_peak_bytes,
+                        ..
+                    } => simulate_decoded_with_budget(
+                        context.clone(),
+                        scene,
+                        &parameters,
+                        seed,
+                        preparation_peak_bytes,
+                        adaptive,
+                    ),
+                    _ => simulate_f32_with_budget(
+                        context.clone(),
+                        geometry.width(),
+                        geometry.height(),
+                        convert_decoded_input(scene).unwrap().0,
+                        &parameters,
+                        seed,
+                        adaptive,
+                    ),
+                }
+                .unwrap();
+                assert_eq!(output.model_revision, 1);
+                assert_eq!(output.report.plan_id, admitted.certificate().plan_id);
+                assert!(output.rgb8 == full_rgb);
+                eprintln!("adaptive {input:?}: {:?}", output.report);
+            }
+        }
+    }
+
+    fn execute_first_complete_stripe(
+        shell: &mut crate::execution::ExecutionShell<VulkanAdapter>,
+        plan: &ExecutionPlan,
+    ) {
+        shell.prepare_stages().unwrap();
+        let adapter = shell.adapter_mut();
+        adapter.begin_striped_execution().unwrap();
+        adapter.prepare_striped_passes(plan).unwrap();
+        adapter.begin_stripe(plan.stripes()[0]).unwrap();
+        for (stage, result) in plan.stages().iter().zip(plan.cross_epoch_results()) {
+            adapter.execute(stage, result).unwrap();
+        }
+        adapter.flush_batch().unwrap();
+        let mut status = [0u32; 4];
+        adapter
+            .readback_status
+            .as_ref()
+            .unwrap()
+            .read_raw(&mut status)
+            .unwrap();
+        let covered = (plan.geometry().width() * plan.stripes()[0].height()) as u32;
+        assert_eq!(status, [covered, covered, covered, 0]);
+    }
+
+    #[test]
+    fn complete_striped_recipe_failures_release_reservations_and_retry_from_source() {
+        use crate::execution::{
+            ExecutionShell, FrameInputMemory, ResourceBudget, ScheduleOverride,
+        };
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            eprintln!("no Vulkan compute adapter; skipping complete Recipe failure validation");
+            return;
+        };
+        let geometry = FrameGeometry::new(257, 193).unwrap();
+        let mut parameters = heavy_striped_recipe();
+        let pitch = parameters.camera.film_format_mm * 1000.0 / 257.0;
+        parameters.film_render.dir_couplers.diffusion_size_um = 4.0 * pitch;
+        parameters.film_render.dir_couplers.diffusion_tail_um = 1.5 * pitch;
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let original = complete_matrix_scene(geometry.width(), geometry.height());
+        let data = || {
+            original
+                .data
+                .iter()
+                .map(|&value| value as f32)
+                .collect::<Vec<_>>()
+        };
+        let seed = 42;
+        let plan_for = |context: &GpuContext, schedule| {
+            recipe
+                .plan_for_input_with_override(
+                    geometry,
+                    DeviceFacts::from_context(context),
+                    ResourceBudget::native_working_set(super::super::WORKING_SET_BUDGET),
+                    seed,
+                    FrameInputMemory::DirectF32 {
+                        bytes: geometry.pixels() as u64 * 12,
+                    },
+                    schedule,
+                )
+                .unwrap()
+        };
+        let full = plan_for(&context, ScheduleOverride::ForceFullFrame);
+        let expected = execute_input(context.clone(), recipe.clone(), data(), &full, seed).unwrap();
+        let schedule = ScheduleOverride::ForceStriped { stripe_height: 47 };
+        let plan = plan_for(&context, schedule);
+        let bind = |context: Arc<GpuContext>, plan: &ExecutionPlan| {
+            let adapter =
+                VulkanAdapter::new_f32(context, recipe.clone(), data(), plan, seed).unwrap();
+            ExecutionShell::bind(adapter, plan).unwrap()
+        };
+        let baseline = GpuContext::allocation_stats().live_bytes;
+
+        let limited = Arc::new(
+            GpuContext::with_options(&crate::GpuContextOptions {
+                max_live_bytes: baseline + 2 * 1024 * 1024,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut failed = bind(limited.clone(), &plan_for(&limited, schedule));
+        let before = GpuContext::allocation_stats();
+        let submissions = GpuContext::completed_submissions();
+        let error = failed.prepare_stages().unwrap_err();
+        assert!(
+            matches!(error, ShellError::Adapter(ref message) if message.contains("mapped-buffer guard")),
+            "{error:?}"
+        );
+        assert!(
+            GpuContext::allocation_stats().total_allocated_bytes > before.total_allocated_bytes
+        );
+        assert_eq!(GpuContext::allocation_stats().live_bytes, baseline);
+        assert_eq!(GpuContext::completed_submissions(), submissions);
+        assert!(failed.execute_stages().is_err());
+        assert!(failed.adapter().readback.is_none());
+
+        let mut cancelled = bind(context.clone(), &plan);
+        execute_first_complete_stripe(&mut cancelled, &plan);
+        cancelled
+            .adapter_mut()
+            .begin_stripe(plan.stripes()[1])
+            .unwrap();
+        cancelled
+            .adapter_mut()
+            .execute(&plan.stages()[0], &plan.cross_epoch_results()[0])
+            .unwrap();
+        let submissions = GpuContext::completed_submissions();
+        drop(cancelled);
+        assert_eq!(GpuContext::completed_submissions(), submissions);
+        assert_eq!(GpuContext::allocation_stats().live_bytes, baseline);
+
+        // Simulate device loss after a fully written frame and before readback.
+        let mut lost = bind(context.clone(), &plan);
+        lost.prepare_stages().unwrap();
+        lost.execute_stages().unwrap();
+        context.invalidate_device();
+        let error = lost.adapter_mut().read_output().unwrap_err();
+        assert!(
+            error.to_string().contains("device epoch was lost"),
+            "{error}"
+        );
+        assert!(matches!(
+            lost.execute_stages(),
+            Err(ShellError::DeviceGenerationChanged { .. })
+        ));
+        assert!(lost.adapter().readback.is_none());
+        assert_eq!(GpuContext::allocation_stats().live_bytes, baseline);
+        assert!(matches!(
+            ExecutionShell::bind(
+                VulkanAdapter::new_f32(context.clone(), recipe.clone(), data(), &plan, seed)
+                    .unwrap(),
+                &plan
+            ),
+            Err(ShellError::DeviceEpochAlreadyLost(_))
+        ));
+
+        let timeout_context = Arc::new(GpuContext::new().unwrap());
+        let timeout_plan = plan_for(&timeout_context, schedule);
+        let mut timed = bind(timeout_context.clone(), &timeout_plan);
+        execute_first_complete_stripe(&mut timed, &timeout_plan);
+        let readback = Arc::downgrade(timed.adapter().readback.as_ref().unwrap());
+        let input = Arc::downgrade(timed.adapter().input.as_ref().unwrap());
+        let (submitted, submitted_rx) = sync_channel(0);
+        let (resume, resume_rx) = sync_channel(0);
+        let (output, output_rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            timed
+                .adapter_mut()
+                .begin_stripe(timeout_plan.stripes()[1])
+                .unwrap();
+            timed
+                .adapter_mut()
+                .execute(
+                    &timeout_plan.stages()[0],
+                    &timeout_plan.cross_epoch_results()[0],
+                )
+                .unwrap();
+            crate::context::AFTER_TEST_QUEUE_SUBMIT.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    // A dropped test channel also releases the submission.
+                    if submitted.send(()).is_ok() {
+                        let _ = resume_rx.recv();
+                    }
+                })));
+            });
+            timed.adapter_mut().flush_batch().unwrap();
+            let error = timed.adapter_mut().read_output().unwrap_err();
+            assert!(
+                error.to_string().contains("invalid output status"),
+                "{error}"
+            );
+            assert!(matches!(
+                timed.execute_stages(),
+                Err(ShellError::DeviceGenerationChanged { .. })
+            ));
+            output.send(Err(error)).unwrap_err();
+        });
+        submitted_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let error =
+            crate::backend::wait_for_balanced_output(&timeout_context, output_rx, Duration::ZERO)
+                .unwrap_err();
+        assert!(error.to_string().contains("finite wait bound"), "{error}");
+        assert_eq!(timeout_context.generation().validity_epoch, 1);
+        assert!(readback.upgrade().is_some() && input.upgrade().is_some());
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(readback.upgrade().is_none() && input.upgrade().is_none());
+        assert_eq!(GpuContext::allocation_stats().live_bytes, baseline);
+
+        let retry_context = Arc::new(GpuContext::new().unwrap());
+        assert_ne!(
+            retry_context.generation().context,
+            context.generation().context
+        );
+        assert_ne!(
+            retry_context.generation().context,
+            timeout_context.generation().context
+        );
+        assert_eq!(retry_context.generation().validity_epoch, 0);
+        let retry_plan = plan_for(&retry_context, schedule);
+        let retry = execute_input(retry_context, recipe, data(), &retry_plan, seed).unwrap();
+        assert_eq!(
+            (retry.width, retry.height),
+            (expected.width, expected.height)
+        );
+        assert_eq!(retry.model_revision, expected.model_revision);
+        assert_eq!(retry.rgb8, expected.rgb8);
+        assert_eq!(GpuContext::allocation_stats().live_bytes, baseline);
     }
 
     fn nonblack_fraction(rgb8: &[u8]) -> f64 {

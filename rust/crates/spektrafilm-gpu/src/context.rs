@@ -358,6 +358,12 @@ struct AllocationTracker {
     peak_unmapped_bytes: AtomicU64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_TEST_QUEUE_SUBMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 static COMPLETED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1962,6 +1968,12 @@ impl GpuContext {
                     vk_error("queue submission", error)
                 });
             let result = submitted.and_then(|_| {
+                #[cfg(test)]
+                AFTER_TEST_QUEUE_SUBMIT.with(|slot| {
+                    if let Some(hook) = slot.take() {
+                        hook();
+                    }
+                });
                 unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|error| {
                     if error == vk::Result::ERROR_DEVICE_LOST {
                         self.invalidate_device();
