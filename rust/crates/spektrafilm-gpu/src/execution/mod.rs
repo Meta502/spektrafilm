@@ -768,13 +768,9 @@ impl ExecutionPlanner {
                         cert,
                     ),
                     Err(full_error) => {
-                        let permits_budget_fallback = is_striped_pointwise_eligible(&request)
-                            || request.stages.iter().any(|stage| {
-                            is_diffusion_stage(stage.name)
-                                || stage.name == "halation"
-                                || (stage.name == "grain"
-                                    && stage.persistent_plane == PersistentPlane::Scalar)
-                        });
+                        let permits_budget_fallback =
+                            is_striped_pointwise_eligible(&request)
+                                || is_striped_finite_support_eligible(&request);
                         let permits_fallback = |error: &PlanError| {
                             matches!(
                                 error,
