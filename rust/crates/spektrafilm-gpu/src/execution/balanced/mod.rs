@@ -221,10 +221,12 @@ impl BalancedRecipe {
                     })?;
                     stages.push(dir::filter_stage(
                         "dir_gaussian",
+                        spec.iir,
                         (!spec.iir).then_some(spec.radius),
                     ));
                     if dir.has_tail() {
-                        stages.push(dir::filter_stage("dir_tail", dir.tail_fir_radius()?));
+                        let (recursive, fir_radius) = dir.tail_support()?;
+                        stages.push(dir::filter_stage("dir_tail", recursive, Some(fir_radius)));
                     }
                 }
                 let mut final_stage = StageContract::pointwise("develop_final");
@@ -320,6 +322,9 @@ impl BalancedRecipe {
             && self.parameters.print_render.glare.percent > 0.0;
         if print_glare {
             let mut stage = StageContract::absolute_stochastic("print_glare");
+            if filters::print_glare_iir(&self.parameters)?.is_some() {
+                stage.dependency = super::DependencyKind::AxisRecurrence;
+            }
             stage.input_domain = crate::execution::ImageDomain::LinearXyz;
             stage.output_domain = crate::execution::ImageDomain::LinearXyz;
             stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
@@ -351,7 +356,9 @@ impl BalancedRecipe {
         output.output_domain = crate::execution::ImageDomain::EncodedRgb;
         stages.push(output);
         for stage in &mut stages {
-            stage.numerical_contract = NumericalContract::ReassociatedF32;
+            if stage.dependency != super::DependencyKind::AxisRecurrence {
+                stage.numerical_contract = NumericalContract::ReassociatedF32;
+            }
         }
         if let Some(grain) = stages.iter_mut().find(|stage| stage.name == "grain") {
             let identity = grain

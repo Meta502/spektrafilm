@@ -622,6 +622,7 @@ struct PreparedSpatialFilter {
     combine: Option<Arc<GpuBuffer>>,
     taps: Arc<GpuBuffer>,
     iir: bool,
+    stripe_passes: Vec<Arc<GpuBuffer>>,
 }
 
 /// Static host preparation for the three-layer grain model. `work_a` is the
@@ -859,6 +860,9 @@ struct VulkanAdapter {
     dir_tail_filters: Vec<PreparedSpatialFilter>,
     persistent_plane: PersistentPlane,
     persistent_frame: Option<Arc<GpuBuffer>>,
+    sweep_storage: crate::execution::OrderedSweepStorage,
+    sweep_work: Option<Arc<GpuBuffer>>,
+    sweep_dir_result: Option<Arc<GpuBuffer>>,
     shared_input_canvas: bool,
     develop_epoch: Option<usize>,
     grain: Option<Arc<GpuBuffer>>,
@@ -973,6 +977,15 @@ impl VulkanAdapter {
             .find(|stage| stage.contract.name == "develop")
             .map(|stage| stage.epoch);
         let dir = super::dir::plan(&recipe.parameters, geometry.width(), geometry.height())?;
+        let sweep_storage = if plan.stripes().is_empty() {
+            crate::execution::OrderedSweepStorage::default()
+        } else {
+            crate::execution::OrderedSweepStorage::for_stages(
+                geometry,
+                plan.stages().iter().map(|stage| &stage.contract),
+            )
+            .map_err(|error| Error::Unsupported(format!("invalid ordered sweep: {error:?}")))?
+        };
         let stage_names: Vec<&str> = plan
             .stages()
             .iter()
@@ -1046,6 +1059,9 @@ impl VulkanAdapter {
             dir_tail_filters: Vec::new(),
             persistent_plane: plan.certificate().persistent_plane,
             persistent_frame: None,
+            sweep_storage,
+            sweep_work: None,
+            sweep_dir_result: None,
             shared_input_canvas: plan.shared_input_canvas(),
             develop_epoch,
             grain: None,
@@ -1442,8 +1458,32 @@ impl VulkanAdapter {
         }
     }
 
+    fn reserve_sweep_buffer(
+        &mut self,
+        bytes: u64,
+    ) -> std::result::Result<(Option<Arc<GpuBuffer>>, u64), ShellError> {
+        if bytes == 0 {
+            return Ok((None, 0));
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let certified = crate::execution::checked_align(bytes, 256)
+            .map_err(|error| ShellError::Adapter(format!("invalid sweep buffer: {error:?}")))?;
+        let buffer = self
+            .context
+            .bounded_device_buffer(bytes, usage, certified)
+            .map_err(shell_error)?;
+        let (buffer, actual) = self.own(buffer)?;
+        Ok((Some(buffer), actual))
+    }
+
     fn reserve_spatial_scratch(&mut self) -> std::result::Result<u64, ShellError> {
-        let mut actual = 0u64;
+        let (work, work_bytes) = self.reserve_sweep_buffer(self.sweep_storage.work)?;
+        let (dir_result, dir_bytes) = self.reserve_sweep_buffer(self.sweep_storage.dir_result)?;
+        self.sweep_work = work;
+        self.sweep_dir_result = dir_result;
+        let mut actual = work_bytes + dir_bytes;
         let mut canonical_alias: Option<(Arc<GpuBuffer>, u64)> = None;
         if let Some(canonical) = self.halation_canonical.clone() {
             let mut taps = Vec::new();
@@ -1606,6 +1646,31 @@ impl VulkanAdapter {
         Ok(actual)
     }
 
+    fn build_stripe_filter_passes(
+        &mut self,
+        params: SpatialFilterParams,
+        iir: bool,
+        reverse_operation: u32,
+    ) -> std::result::Result<(Vec<Arc<GpuBuffer>>, u64), ShellError> {
+        let mut passes = Vec::new();
+        let mut actual = 0;
+        if iir && self.sweep_storage.work != 0 {
+            for operation in [
+                super::filters::IIR_STRIPE_HORIZONTAL,
+                super::filters::IIR_STRIPE_FORWARD,
+                reverse_operation,
+            ] {
+                let (pass, bytes) = self.uniform(&SpatialFilterParams {
+                    operation,
+                    ..params
+                })?;
+                passes.push(pass);
+                actual += bytes;
+            }
+        }
+        Ok((passes, actual))
+    }
+
     fn build_filter(
         &mut self,
         spec: &super::filters::FilterSpec,
@@ -1629,17 +1694,24 @@ impl VulkanAdapter {
         } else {
             [super::filters::FIR_VERTICAL, super::filters::FIR_HORIZONTAL]
         };
+        let params = SpatialFilterParams {
+            width,
+            height,
+            radius: spec.radius,
+            operation: 0,
+            sigma: spec.sigma,
+            amount: 0.0,
+            pad0: 0,
+            pad1: u32::from(scalar),
+        };
+        let (stripe_passes, bytes) =
+            self.build_stripe_filter_passes(params, spec.iir, super::filters::IIR_STRIPE_REVERSE)?;
+        actual += bytes;
         let mut passes = Vec::with_capacity(operations.len());
         for operation in operations {
             let (view, bytes) = self.uniform(&SpatialFilterParams {
-                width,
-                height,
-                radius: spec.radius,
                 operation,
-                sigma: spec.sigma,
-                amount: 0.0,
-                pad0: 0,
-                pad1: u32::from(scalar),
+                ..params
             })?;
             actual += bytes;
             passes.push(view);
@@ -1667,6 +1739,7 @@ impl VulkanAdapter {
                 combine,
                 taps,
                 iir: spec.iir,
+                stripe_passes,
             },
             actual,
         ))
@@ -1705,17 +1778,27 @@ impl VulkanAdapter {
                 super::filters::FIR_HORIZONTAL_ACCUMULATE,
             ]
         };
+        let params = SpatialFilterParams {
+            width,
+            height,
+            radius: spec.radius,
+            operation: 0,
+            sigma: spec.sigma,
+            amount: amount,
+            pad0: u32::from(initial),
+            pad1: 0,
+        };
+        let (stripe_passes, bytes) = self.build_stripe_filter_passes(
+            params,
+            spec.iir,
+            super::filters::IIR_STRIPE_REVERSE_ACCUMULATE,
+        )?;
+        actual += bytes;
         let mut passes = Vec::with_capacity(operations.len());
         for operation in operations {
             let (view, bytes) = self.uniform(&SpatialFilterParams {
-                width,
-                height,
-                radius: spec.radius,
                 operation,
-                sigma: spec.sigma,
-                amount,
-                pad0: u32::from(initial),
-                pad1: 0,
+                ..params
             })?;
             actual += bytes;
             passes.push(view);
@@ -1726,6 +1809,7 @@ impl VulkanAdapter {
                 combine: None,
                 taps,
                 iir: spec.iir,
+                stripe_passes,
             },
             actual,
         ))
@@ -2418,6 +2502,15 @@ impl VulkanAdapter {
         Ok(total)
     }
 
+    fn stripe_plane_usage(&self) -> vk::BufferUsageFlags {
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        if self.sweep_storage.work == 0 && !cfg!(test) {
+            storage
+        } else {
+            storage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+        }
+    }
+
     fn reserve_plane(
         &mut self,
         plane: PersistentPlane,
@@ -2431,7 +2524,7 @@ impl VulkanAdapter {
         let certified = plane.certified_bytes(geometry).map_err(size_error)?;
         let buffer = self
             .context
-            .bounded_device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, certified)
+            .bounded_device_buffer(bytes, self.stripe_plane_usage(), certified)
             .map_err(shell_error)?;
         self.own(buffer)
     }
@@ -2480,7 +2573,7 @@ impl VulkanAdapter {
         };
         let buffer = self
             .context
-            .upload_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+            .upload_buffer(bytes, self.stripe_plane_usage())
             .map_err(shell_error)?;
         if matches!(
             self.schedule,
@@ -3718,6 +3811,258 @@ impl VulkanAdapter {
         }
     }
 
+    fn copy_sweep_rows(
+        &mut self,
+        source: (&Arc<GpuBuffer>, usize),
+        destination: (&Arc<GpuBuffer>, usize),
+        rows: usize,
+        bytes_per_pixel: u64,
+    ) -> std::result::Result<(), ShellError> {
+        let row_bytes = self.geometry.width() as u64 * bytes_per_pixel;
+        let bytes = rows as u64 * row_bytes;
+        // These offset views are used only for VkBufferCopy (4-byte
+        // alignment). Descriptor bindings always use the parent buffers.
+        let source = source
+            .0
+            .subview(source.1 as u64 * row_bytes, bytes)
+            .map_err(shell_error)?;
+        let destination = destination
+            .0
+            .subview(destination.1 as u64 * row_bytes, bytes)
+            .map_err(shell_error)?;
+        self.batch_graph(1)?
+            .copy(&source, &destination, bytes)
+            .map_err(shell_error)
+    }
+
+    fn sweep_origin(&self, stripe: crate::execution::Stripe) -> Arc<GpuBuffer> {
+        // The output slot is the disjoint core range, including the partial
+        // last stripe. Its origin also records the local upload's first row.
+        self.stripe_stage_origin_views[stripe.index][self.downstream_halos.len() - 1][0].clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_forward(
+        &mut self,
+        stripe: crate::execution::Stripe,
+        kernel: &Kernel,
+        filter: &PreparedSpatialFilter,
+        source: &Arc<GpuBuffer>,
+        horizontal: &Arc<GpuBuffer>,
+        destination: &Arc<GpuBuffer>,
+        bytes_per_pixel: u64,
+    ) -> std::result::Result<(), ShellError> {
+        let work = required(self.sweep_work.clone(), "ordered sweep work")?;
+        let origin = self.sweep_origin(stripe);
+        self.batch_graph(1)?
+            .dispatch(
+                kernel,
+                &[
+                    &filter.stripe_passes[0],
+                    source,
+                    horizontal,
+                    destination,
+                    &filter.taps,
+                    &origin,
+                ],
+                stripe.height().div_ceil(8),
+                1,
+            )
+            .map_err(shell_error)?;
+        self.copy_sweep_rows(
+            (horizontal, stripe.y0 - stripe.input_y0),
+            (&work, stripe.y0),
+            stripe.height(),
+            bytes_per_pixel,
+        )?;
+        let columns = self.geometry.width().div_ceil(8);
+        self.batch_graph(1)?
+            .dispatch(
+                kernel,
+                &[
+                    &filter.stripe_passes[1],
+                    source,
+                    &work,
+                    destination,
+                    &filter.taps,
+                    &origin,
+                ],
+                columns,
+                1,
+            )
+            .map_err(shell_error)
+    }
+
+    fn sweep_reverse(
+        &mut self,
+        plan: &ExecutionPlan,
+        kernel: &Kernel,
+        filter: &PreparedSpatialFilter,
+        destination: &Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
+        let work = required(self.sweep_work.clone(), "ordered sweep work")?;
+        let placeholder = required(self.input.clone(), "ordered sweep input")?;
+        let columns = self.geometry.width().div_ceil(8);
+        for &stripe in plan.stripes().iter().rev() {
+            let origin = self.sweep_origin(stripe);
+            self.batch_graph(1)?
+                .dispatch(
+                    kernel,
+                    &[
+                        &filter.stripe_passes[2],
+                        &placeholder,
+                        &work,
+                        destination,
+                        &filter.taps,
+                        &origin,
+                    ],
+                    columns,
+                    1,
+                )
+                .map_err(shell_error)?;
+            self.maybe_flush_batch(false)?;
+        }
+        self.current_stripe = None;
+        self.flush_batch()
+    }
+
+    fn build_striped_glare(&mut self, plan: &ExecutionPlan) -> std::result::Result<(), ShellError> {
+        let filter = required(
+            self.print_glare_filter.clone(),
+            "recursive print glare filter",
+        )?;
+        let field = required(self.input.clone(), "print glare field")?;
+        let horizontal = self.canvas(0)?;
+        let placeholder = self.canvas(1)?;
+        let field_params = self.print_glare_passes[0].clone();
+        let glare_kernel = self.kernels["print_glare"].clone();
+        let kernel = self.kernels["print_glare_filter"].clone();
+        let stage = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "print_glare")
+            .expect("planned print glare");
+        let core_slot = plan.stages().len() - 1;
+        let context = self.context.clone();
+        for &stripe in plan.stripes() {
+            // The stochastic field uses only the absolute pixel and the recipe
+            // seed. It does not need a replay of the photographic prefix.
+            self.current_stripe = Some(stripe);
+            let (width, height, tiles, origins, origin, striped) =
+                self.active_dispatch_window_for_slot(core_slot)?;
+            let graph = self.batch_graph(1)?;
+            dispatch_window_tiles(
+                graph,
+                &context,
+                &glare_kernel,
+                &[
+                    &field_params,
+                    &placeholder,
+                    &field,
+                    &horizontal,
+                    &filter.taps,
+                ],
+                width,
+                height,
+                stage,
+                &tiles,
+                &origins,
+                origin.as_ref(),
+                striped,
+            )?;
+            self.sweep_forward(
+                stripe,
+                &kernel,
+                &filter,
+                &field,
+                &horizontal,
+                &placeholder,
+                4,
+            )?;
+            self.maybe_flush_batch(false)?;
+        }
+        self.sweep_reverse(plan, &kernel, &filter, &placeholder)
+    }
+
+    fn build_striped_dir(
+        &mut self,
+        plan: &ExecutionPlan,
+        gaussian: &PlannedStage,
+    ) -> std::result::Result<(), ShellError> {
+        let destination = required(self.sweep_dir_result.clone(), "ordered DIR result")?;
+        let local = required(self.persistent_frame.clone(), "DIR stripe correction")?;
+        let scratch = required(self.input.clone(), "DIR filter scratch")?;
+        let source = self.canvas(required(self.develop_epoch, "develop epoch")?)?;
+        let kernel = self.kernels["dir_gaussian"].clone();
+        let context = self.context.clone();
+        let core_slot = plan.stages().len() - 1;
+        let first = required(self.dir_gaussian_filter.clone(), "DIR Gaussian filter")?;
+        let filters = std::iter::once(first).chain(self.dir_tail_filters.clone());
+        // Finish each fitted component before the next one accumulates. Both
+        // FIR and IIR read the same raw correction, replayed with its halos.
+        for (index, filter) in filters.enumerate() {
+            for &stripe in plan.stripes() {
+                self.begin_stripe(stripe)?;
+                for (stage, result) in plan.stages()[..gaussian.epoch]
+                    .iter()
+                    .zip(plan.cross_epoch_results())
+                {
+                    self.execute(stage, result)?;
+                }
+                if filter.iir {
+                    self.sweep_forward(
+                        stripe,
+                        &kernel,
+                        &filter,
+                        &source,
+                        &scratch,
+                        &destination,
+                        12,
+                    )?;
+                } else {
+                    let local_y = stripe.y0 - stripe.input_y0;
+                    if index != 0 {
+                        self.copy_sweep_rows(
+                            (&destination, stripe.y0),
+                            (&local, local_y),
+                            stripe.height(),
+                            12,
+                        )?;
+                    }
+                    let (width, height, tiles, origins, origin, striped) =
+                        self.active_dispatch_window_for_slot(core_slot)?;
+                    let graph = self.batch_graph(2)?;
+                    for pass in &filter.passes {
+                        dispatch_window_tiles(
+                            graph,
+                            &context,
+                            &kernel,
+                            &[pass, &source, &scratch, &local, &filter.taps],
+                            width,
+                            height,
+                            gaussian,
+                            &tiles,
+                            &origins,
+                            origin.as_ref(),
+                            striped,
+                        )?;
+                    }
+                    self.copy_sweep_rows(
+                        (&local, local_y),
+                        (&destination, stripe.y0),
+                        stripe.height(),
+                        12,
+                    )?;
+                }
+            }
+            if filter.iir {
+                self.sweep_reverse(plan, &kernel, &filter, &destination)?;
+            }
+        }
+        self.current_stripe = None;
+        self.flush_batch()
+    }
+
     fn build_striped_diffusion_pyramid(
         &mut self,
         plan: &ExecutionPlan,
@@ -4229,6 +4574,12 @@ impl ExecutionAdapter for VulkanAdapter {
                 "halation" => {
                     self.run_striped_canonical_halation(plan)?;
                 }
+                "dir_gaussian" if self.sweep_dir_result.is_some() => {
+                    self.build_striped_dir(plan, stage)?;
+                }
+                "print_glare" if self.print_glare_filter.is_some() => {
+                    self.build_striped_glare(plan)?;
+                }
                 _ => {}
             }
         }
@@ -4509,6 +4860,7 @@ impl ExecutionAdapter for VulkanAdapter {
                     striped,
                 )
             }
+            "dir_gaussian" | "dir_tail" if self.sweep_dir_result.is_some() => Ok(()),
             "dir_gaussian" | "dir_tail" => {
                 // Correction replaces the initial density in place. Both
                 // filters read those rows without touching the exposure canvas.
@@ -4548,6 +4900,19 @@ impl ExecutionAdapter for VulkanAdapter {
                 } else {
                     raw.clone()
                 };
+                if let (Some(stripe), Some(result)) =
+                    (self.current_stripe, self.sweep_dir_result.clone())
+                {
+                    let halo = self.downstream_halos[stage.epoch];
+                    let y0 = stripe.y0.saturating_sub(halo);
+                    let y1 = (stripe.y1 + halo).min(self.geometry.height());
+                    self.copy_sweep_rows(
+                        (&result, y0),
+                        (&correction, y0 - stripe.input_y0),
+                        y1 - y0,
+                        12,
+                    )?;
+                }
                 let kernel = self.kernels["develop_final"].clone();
                 let context = self.context.clone();
                 let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
@@ -4651,6 +5016,34 @@ impl ExecutionAdapter for VulkanAdapter {
                 let glare_kernel = self.kernels["print_glare"].clone();
                 let passes = self.print_glare_passes.clone();
                 if let Some(filter) = self.print_glare_filter.clone() {
+                    if let Some(stripe) = self.current_stripe {
+                        let work = required(self.sweep_work.clone(), "ordered print glare field")?;
+                        let halo = self.downstream_halos[stage.epoch];
+                        let y0 = stripe.y0.saturating_sub(halo);
+                        let y1 = (stripe.y1 + halo).min(height);
+                        self.copy_sweep_rows(
+                            (&work, y0),
+                            (&scratch, y0 - stripe.input_y0),
+                            y1 - y0,
+                            4,
+                        )?;
+                        let context = self.context.clone();
+                        let (width, height, tiles, origins, origin, striped) =
+                            self.active_dispatch_window_for_slot(stage.epoch)?;
+                        return dispatch_window_tiles(
+                            self.batch_graph(1)?,
+                            &context,
+                            &glare_kernel,
+                            &[&passes[1], &source, &destination, &scratch, &filter.taps],
+                            width,
+                            height,
+                            stage,
+                            &tiles,
+                            &origins,
+                            origin.as_ref(),
+                            striped,
+                        );
+                    }
                     if passes.len() != 2 {
                         return Err(ShellError::Adapter(
                             "Balanced IIR print glare requires field and add passes".to_string(),
@@ -5049,6 +5442,8 @@ impl ExecutionAdapter for VulkanAdapter {
         self.dir_gaussian_filter = None;
         self.dir_tail_filters.clear();
         self.persistent_frame = None;
+        self.sweep_work = None;
+        self.sweep_dir_result = None;
         self.grain = None;
         self.layered_grain = None;
         self.output = None;
@@ -9958,6 +10353,16 @@ mod tests {
             assert!(recursive
                 .plan_with_budget(geometry, constrained, budget, 42)
                 .is_err());
+            assert!(recursive
+                .plan_for_input_with_override(
+                    geometry,
+                    constrained,
+                    budget,
+                    42,
+                    FrameInputMemory::UnspecifiedSource,
+                    ScheduleOverride::ForceStriped { stripe_height: 3 },
+                )
+                .is_err());
         }
         assert_eq!(GpuContext::completed_submissions(), before);
 
@@ -10337,7 +10742,353 @@ mod tests {
     }
 
     #[test]
-    fn striped_finite_support_print_glare_matches_full_frame_and_iir_rejects_striping() {
+    fn ordered_iir_planner_admits_budget_fallback_and_rejects_unproven_sweeps() {
+        use crate::execution::{
+            ExecutionPlanner, ExecutionScheduleKind, FrameInputMemory, NumericalContract,
+            ResourceBudget, ScheduleOverride,
+        };
+
+        let Some(context) = GpuContext::new() else {
+            return;
+        };
+        let geometry = FrameGeometry::new(2048, 1536).unwrap();
+        let device = DeviceFacts::from_context(&context);
+        let mut params = super::super::dir_fixture(false, true);
+        let pixel_um = params.camera.film_format_mm * 1000.0 / 2048.0;
+        params.film_render.dir_couplers.diffusion_size_um = 4.0 * pixel_um;
+        params.film_render.dir_couplers.diffusion_tail_um = 1.2 * pixel_um;
+        params.print_render.glare.active = true;
+        params.print_render.glare.percent = 12.0;
+        params.print_render.glare.blur = 4.0;
+        let recipe = BalancedRecipe::new(&params).unwrap();
+        let budget = ResourceBudget::native_working_set(256 * 1024 * 1024);
+        let input = FrameInputMemory::DirectF32 {
+            bytes: geometry.pixels() as u64 * 12,
+        };
+        let request = recipe
+            .build_plan_request(geometry, device, budget, 23)
+            .unwrap();
+        let full = ExecutionPlanner::plan_with_input(request.clone(), input).unwrap();
+        assert_eq!(full.schedule(), ExecutionScheduleKind::FullFrame);
+        let mut constrained = request.clone();
+        constrained.budget =
+            ResourceBudget::native_working_set(full.certificate().total_predicted_bytes - 1);
+        let striped = ExecutionPlanner::plan_with_input(constrained, input).unwrap();
+        let ExecutionScheduleKind::StripedFiniteSupport { stripe_height, .. } = striped.schedule()
+        else {
+            panic!("expected the ordered stripe fallback");
+        };
+        let owners = &striped.certificate().owner_bytes;
+        assert_eq!(
+            owners["finite_support_scratch"],
+            2 * 2048 * 1536 * 12 + 3 * 2048 * 12
+        );
+        eprintln!("2048x1536 combined IIR: full peak {}, striped peak {}, sweep {}, stripe height {stripe_height}",
+            full.certificate().total_predicted_bytes, striped.certificate().total_predicted_bytes,
+            owners["finite_support_scratch"]);
+
+        let before = GpuContext::completed_submissions();
+        let mut short = request.clone();
+        short.budget =
+            ResourceBudget::native_working_set(striped.certificate().total_predicted_bytes - 1);
+        assert!(ExecutionPlanner::plan_with_override(
+            short,
+            input,
+            ScheduleOverride::ForceStriped { stripe_height },
+        )
+        .is_err());
+
+        let mut unproven = request;
+        unproven
+            .stages
+            .iter_mut()
+            .find(|stage| stage.name == "dir_tail")
+            .unwrap()
+            .numerical_contract = NumericalContract::ReassociatedF32;
+        assert_eq!(
+            ExecutionPlanner::plan_with_input(unproven.clone(), input)
+                .unwrap()
+                .schedule(),
+            ExecutionScheduleKind::FullFrame
+        );
+        assert!(ExecutionPlanner::plan_with_override(
+            unproven,
+            input,
+            ScheduleOverride::ForceStriped { stripe_height },
+        )
+        .is_err());
+        assert_eq!(GpuContext::completed_submissions(), before);
+    }
+
+    #[test]
+    fn ordered_iir_sweeps_match_full_frame_f32_at_image_edges() {
+        use crate::execution::{ExecutionShell, FrameInputMemory, ScheduleOverride};
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let (width, height) = (67, 23);
+        let geometry = FrameGeometry::new(width, height).unwrap();
+        let device = DeviceFacts::from_context(&context);
+        let budget = super::super::adaptive_budget(&context);
+        let image = RgbImage::from_fn(width, height, |x, y| match (x, y) {
+            (0, 0) => [0.96, 0.21, 0.48],
+            (66, 22) => [0.23, 0.87, 0.62],
+            _ => [0.12, 0.15, 0.18],
+        });
+
+        // Exercise Gaussian alone, tail with both FIR and IIR components,
+        // multiple recursive tail components, and both retained fields.
+        for (sigma, decay, glare) in [
+            (0.0, 0.0, true),
+            (3.5, 0.0, false),
+            (3.5, 0.8, false),
+            (1.5, 1.2, false),
+            (3.5, 6.0, true),
+        ] {
+            let mut params = super::super::dir_fixture(false, true);
+            let pixel_um = params.camera.film_format_mm * 1000.0 / width as f64;
+            let dir = &mut params.film_render.dir_couplers;
+            dir.active = sigma > 0.0;
+            dir.diffusion_size_um = sigma * pixel_um;
+            dir.diffusion_tail_um = decay * pixel_um;
+            dir.diffusion_tail_weight = 0.4;
+            params.print_render.glare.active = glare;
+            params.print_render.glare.percent = 12.0;
+            params.print_render.glare.roughness = 0.5;
+            params.print_render.glare.blur = 4.0;
+            // Readback must include halos consumed by a subsequent spatial stage.
+            params.scanner.unsharp_mask = [40.0, 0.5];
+            let recipe = BalancedRecipe::new(&params).unwrap();
+            let run = |schedule| {
+                let plan = recipe
+                    .plan_for_input_with_override(
+                        geometry,
+                        device,
+                        budget,
+                        23,
+                        FrameInputMemory::UnspecifiedSource,
+                        schedule,
+                    )
+                    .unwrap();
+                let adapter =
+                    VulkanAdapter::new(context.clone(), recipe.clone(), image.clone(), &plan, 23)
+                        .unwrap();
+                let mut shell = ExecutionShell::bind(adapter, &plan).unwrap();
+                shell.adapter_mut().tail_fusion = TailFusion::None;
+                let report = shell.prepare_stages().unwrap();
+                let actual = report.resources.actual_bytes["finite_support_scratch"];
+                let certified = plan.certificate().owner_bytes["finite_support_scratch"];
+                assert!(actual <= certified);
+                let striped = !plan.stripes().is_empty();
+                let align = |bytes: u64| bytes.div_ceil(256) * 256;
+                let pixels = geometry.pixels() as u64;
+                let state = width as u64 * 3;
+                let (logical, expected) = if !striped {
+                    (0, 0)
+                } else if sigma > 0.0 {
+                    (
+                        (pixels * 2 + state) * 12,
+                        align((pixels + state) * 12) + align(pixels * 12),
+                    )
+                } else {
+                    ((pixels + state) * 4, align((pixels + state) * 4))
+                };
+                assert_eq!(certified, expected);
+                assert!(actual >= logical);
+                let capture = Arc::new(
+                    context
+                        .buffer(pixels * 12, vk::BufferUsageFlags::TRANSFER_DST)
+                        .unwrap(),
+                );
+                let correction_capture = Arc::new(
+                    context
+                        .buffer(pixels * 12, vk::BufferUsageFlags::TRANSFER_DST)
+                        .unwrap(),
+                );
+                let adapter = shell.adapter_mut();
+                let stages = &plan.stages()[..plan.stages().len() - 1];
+                if striped {
+                    adapter.begin_striped_execution().unwrap();
+                    adapter.prepare_striped_passes(&plan).unwrap();
+                    if let Some(correction) = adapter.sweep_dir_result.clone() {
+                        adapter
+                            .copy_sweep_rows((&correction, 0), (&correction_capture, 0), height, 12)
+                            .unwrap();
+                    }
+                    for &stripe in plan.stripes() {
+                        adapter.begin_stripe(stripe).unwrap();
+                        for (stage, result) in stages.iter().zip(plan.cross_epoch_results()) {
+                            adapter.execute(stage, result).unwrap();
+                        }
+                        let canvas = adapter.canvas(stages.last().unwrap().epoch).unwrap();
+                        adapter
+                            .copy_sweep_rows(
+                                (&canvas, stripe.y0 - stripe.input_y0),
+                                (&capture, stripe.y0),
+                                stripe.height(),
+                                12,
+                            )
+                            .unwrap();
+                    }
+                } else {
+                    for (stage, result) in stages.iter().zip(plan.cross_epoch_results()) {
+                        adapter.execute(stage, result).unwrap();
+                    }
+                    if sigma > 0.0 {
+                        let correction = adapter.persistent_frame.clone().unwrap();
+                        adapter
+                            .copy_sweep_rows((&correction, 0), (&correction_capture, 0), height, 12)
+                            .unwrap();
+                    }
+                    let canvas = adapter.canvas(stages.last().unwrap().epoch).unwrap();
+                    adapter
+                        .copy_sweep_rows((&canvas, 0), (&capture, 0), height, 12)
+                        .unwrap();
+                }
+                adapter.flush_batch().unwrap();
+                let mut values = vec![0.0f32; pixels as usize * 3];
+                capture.read_f32(&mut values).unwrap();
+                assert!(values.iter().all(|value| value.is_finite()));
+                assert!(values.iter().any(|&value| value != values[0]));
+                if matches!(
+                    schedule,
+                    ScheduleOverride::ForceStriped { stripe_height: 3 }
+                ) {
+                    eprintln!("ordered IIR {sigma}/{decay}/glare={glare}: sweep cert {certified}, actual {actual}, execution cert {}", plan.certificate().phases.execution_bytes);
+                }
+                let correction = if sigma > 0.0 {
+                    let mut correction = vec![0.0f32; pixels as usize * 3];
+                    correction_capture.read_f32(&mut correction).unwrap();
+                    correction.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (
+                    values.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                    correction,
+                )
+            };
+            let full = run(ScheduleOverride::ForceFullFrame);
+            for stripe_height in [1, 3, 8, 3] {
+                let striped = run(ScheduleOverride::ForceStriped { stripe_height });
+                assert!(
+                    full.1 == striped.1,
+                    "DIR correction sigma={sigma}, decay={decay}, stripe={stripe_height}, first differing samples: {:?}",
+                    full.1.iter().zip(&striped.1).enumerate().filter(|(_, (a, b))| a != b).take(4).collect::<Vec<_>>(),
+                );
+                assert!(
+                    full.0 == striped.0,
+                    "sigma={sigma}, decay={decay}, glare={glare}, stripe={stripe_height}, first differing sample: {:?}",
+                    full.0.iter().zip(&striped.0).enumerate().filter(|(_, (a, b))| a != b).take(4).collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_glare_recurrence_preserves_impulses_at_opposite_corners() {
+        use crate::execution::{ExecutionShell, FrameInputMemory, ScheduleOverride};
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let (width, height) = (11, 13);
+        let geometry = FrameGeometry::new(width, height).unwrap();
+        let mut impulse = vec![0.0f32; geometry.pixels()];
+        impulse[0] = 1.0;
+        *impulse.last_mut().unwrap() = 0.5;
+        let mut params = super::super::grain_only_fixture();
+        params.film_render.dir_couplers.active = false;
+        params.film_render.grain.active = false;
+        params.print_render.glare.active = true;
+        params.print_render.glare.percent = 12.0;
+        params.print_render.glare.blur = 4.0;
+        let recipe = BalancedRecipe::new(&params).unwrap();
+        let run = |schedule| {
+            let plan = recipe
+                .plan_for_input_with_override(
+                    geometry,
+                    DeviceFacts::from_context(&context),
+                    super::super::adaptive_budget(&context),
+                    23,
+                    FrameInputMemory::UnspecifiedSource,
+                    schedule,
+                )
+                .unwrap();
+            let adapter = VulkanAdapter::new(
+                context.clone(),
+                recipe.clone(),
+                RgbImage::filled(width, height, [0.0; 3]),
+                &plan,
+                23,
+            )
+            .unwrap();
+            let mut shell = ExecutionShell::bind(adapter, &plan).unwrap();
+            shell.prepare_stages().unwrap();
+            let adapter = shell.adapter_mut();
+            let kernel = adapter.kernels["print_glare_filter"].clone();
+            let filter = adapter.print_glare_filter.clone().unwrap();
+            let field = adapter.input.clone().unwrap();
+            let horizontal = adapter.canvas(0).unwrap();
+            let output = Arc::new(
+                context
+                    .buffer(
+                        geometry.pixels() as u64 * 4,
+                        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    )
+                    .unwrap(),
+            );
+            if plan.stripes().is_empty() {
+                field.write_raw(&impulse).unwrap();
+                let origin = adapter.tile_origin_views[0].clone();
+                VulkanAdapter::dispatch_filter_into(
+                    geometry,
+                    &kernel,
+                    &filter,
+                    &field,
+                    &horizontal,
+                    &output,
+                    &origin,
+                    adapter.batch_graph(2).unwrap(),
+                )
+                .unwrap();
+            } else {
+                for &stripe in plan.stripes() {
+                    adapter.begin_stripe(stripe).unwrap();
+                    field
+                        .write_raw(&impulse[stripe.input_y0 * width..stripe.input_y1 * width])
+                        .unwrap();
+                    adapter
+                        .sweep_forward(stripe, &kernel, &filter, &field, &horizontal, &output, 4)
+                        .unwrap();
+                }
+                adapter
+                    .sweep_reverse(&plan, &kernel, &filter, &output)
+                    .unwrap();
+                let work = adapter.sweep_work.clone().unwrap();
+                adapter
+                    .copy_sweep_rows((&work, 0), (&output, 0), height, 4)
+                    .unwrap();
+            }
+            adapter.flush_batch().unwrap();
+            let mut values = vec![0.0f32; impulse.len()];
+            output.read_f32(&mut values).unwrap();
+            values
+        };
+        let full = run(ScheduleOverride::ForceFullFrame);
+        assert!(full[0] > full[width / 2] && full[width * (height - 1) + width - 1] > 0.0);
+        for stripe_height in [1, 2, 6] {
+            let striped = run(ScheduleOverride::ForceStriped { stripe_height });
+            assert_eq!(
+                striped.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                full.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn striped_print_glare_matches_full_frame() {
         let Some(context) = GpuContext::new().map(Arc::new) else {
             return;
         };
@@ -10387,15 +11138,27 @@ mod tests {
         let mut iir_glare = fir_glare;
         iir_glare.print_render.glare.blur = 4.0;
         let image = RgbImage::filled(31, 49, [0.18, 0.18, 0.18]);
-        assert!(simulate_with_schedule_override(
-            context,
+        let full = simulate_with_schedule_override(
+            context.clone(),
             &image,
             &iir_glare,
             23,
-            crate::execution::ScheduleOverride::ForceStriped { stripe_height: 8 },
+            crate::execution::ScheduleOverride::ForceFullFrame,
             false,
         )
-        .is_err());
+        .unwrap();
+        for stripe_height in [1, 3, 16] {
+            let striped = simulate_with_schedule_override(
+                context.clone(),
+                &image,
+                &iir_glare,
+                23,
+                crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+                false,
+            )
+            .unwrap();
+            assert_eq!(striped.rgb8, full.rgb8);
+        }
     }
 
     #[test]

@@ -13,10 +13,12 @@ pub(super) const IIR_HORIZONTAL: u32 = 2;
 pub(super) const IIR_VERTICAL: u32 = 3;
 pub(super) const IIR_VERTICAL_ACCUMULATE: u32 = 6;
 pub(super) const FIR_HORIZONTAL_ACCUMULATE: u32 = 7;
+pub(super) const IIR_STRIPE_HORIZONTAL: u32 = 8;
+pub(super) const IIR_STRIPE_FORWARD: u32 = 9;
+pub(super) const IIR_STRIPE_REVERSE: u32 = 10;
+pub(super) const IIR_STRIPE_REVERSE_ACCUMULATE: u32 = 11;
 
-/// One deterministic filter plan. The recursive branch is never selected: every
-/// filter uses the same area-integrated kernel as the scalar Reference so the
-/// physical response cannot change at a pixel-domain threshold.
+/// Deterministic separable filter with legacy recursion for DIR and print glare.
 #[derive(Clone, Debug)]
 pub(super) struct FilterSpec {
     pub sigma: f32,
