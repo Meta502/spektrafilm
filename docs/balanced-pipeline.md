@@ -289,3 +289,120 @@ cover cancellation after one completed stripe, a real allocation guard
 failure, simulated device epoch loss before validated readback, a timeout
 after queue submission and before the fence wait, and an explicit retry on a
 fresh context using the original input, Recipe, and seed.
+
+### Phase 4.19 streaming I/O feasibility
+
+[App issue #117](https://github.com/Meta502/spektrafilm-app/issues/117) compares
+MobileBalanced revision 1 with a pointwise Portra 400 / Endura Recipe and the
+complete spatial Recipe above. The study uses 3072×2304 and two engine-only
+geometries. Codec behavior and the app's full-sensor policy stay unchanged.
+
+#### Measured on RTX 3060
+
+The Vulkan adapter ran driver 580.196.07, exposed a 4,294,967,295-byte storage
+binding limit, and selected a 1,024 MiB adaptive budget. The table compares
+planner certificates and observed engine reservations for full-frame
+controls with a 3 GiB test budget. The f64 certificate assumes an already
+cropped source. The direct f32 runs use prebuilt scene-linear RGB, seed 42,
+and the existing validated RGB8 output. Values are in MiB.
+
+| Recipe | Geometry | Certified f64 peak | Certified direct f32 peak | Observed f32 upload | Observed f32 execution |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pointwise | 3072×2304 | 263.11 | 182.11 | 162.00 | 128.66 |
+| Pointwise | 4096×3072 | 452.19 | 308.19 | 288.00 | 228.49 |
+| Pointwise | 6144×4608 | 992.42 | 668.42 | 648.00 | 513.73 |
+| Complete | 3072×2304 | 509.00 | 509.00 | 162.00 | 480.25 |
+| Complete | 4096×3072 | 797.83 | 797.83 | 288.00 | 769.08 |
+| Complete | 6144×4608 | 1,623.07 | 1,623.07 | 648.00 | 1,594.32 |
+
+Direct f32 eliminates the f64 conversion overlap. For pointwise full-frame
+that lowers the certified peak by 81, 144, and 324 MiB respectively. With the
+complete Recipe, the peak remains in execution. Full-frame releases the host
+f32 after upload. The complete Recipe's execution peak is mostly upload
+retained for execution (81 / 144 / 324 MiB), two RGB canvases and a persistent
+plane (243 / 432 / 972 MiB), and finite-support scratch (117.62 MiB at each
+size). The shared pointwise upload serves as its canvas and needs neither of
+those additional owners. Both Recipes charge 47.25 / 84.00 / 189.00 MiB for
+packed readback, status, alignment, and host RGB8. The remaining full-frame
+charges total roughly 20 MiB for the recipe, runtime, metadata, and small
+scratch. These are ledger reservations and allowances. Process RSS, driver
+internals, and undeclared codec allocations are outside the measurement.
+
+Under fixed 256 MiB, the current planner admits pointwise direct f32 at
+3072×2304 full-frame and at 4096×3072 in 95-row stripes (252.73 MiB).
+It rejects pointwise direct f32 at 6144×4608 and rejects all six f64 cases
+and all three complete Recipe cases. Under adaptive admission, it selects
+full-frame for both input types in every case except the complete Recipe at
+6144×4608, which it rejects. That complete Recipe run uses the explicit
+3 GiB control.
+
+#### Projected engine peaks
+
+The estimates hold the certified schedule and its other owners fixed and
+recompute the maximum across phases. The bounded JPEG case uses 16 rows of
+RGB8 plus 16 rows of linear RGB f32 (240 bytes per image column), writing to
+the existing full-frame upload or feeding pointwise stripes in order. This
+removes the separate full-frame host f32 vector. In complete spatial stripes,
+DIR and glare need prefix replays and halo access. The estimate retains
+replayable input and credits no JPEG saving there. Multiscan JPEGs, including
+progressive files, can still need full-image codec coefficient storage. The
+estimates also exclude compressed input, additional crop or orientation
+storage, and codec workspaces. [libjpeg-turbo scanline and memory documentation](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/doc/libjpeg.txt)
+
+Direct RGBX JPEG encoding borrows the validated mapped packed bytes with a
+four-byte pixel stride and removes only the separate 3-byte-per-pixel RGB8
+vector (20.25 / 36 / 81 MiB). The 4-byte-per-pixel readback, status, and
+alignment stay in the ledger. Savings require a borrowed buffer for the
+encoder's entire read lifetime, with RGB byte order verified and no full-frame
+copy across the call boundary. [libjpeg-turbo RGBX input support](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/README.md#colorspace-extensions)
+
+| Recipe and schedule | Geometry | Current direct f32 certificate (MiB) | Bounded JPEG rows (MiB) | Direct RGBX (MiB) | Both (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pointwise full-frame | 3072×2304 | 182.11 | 148.37 | 182.11 | 128.12 |
+| Pointwise full-frame | 4096×3072 | 308.19 | 248.20 | 308.19 | 212.20 |
+| Pointwise full-frame | 6144×4608 | 668.42 | 533.44 | 668.42 | 452.44 |
+| Pointwise 96-row stripes | 3072×2304 | 151.78 | 71.49 | 131.53 | 51.24 |
+| Pointwise 96-row stripes | 4096×3072 | 252.77 | 109.70 | 216.77 | 73.70 |
+| Pointwise 96-row stripes | 6144×4608 | 540.33 | 217.74 | 459.33 | 136.74 |
+| Complete full-frame | 3072×2304 | 509.00 | 509.00 | 488.75 | 488.75 |
+| Complete full-frame | 4096×3072 | 797.83 | 797.83 | 761.83 | 761.83 |
+| Complete full-frame | 6144×4608 | 1,623.07 | 1,623.07 | 1,542.07 | 1,542.07 |
+| Complete 96-row stripes | 3072×2304 | 474.56 | 474.56 | 454.31 | 454.31 |
+| Complete 96-row stripes | 4096×3072 | 724.81 | 724.81 | 688.81 | 688.81 |
+| Complete 96-row stripes | 6144×4608 | 1,436.72 | 1,436.72 | 1,355.72 | 1,355.72 |
+
+The JPEG projection assumes matching scene-linear input and whole-frame
+metering. If metering needs a preliminary pass, decode again or meter the
+filled upload and account for any extra ownership. Keep LibRaw DNG demosaic
+and its source preparation intact. Preserve double-exposure alignment and
+sum both exposures in linear RGB before film processing, with existing
+precision and order. JPEG row savings apply only where both sources can be
+paired with bounded buffering. The table credits no RAW or double-exposure
+codec-memory savings.
+
+Keep one logical final readback. Wait for completion, check device epoch,
+coverage, finite status, and the unwritten-pixel sentinel before borrowing the
+mapped bytes for JPEG. Keep staged-file validation and publish only after
+encoding succeeds and the staged file is closed. DNG output retains its
+existing path.
+
+**Verdict.** At 3072×2304, direct f32 already solves the fixed-budget pointwise
+case. At 4096×3072, bounded JPEG rows are the candidate for full-frame
+pointwise admission within 256 MiB (248.20 MiB projected, 212.20 MiB with
+RGBX). At 6144×4608, bounded rows could bring sequential pointwise stripes
+under that budget (217.74 MiB, or 136.74 MiB with RGBX). Those are
+engine-only candidates and need codec-inclusive profiling and parity
+validation. RGBX alone frees a copy but leaves pointwise full-frame peak at
+upload. For the complete Recipe neither I/O option changes admission at the
+tested geometries. At 6144×4608 the retained f32, ordered sweeps, and packed
+readback alone total 1,080.21 MiB even after dropping host RGB8. Increasing
+complete Recipe capacity requires reducing execution ownership.
+
+From `rust/`, reproduce the exact-byte certificates, owner maps, observed
+reservations, and projection arithmetic with a Vulkan adapter:
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/spektrafilm-phase4-B110rZ/target-117 \
+  cargo test -p spektrafilm-gpu --lib streaming_io_capacity_evidence \
+  -- --ignored --nocapture --test-threads=1
+```

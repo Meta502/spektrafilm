@@ -7704,6 +7704,140 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "RTX capacity evidence for Phase 4.19; run with --ignored --nocapture"]
+    fn streaming_io_capacity_evidence() {
+        use crate::execution::{FrameInputMemory, ResourceBudget, ScheduleOverride};
+
+        let context = Arc::new(GpuContext::new().expect("Vulkan compute adapter required"));
+        let device = DeviceFacts::from_context(&context);
+        let fixed = ResourceBudget::native_working_set(super::super::WORKING_SET_BUDGET);
+        let adaptive = super::super::adaptive_budget(&context);
+        let control = ResourceBudget::native_working_set(3 * 1024 * 1024 * 1024);
+        let seed = 42;
+        eprintln!(
+            "adapter {}, {device:?}, adaptive {adaptive:?}",
+            context.info().name
+        );
+
+        for (label, parameters) in [
+            ("pointwise", super::super::vertical_fixture()),
+            ("complete", heavy_striped_recipe()),
+        ] {
+            let recipe = BalancedRecipe::new(&parameters).unwrap();
+            for (width, height) in [(3072, 2304), (4096, 3072), (6144, 4608)] {
+                let geometry = FrameGeometry::new(width, height).unwrap();
+                let pixels = geometry.pixels() as u64;
+                let direct = FrameInputMemory::DirectF32 { bytes: 12 * pixels };
+                let decoded = FrameInputMemory::DecodedF64 {
+                    bytes: 24 * pixels,
+                    preparation_peak_bytes: 24 * pixels,
+                };
+                let case = format!("{label} {width}x{height}");
+                for (name, budget) in [("fixed", fixed), ("adaptive", adaptive)] {
+                    for input in [direct, decoded] {
+                        match recipe.plan_for_input(geometry, device, budget, seed, input) {
+                            Ok(plan) => eprintln!(
+                                "{case} {name} {input:?}: {:?}, {} bytes",
+                                plan.schedule(),
+                                plan.certificate().total_predicted_bytes
+                            ),
+                            Err(error) => eprintln!("{case} {name} {input:?}: {error}"),
+                        }
+                    }
+                }
+                for schedule in [
+                    ScheduleOverride::ForceFullFrame,
+                    ScheduleOverride::ForceStriped { stripe_height: 96 },
+                ] {
+                    let plan = recipe
+                        .plan_for_input_with_override(
+                            geometry, device, control, seed, direct, schedule,
+                        )
+                        .unwrap();
+                    let certificate = plan.certificate();
+                    let owners = &certificate.owner_bytes;
+                    let phases = &certificate.phases;
+                    eprintln!(
+                        "{case} {schedule:?}: owners {owners:?}, phases {phases:?}, peak {}",
+                        certificate.total_predicted_bytes
+                    );
+                    let decoded_control = recipe
+                        .plan_for_input_with_override(
+                            geometry, device, control, seed, decoded, schedule,
+                        )
+                        .unwrap();
+                    eprintln!(
+                        "{case} {schedule:?} f64: phases {:?}, peak {}",
+                        decoded_control.certificate().phases,
+                        decoded_control.certificate().total_predicted_bytes
+                    );
+
+                    // Counterfactual ledger arithmetic only. JPEG rows can directly
+                    // fill the upload or feed sequential pointwise stripes. The
+                    // complete striped recipe still needs replayable input.
+                    let full_frame = schedule == ScheduleOverride::ForceFullFrame;
+                    let mut row_upload = phases.upload_bytes;
+                    let mut row_execution = phases.execution_bytes;
+                    if full_frame || label == "pointwise" {
+                        let row_scratch = 16 * width as u64 * (3 + 12);
+                        row_upload = row_upload - owners["decoded_input"] + row_scratch;
+                        if !full_frame {
+                            row_execution = row_execution - owners["decoded_input"] + row_scratch;
+                        }
+                    }
+                    let peak = |upload, execution| {
+                        phases.source_preparation_bytes.max(upload).max(execution)
+                    };
+                    let rgb8 = pixels * 3;
+                    assert_eq!(owners["final_readback"], pixels * 4 + 256 + rgb8);
+                    eprintln!(
+                        "{case} {schedule:?} projected peaks: rows {}, RGBX {}, combined {}",
+                        peak(row_upload, row_execution),
+                        peak(phases.upload_bytes, phases.execution_bytes - rgb8),
+                        peak(row_upload, row_execution - rgb8)
+                    );
+                    if label == "complete" && !full_frame {
+                        let sweep = super::super::super::OrderedSweepStorage::for_stages(
+                            geometry,
+                            plan.stages().iter().map(|stage| &stage.contract),
+                        )
+                        .unwrap();
+                        eprintln!(
+                            "{case} ordered sweep bytes: {}",
+                            sweep.work + sweep.dir_result
+                        );
+                    }
+
+                    if full_frame {
+                        let output = execute_input(
+                            context.clone(),
+                            recipe.clone(),
+                            vec![0.184; geometry.pixels() * 3],
+                            &plan,
+                            seed,
+                        )
+                        .unwrap();
+                        let report = output.report;
+                        assert_eq!(output.model_revision, 1);
+                        assert_eq!(output.rgb8.len(), geometry.pixels() * 3);
+                        assert!(output.rgb8.iter().any(|&value| value != 0));
+                        assert_eq!(report.plan_id, certificate.plan_id);
+                        assert_eq!(report.conversion_payload_bytes, 0);
+                        assert!(report.upload_reserved_bytes <= phases.upload_bytes);
+                        assert!(report.execution_reserved_bytes <= phases.execution_bytes);
+                        eprintln!(
+                            "{case} observed full-frame: upload {}, execution {}, owners {:?}",
+                            report.upload_reserved_bytes,
+                            report.execution_reserved_bytes,
+                            report.resources.actual_bytes
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn complete_striped_recipe_3072_capacity_and_pixel_parity() {
         use crate::execution::{
             ExecutionScheduleKind, ExecutionShell, FrameInputMemory, ResourceBudget,
