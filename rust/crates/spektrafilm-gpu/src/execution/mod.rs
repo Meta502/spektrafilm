@@ -768,9 +768,8 @@ impl ExecutionPlanner {
                         cert,
                     ),
                     Err(full_error) => {
-                        let permits_budget_fallback =
-                            is_striped_pointwise_eligible(&request)
-                                || is_striped_finite_support_eligible(&request);
+                        let permits_budget_fallback = is_striped_pointwise_eligible(&request)
+                            || is_striped_finite_support_eligible(&request);
                         let permits_fallback = |error: &PlanError| {
                             matches!(
                                 error,
@@ -1079,8 +1078,10 @@ fn validate_named_contract(stage: &StageContract) -> Result<(), PlanError> {
         // separable blur internally. It is declared stochastic so the plan
         // records the draw identity; the blur is deliberately not a tile halo.
         "print_glare" => {
-            stage.dependency == DependencyKind::AbsoluteStochastic
-                && stage.input_domain == ImageDomain::LinearXyz
+            matches!(
+                stage.dependency,
+                DependencyKind::AbsoluteStochastic | DependencyKind::AxisRecurrence
+            ) && stage.input_domain == ImageDomain::LinearXyz
                 && stage.output_domain == ImageDomain::LinearXyz
                 && stage.preparation_lifetime == PreparationLifetime::RecipeLocal
                 && matches!(
@@ -1125,7 +1126,7 @@ fn validate_stages(stages: &[StageContract]) -> Result<(), PlanError> {
         }
         if stage.dependency == DependencyKind::GlobalTransform
             || (stage.dependency == DependencyKind::AxisRecurrence
-                && !matches!(stage.name, "dir_gaussian" | "dir_tail"))
+                && !matches!(stage.name, "dir_gaussian" | "dir_tail" | "print_glare"))
         {
             errors.push(PlanError::UnsupportedDependency);
             continue;
@@ -1136,6 +1137,7 @@ fn validate_stages(stages: &[StageContract]) -> Result<(), PlanError> {
         }
         let requires_halo = stage.dependency == DependencyKind::FiniteSupport;
         let allows_halo = requires_halo
+            || (stage.name == "dir_tail" && stage.dependency == DependencyKind::AxisRecurrence)
             || (stage.name == "grain" && stage.persistent_plane == PersistentPlane::Scalar);
         if (requires_halo && stage.finite_support_halo.is_none())
             || (!allows_halo && stage.finite_support_halo.is_some())
@@ -1149,6 +1151,7 @@ fn validate_stages(stages: &[StageContract]) -> Result<(), PlanError> {
         }
         if stage.stochastic_identity.is_some()
             && stage.dependency != DependencyKind::AbsoluteStochastic
+            && !(stage.name == "print_glare" && stage.dependency == DependencyKind::AxisRecurrence)
         {
             errors.push(PlanError::InvalidStochasticIdentity);
         }
@@ -1241,6 +1244,43 @@ fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<(u64, u64)
     Ok((retained, halo_maximum))
 }
 
+/// One in-place forward/reverse work plane with three carried samples per
+/// column, plus the accumulated RGB correction when a DIR component recurs.
+#[derive(Clone, Copy, Debug, Default)]
+struct OrderedSweepStorage {
+    work: u64,
+    dir_result: u64,
+}
+
+impl OrderedSweepStorage {
+    fn for_stages<'a>(
+        geometry: FrameGeometry,
+        stages: impl Iterator<Item = &'a StageContract>,
+    ) -> Result<Self, PlanError> {
+        let mut storage = Self::default();
+        for stage in stages.filter(|stage| stage.dependency == DependencyKind::AxisRecurrence) {
+            let plane = match stage.name {
+                "dir_gaussian" | "dir_tail" => {
+                    storage.dir_result = PersistentPlane::Rgb.buffer_bytes(geometry)?;
+                    PersistentPlane::Rgb
+                }
+                "print_glare" => PersistentPlane::Scalar,
+                _ => return Err(PlanError::UnsupportedDependency),
+            };
+            let state = plane.buffer_bytes(FrameGeometry::new(geometry.width(), 3)?)?;
+            let bytes = plane
+                .buffer_bytes(geometry)?
+                .checked_add(state)
+                .ok_or(PlanError::AddressOverflow)?;
+            if bytes / 4 > u64::from(u32::MAX) {
+                return Err(PlanError::AddressOverflow);
+            }
+            storage.work = storage.work.max(bytes);
+        }
+        Ok(storage)
+    }
+}
+
 fn reduction_scratch_bytes(stages: &[StageContract]) -> Result<u64, PlanError> {
     let mut total = 0u64;
     if stages.iter().any(|stage| stage.name == "boost") {
@@ -1314,18 +1354,51 @@ fn is_diffusion_stage(name: &str) -> bool {
     matches!(name, "camera_diffusion" | "enlarger_diffusion")
 }
 
+fn has_ordered_sweep_lowering(stages: &[StageContract], epoch: usize) -> bool {
+    let stage = &stages[epoch];
+    if stage.numerical_contract != NumericalContract::StrictF32
+        || stages.last().map(|stage| stage.name) != Some("output")
+    {
+        return false;
+    }
+    let follows = |names: &[&str]| {
+        stages.windows(names.len()).any(|window| {
+            window
+                .iter()
+                .map(|stage| stage.name)
+                .eq(names.iter().copied())
+        })
+    };
+    let dir_prefix = ["develop", "dir_correction", "dir_gaussian"];
+    match stage.name {
+        "dir_gaussian" | "dir_tail" => {
+            follows(&[
+                dir_prefix[0],
+                dir_prefix[1],
+                dir_prefix[2],
+                "dir_tail",
+                "develop_final",
+            ]) || (stage.name == "dir_gaussian"
+                && follows(&[dir_prefix[0], dir_prefix[1], dir_prefix[2], "develop_final"]))
+        }
+        "print_glare" => follows(&["scan", "print_glare", "transform"]),
+        _ => false,
+    }
+}
+
 fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
     request.profile == PipelineProfile::MobileBalanced
         && !request.shared_input_canvas
         && !request.sensor_denoise_global_estimate
-        && request.stages.iter().all(|stage| {
+        && request.stages.iter().enumerate().all(|(epoch, stage)| {
             let grain_plane_user =
                 stage.name == "grain" && stage.persistent_plane == PersistentPlane::Scalar;
             let dir_plane_user =
                 matches!(stage.name, "dir_gaussian" | "dir_tail" | "develop_final")
                     && stage.persistent_plane == PersistentPlane::Rgb;
             (stage.persistent_plane == PersistentPlane::None || grain_plane_user || dir_plane_user)
-                && stage.dependency != DependencyKind::AxisRecurrence
+                && (stage.dependency != DependencyKind::AxisRecurrence
+                    || has_ordered_sweep_lowering(&request.stages, epoch))
                 && stage.reduction_contract.is_none()
                 && (matches!(
                     stage.name,
@@ -1353,7 +1426,8 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
                         | "scanner_unsharp"
                         | "output"
                 ) || (stage.name == "print_glare"
-                    && request.print_glare_finite_support_halo.is_some()))
+                    && (request.print_glare_finite_support_halo.is_some()
+                        || stage.dependency == DependencyKind::AxisRecurrence)))
         })
 }
 
@@ -1543,8 +1617,19 @@ fn resource_certificate(
         .checked_add(rgb8_bytes)
         .ok_or(PlanError::AddressOverflow)?;
     let (retained_scratch, halo_single) = finite_support_workspace_bytes(&request.stages)?;
+    let sweep = if matches!(schedule, ExecutionScheduleKind::StripedFiniteSupport { .. }) {
+        OrderedSweepStorage::for_stages(request.geometry, request.stages.iter())?
+    } else {
+        OrderedSweepStorage::default()
+    };
+    let sweep_work = checked_align(sweep.work, 256)?;
+    let dir_result = checked_align(sweep.dir_result, 256)?;
+    let sweep_bytes = sweep_work
+        .checked_add(dir_result)
+        .ok_or(PlanError::AddressOverflow)?;
     let halo_bytes = retained_scratch
         .checked_add(halo_single)
+        .and_then(|bytes| bytes.checked_add(sweep_bytes))
         .ok_or(PlanError::AddressOverflow)?;
     let reduction_bytes = reduction_scratch_bytes(&request.stages)?;
     let mut violations = Vec::new();
@@ -1576,10 +1661,12 @@ fn resource_certificate(
         .map(|geometry| PersistentPlane::Rgb.certified_bytes(geometry))
         .transpose()?
         .unwrap_or(0);
-    for largest_single_allocation in range_candidates
-        .into_iter()
-        .chain([diffusion_slab_bound, canonical_range])
-    {
+    for largest_single_allocation in range_candidates.into_iter().chain([
+        diffusion_slab_bound,
+        canonical_range,
+        sweep_work,
+        dir_result,
+    ]) {
         if largest_single_allocation > request.device.max_storage_buffer_range {
             append_plan_error(
                 &mut violations,
@@ -1667,6 +1754,12 @@ fn resource_certificate(
                     1,
                 ][axis] as u64,
             };
+            if let ExecutionScheduleKind::StripedFiniteSupport { stripe_height, .. } = schedule {
+                if stage.dependency == DependencyKind::AxisRecurrence && axis == 0 {
+                    groups =
+                        groups.max(request.geometry.width().max(stripe_height).div_ceil(64) as u64);
+                }
+            }
             // Striped diffusion still filters and hierarchically minifies
             // complete coarse levels. Revision 1 decimates by at least four.
             if matches!(schedule, ExecutionScheduleKind::StripedFiniteSupport { .. })

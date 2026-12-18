@@ -41,6 +41,11 @@ const OP_UNSHARP: u32 = 4u;
 const OP_IIR_VERTICAL_ACCUMULATE: u32 = 6u;
 const OP_FIR_HORIZONTAL_ACCUMULATE: u32 = 7u;
 
+const OP_IIR_STRIPE_HORIZONTAL: u32 = 8u;
+const OP_IIR_STRIPE_FORWARD: u32 = 9u;
+const OP_IIR_STRIPE_REVERSE: u32 = 10u;
+const OP_IIR_STRIPE_REVERSE_ACCUMULATE: u32 = 11u;
+
 const MAX_CACHED_TAPS: u32 = 128u;
 var<workgroup> wg_taps: array<f32, 128>;
 
@@ -263,10 +268,14 @@ fn main(
         return;
     }
 
-    if (params.operation == OP_IIR_HORIZONTAL) {
+    if (params.operation == OP_IIR_HORIZONTAL || params.operation == OP_IIR_STRIPE_HORIZONTAL) {
         // Pack 64 rows per 8x8 workgroup so zero workgroups are wasted.
-        let row = (workgroup.y * group_count.x + workgroup.x) * 64u + tid;
-        if (row >= params.height) { return; }
+        var row = (workgroup.y * group_count.x + workgroup.x) * 64u + tid;
+        if (params.operation == OP_IIR_STRIPE_HORIZONTAL) {
+            row += tile_origin[1];
+            if (row >= tile_origin[5]) { return; }
+            row -= tile_origin[3];
+        } else if (row >= params.height) { return; }
         let coefficients = recurrence();
         let b = coefficients.x;
         let b1 = coefficients.y;
@@ -329,8 +338,13 @@ fn main(
     }
 
     if (params.operation == OP_IIR_VERTICAL
-        || params.operation == OP_IIR_VERTICAL_ACCUMULATE) {
-        let accumulate = params.operation == OP_IIR_VERTICAL_ACCUMULATE;
+        || params.operation == OP_IIR_VERTICAL_ACCUMULATE
+        || params.operation >= OP_IIR_STRIPE_FORWARD) {
+        let streamed = params.operation >= OP_IIR_STRIPE_FORWARD;
+        let forward = params.operation == OP_IIR_STRIPE_FORWARD;
+        let accumulate = params.operation == OP_IIR_VERTICAL_ACCUMULATE
+            || params.operation == OP_IIR_STRIPE_REVERSE_ACCUMULATE;
+        let in_place = accumulate || streamed;
         let column = (workgroup.y * group_count.x + workgroup.x) * 64u + tid;
         if (column >= params.width) { return; }
         let coefficients = recurrence();
@@ -338,14 +352,75 @@ fn main(
         let b1 = coefficients.y;
         let b2 = coefficients.z;
         let b3 = coefficients.w;
+        let y0 = select(0u, tile_origin[1], streamed);
+        let y1 = select(params.height, tile_origin[5], streamed);
+        // The final three rows of the sweep buffer store the carried samples.
+        // At the real image edges both passes replicate the original endpoint.
+        let state = params.height * params.width + column;
+        let stride = params.width;
+        let last = (y1 - 1u) * stride + column;
         if (params.scalar != 0u) {
-            var w1 = scratch[column];
-            var w2 = w1;
-            var w3 = w1;
-            for (var y = 0u; y < params.height; y += 1u) {
-                let pixel = y * params.width + column;
-                let w = b * scratch[pixel] + b1 * w1 + b2 * w2 + b3 * w3;
+            var w1: f32;
+            var w2: f32;
+            var w3: f32;
+            if (!streamed || forward) {
+                if (y0 == 0u) {
+                    w1 = scratch[column];
+                    w2 = w1;
+                    w3 = w1;
+                } else {
+                    w1 = scratch[state];
+                    w2 = scratch[state + stride];
+                    w3 = scratch[state + 2u * stride];
+                }
+                for (var y = y0; y < y1; y += 1u) {
+                    let pixel = y * stride + column;
+                    let w = b * scratch[pixel] + b1 * w1 + b2 * w2 + b3 * w3;
+                    if (in_place) {
+                        scratch[pixel] = w;
+                    } else {
+                        destination[pixel] = w;
+                    }
+                    w3 = w2;
+                    w2 = w1;
+                    w1 = w;
+                }
+                if (streamed) {
+                    scratch[state] = w1;
+                    scratch[state + stride] = w2;
+                    scratch[state + 2u * stride] = w3;
+                    return;
+                }
+            }
+            if (y1 == params.height) {
+                // This endpoint now holds the last output of the forward pass.
+                if (in_place) {
+                    w1 = scratch[last];
+                } else {
+                    w1 = destination[last];
+                }
+                w2 = w1;
+                w3 = w1;
+            } else {
+                w1 = scratch[state];
+                w2 = scratch[state + stride];
+                w3 = scratch[state + 2u * stride];
+            }
+            var y = y1;
+            while (y > y0) {
+                y -= 1u;
+                let pixel = y * stride + column;
+                var src_val: f32;
+                if (in_place) {
+                    src_val = scratch[pixel];
+                } else {
+                    src_val = destination[pixel];
+                }
+                let w = b * src_val + b1 * w1 + b2 * w2 + b3 * w3;
                 if (accumulate) {
+                    let initial = select(destination[pixel], 0.0, params.pad0 == 1u);
+                    destination[pixel] = initial + params.amount * w;
+                } else if (streamed) {
                     scratch[pixel] = w;
                 } else {
                     destination[pixel] = w;
@@ -354,36 +429,72 @@ fn main(
                 w2 = w1;
                 w1 = w;
             }
-            let last = (params.height - 1u) * params.width + column;
-            let tail = select(destination[last], scratch[last], accumulate);
-            w1 = tail;
-            w2 = tail;
-            w3 = tail;
-            var y = params.height;
-            while (y > 0u) {
-                y -= 1u;
-                let pixel = y * params.width + column;
-                let src_val = select(destination[pixel], scratch[pixel], accumulate);
-                let w = b * src_val + b1 * w1 + b2 * w2 + b3 * w3;
-                if (accumulate) {
-                    let initial = select(destination[pixel], 0.0, params.pad0 == 1u);
-                    destination[pixel] = initial + params.amount * w;
+            if (streamed) {
+                scratch[state] = w1;
+                scratch[state + stride] = w2;
+                scratch[state + 2u * stride] = w3;
+            }
+            return;
+        }
+        var w1: vec3<f32>;
+        var w2: vec3<f32>;
+        var w3: vec3<f32>;
+        if (!streamed || forward) {
+            if (y0 == 0u) {
+                w1 = load_scratch(column);
+                w2 = w1;
+                w3 = w1;
+            } else {
+                w1 = load_scratch(state);
+                w2 = load_scratch(state + stride);
+                w3 = load_scratch(state + 2u * stride);
+            }
+            for (var y = y0; y < y1; y += 1u) {
+                let pixel = y * stride + column;
+                let w = b * load_scratch(pixel) + b1 * w1 + b2 * w2 + b3 * w3;
+                if (in_place) {
+                    store_scratch(pixel, w);
                 } else {
-                    destination[pixel] = w;
+                    store_destination(pixel, w);
                 }
                 w3 = w2;
                 w2 = w1;
                 w1 = w;
             }
-            return;
+            if (streamed) {
+                store_scratch(state, w1);
+                store_scratch(state + stride, w2);
+                store_scratch(state + 2u * stride, w3);
+                return;
+            }
         }
-        var w1 = load_scratch(column);
-        var w2 = w1;
-        var w3 = w1;
-        for (var y = 0u; y < params.height; y += 1u) {
-            let pixel = y * params.width + column;
-            let w = b * load_scratch(pixel) + b1 * w1 + b2 * w2 + b3 * w3;
+        if (y1 == params.height) {
+            if (in_place) {
+                w1 = load_scratch(last);
+            } else {
+                w1 = load_destination(last);
+            }
+            w2 = w1;
+            w3 = w1;
+        } else {
+            w1 = load_scratch(state);
+            w2 = load_scratch(state + stride);
+            w3 = load_scratch(state + 2u * stride);
+        }
+        var y = y1;
+        while (y > y0) {
+            y -= 1u;
+            let pixel = y * stride + column;
+            var w: vec3<f32>;
+            if (in_place) {
+                w = b * load_scratch(pixel) + b1 * w1 + b2 * w2 + b3 * w3;
+            } else {
+                w = b * load_destination(pixel) + b1 * w1 + b2 * w2 + b3 * w3;
+            }
             if (accumulate) {
+                let initial = select(load_destination(pixel), vec3<f32>(0.0), params.pad0 == 1u);
+                store_destination(pixel, initial + params.amount * w);
+            } else if (streamed) {
                 store_scratch(pixel, w);
             } else {
                 store_destination(pixel, w);
@@ -392,29 +503,10 @@ fn main(
             w2 = w1;
             w1 = w;
         }
-        let last = (params.height - 1u) * params.width + column;
-        let tail = select(load_destination(last), load_scratch(last), accumulate);
-        w1 = tail;
-        w2 = tail;
-        w3 = tail;
-        var y = params.height;
-        while (y > 0u) {
-            y -= 1u;
-            let pixel = y * params.width + column;
-            let w = select(
-                b * load_destination(pixel) + b1 * w1 + b2 * w2 + b3 * w3,
-                b * load_scratch(pixel) + b1 * w1 + b2 * w2 + b3 * w3,
-                accumulate,
-            );
-            if (accumulate) {
-                let initial = select(load_destination(pixel), vec3<f32>(0.0), params.pad0 == 1u);
-                store_destination(pixel, initial + params.amount * w);
-            } else {
-                store_destination(pixel, w);
-            }
-            w3 = w2;
-            w2 = w1;
-            w1 = w;
+        if (streamed) {
+            store_scratch(state, w1);
+            store_scratch(state + stride, w2);
+            store_scratch(state + 2u * stride, w3);
         }
         return;
     }

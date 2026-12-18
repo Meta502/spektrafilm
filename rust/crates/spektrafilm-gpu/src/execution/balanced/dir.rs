@@ -17,14 +17,18 @@ use crate::execution::{
     DependencyKind, ImageDomain, PersistentPlane, PreparationLifetime, StageContract,
 };
 
-pub(super) fn filter_stage(name: &'static str, fir_radius: Option<u32>) -> StageContract {
-    let mut stage = match fir_radius {
-        Some(radius) => StageContract::finite_support(name, radius),
-        None => {
-            let mut stage = StageContract::pointwise(name);
-            stage.dependency = DependencyKind::AxisRecurrence;
-            stage
-        }
+pub(super) fn filter_stage(
+    name: &'static str,
+    recursive: bool,
+    fir_radius: Option<u32>,
+) -> StageContract {
+    let mut stage = if recursive {
+        let mut stage = StageContract::pointwise(name);
+        stage.dependency = DependencyKind::AxisRecurrence;
+        stage.finite_support_halo = fir_radius;
+        stage
+    } else {
+        StageContract::finite_support(name, fir_radius.expect("FIR radius"))
     };
     stage.input_domain = ImageDomain::FilmDensity;
     stage.output_domain = ImageDomain::FilmDensity;
@@ -79,15 +83,11 @@ impl DirPlan {
         Ok(fits)
     }
 
-    pub(super) fn tail_fir_radius(&self) -> Result<Option<u32>> {
-        let mut radius = 0;
-        for (spec, _) in self.tail_fits()? {
-            if spec.iir {
-                return Ok(None);
-            }
-            radius = radius.max(spec.radius);
-        }
-        Ok(Some(radius))
+    pub(super) fn tail_support(&self) -> Result<(bool, u32)> {
+        let fits = self.tail_fits()?;
+        let recursive = fits.iter().any(|(spec, _)| spec.iir);
+        let radius = fits.iter().map(|(spec, _)| spec.radius).max().unwrap_or(0);
+        Ok((recursive, radius))
     }
 
     pub(super) fn has_diffusion(&self) -> bool {
