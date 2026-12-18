@@ -252,6 +252,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             "SENSOR_DENOISE_ESTIMATE",
             &[
+                "src/execution/balanced/tile.wgsl",
                 "src/reference/transfer.wgsl",
                 "src/execution/balanced/sensor_denoise_common.wgsl",
                 "src/execution/balanced/sensor_denoise_estimate.wgsl",

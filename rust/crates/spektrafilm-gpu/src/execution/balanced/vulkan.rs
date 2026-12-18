@@ -51,6 +51,8 @@ const DIFFUSION_SHADER: &str = concat!(
 );
 #[cfg(test)]
 const SENSOR_DENOISE_ESTIMATE_SHADER: &str = concat!(
+    include_str!("tile.wgsl"),
+    "\n",
     include_str!("../../reference/transfer.wgsl"),
     "\n",
     include_str!("sensor_denoise_common.wgsl"),
@@ -844,6 +846,8 @@ struct VulkanAdapter {
     halation_passes: Vec<Arc<GpuBuffer>>,
     boost_reduce_pass1_params: Option<Arc<GpuBuffer>>,
     boost_reduce_pass2_params: Option<Arc<GpuBuffer>>,
+    boost_reduce_init_params: Option<Arc<GpuBuffer>>,
+    boost_reduce_accum_params: Option<Arc<GpuBuffer>>,
     boost_reduce_groups: usize,
     boost_apply_params: Option<Arc<GpuBuffer>>,
     boost_state: Option<Arc<GpuBuffer>>,
@@ -1024,6 +1028,8 @@ impl VulkanAdapter {
             halation_passes: Vec::new(),
             boost_reduce_pass1_params: None,
             boost_reduce_pass2_params: None,
+            boost_reduce_init_params: None,
+            boost_reduce_accum_params: None,
             boost_reduce_groups: 1,
             boost_apply_params: None,
             boost_state: None,
@@ -1923,16 +1929,18 @@ impl VulkanAdapter {
             })?;
             actual += bytes;
             self.boost_apply_params = Some(apply);
-            let state = self
-                .context
-                .device_buffer(
-                    ((8 + BOOST_REDUCE_MAX_GROUPS) * 4) as u64,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                )
-                .map_err(shell_error)?;
-            let (state, bytes) = self.own(state)?;
+            let (init, bytes) = self.uniform(&BoostParams {
+                operation: 3,
+                ..common
+            })?;
             actual += bytes;
-            self.boost_state = Some(state);
+            self.boost_reduce_init_params = Some(init);
+            let (accum, bytes) = self.uniform(&BoostParams {
+                operation: 4,
+                ..common
+            })?;
+            actual += bytes;
+            self.boost_reduce_accum_params = Some(accum);
         }
         if let Some(fit) = self.halation_fit.clone() {
             let mut taps = Vec::new();
@@ -2334,6 +2342,27 @@ impl VulkanAdapter {
                 }
             }
         }
+        actual += self.reserve_diffusion(false)?;
+        actual += self.reserve_diffusion(true)?;
+        Ok(actual)
+    }
+
+    fn reserve_reduction_scratch(&mut self) -> std::result::Result<u64, ShellError> {
+        let mut total = 0u64;
+        if self.recipe.parameters.film_render.halation.boost_ev != 0.0 {
+            let state = self
+                .context
+                .device_buffer(
+                    ((8 + BOOST_REDUCE_MAX_GROUPS) * 4) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+                )
+                .map_err(shell_error)?;
+            let (state, actual) = self.own(state)?;
+            total = total.checked_add(actual).ok_or_else(|| {
+                ShellError::Adapter("boost state allocation overflow".to_string())
+            })?;
+            self.boost_state = Some(state);
+        }
         if self.recipe.parameters.camera.sensor_denoise
             || self.recipe.parameters.camera.sensor_chroma_denoise > 0.0
         {
@@ -2341,16 +2370,16 @@ impl VulkanAdapter {
                 .context
                 .device_buffer(
                     (SENSOR_DENOISE_STATE_FLOATS * std::mem::size_of::<f32>()) as u64,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 )
                 .map_err(shell_error)?;
-            let (state, bytes) = self.own(state)?;
-            actual += bytes;
+            let (state, actual) = self.own(state)?;
+            total = total.checked_add(actual).ok_or_else(|| {
+                ShellError::Adapter("sensor denoise state allocation overflow".to_string())
+            })?;
             self.sensor_denoise_state = Some(state);
         }
-        actual += self.reserve_diffusion(false)?;
-        actual += self.reserve_diffusion(true)?;
-        Ok(actual)
+        Ok(total)
     }
 
     fn reserve_plane(
@@ -3363,6 +3392,93 @@ impl VulkanAdapter {
             ))
         }
     }
+
+    fn run_striped_global_stats(&mut self) -> std::result::Result<(), ShellError> {
+        if self.boost_state.is_none() {
+            return Ok(());
+        }
+        let boost_init = required(
+            self.boost_reduce_init_params.clone(),
+            "boost reduce init params",
+        )?;
+        let boost_accum = required(
+            self.boost_reduce_accum_params.clone(),
+            "boost reduce accum params",
+        )?;
+        let boost_pass2 = required(
+            self.boost_reduce_pass2_params.clone(),
+            "boost pass-2 reduce params",
+        )?;
+        let boost_state = required(self.boost_state.clone(), "boost state")?;
+        let boost_kernel = self.kernels["boost"].clone();
+        let reduce_groups = self.boost_reduce_groups;
+        let expose_params = required(self.base_frame.clone(), "base params")?;
+        let expose_table = required(self.table.clone(), "profile table")?;
+        let expose_kernel = self.kernels["expose"].clone();
+        let input = required(self.input.clone(), "frame input")?;
+        let init_origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        {
+            let graph = self.batch_graph(1)?;
+            graph
+                .dispatch(
+                    &boost_kernel,
+                    &[&boost_init, &input, &input, &boost_state, &init_origin],
+                    1,
+                    1,
+                )
+                .map_err(shell_error)?;
+        }
+        let stripes = self.stripes.clone();
+        for stripe in stripes {
+            self.begin_stripe(stripe)?;
+            let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                self.active_dispatch_window()?;
+            let expose_stage = PlannedStage {
+                epoch: 0,
+                contract: StageContract::spectral("expose"),
+                tiles: tiles.clone(),
+            };
+            let stripe_origin = required(full_origin.clone(), "stripe full origin")?;
+            let context = self.context.clone();
+            let graph = self.batch_graph(2)?;
+            dispatch_window_tiles(
+                graph,
+                &context,
+                &expose_kernel,
+                &[&expose_params, &input, &expose_table, &input],
+                dispatch_width,
+                dispatch_height,
+                &expose_stage,
+                &tiles,
+                &origins,
+                full_origin.as_ref(),
+                striped,
+            )?;
+            graph
+                .dispatch(
+                    &boost_kernel,
+                    &[&boost_accum, &input, &input, &boost_state, &stripe_origin],
+                    reduce_groups * 8,
+                    1,
+                )
+                .map_err(shell_error)?;
+            self.flush_batch()?;
+        }
+        {
+            let graph = self.batch_graph(1)?;
+            graph
+                .dispatch(
+                    &boost_kernel,
+                    &[&boost_pass2, &input, &input, &boost_state, &init_origin],
+                    1,
+                    1,
+                )
+                .map_err(shell_error)?;
+        }
+        self.flush_batch()?;
+        self.current_stripe = None;
+        Ok(())
+    }
 }
 
 impl ExecutionAdapter for VulkanAdapter {
@@ -3392,6 +3508,7 @@ impl ExecutionAdapter for VulkanAdapter {
             "host_staging" => self.reserve_input()?,
             "final_readback" => self.reserve_readback()?,
             "finite_support_scratch" => self.reserve_spatial_scratch()?,
+            "reduction_scratch" => self.reserve_reduction_scratch()?,
             "runtime_native_reserve" => 0,
             "schedule_metadata" => self.reserve_schedule_metadata()?,
             other => {
@@ -3565,7 +3682,7 @@ impl ExecutionAdapter for VulkanAdapter {
                 self.kernels.insert(
                     "boost",
                     self.context
-                        .balanced_kernel("balanced-boost", balanced_spirv::BOOST_SPV, 4, [8, 8])
+                        .balanced_kernel("balanced-boost", balanced_spirv::BOOST_SPV, 5, [8, 8])
                         .map_err(shell_error)?,
                 );
                 Ok(())
@@ -3746,6 +3863,7 @@ impl ExecutionAdapter for VulkanAdapter {
     }
 
     fn begin_striped_execution(&mut self) -> std::result::Result<(), ShellError> {
+        self.run_striped_global_stats()?;
         let dest = required(self.readback_rgb.clone(), "packed RGB output")?;
         let status = required(self.readback_status.clone(), "output status")?;
         status.write_raw(&[0u32; 4]).map_err(shell_error)?;
@@ -3815,19 +3933,25 @@ impl ExecutionAdapter for VulkanAdapter {
                 let geometry = self.geometry;
                 let tiles = self.tiles.clone();
                 let origins = self.tile_origin_views.clone();
-                let graph = self.batch_graph(1 + usize::from(estimate.is_some()))?;
-                if let Some(estimate) = estimate {
-                    let kernel = estimate_kernel.ok_or_else(|| {
-                        ShellError::Adapter("missing sensor_denoise_estimate kernel".to_string())
-                    })?;
-                    graph
-                        .dispatch(
-                            &kernel,
-                            &[&estimate, &input, &destination, &state, &origin],
-                            1,
-                            1,
-                        )
-                        .map_err(shell_error)?;
+                let is_full_frame = self.current_stripe.is_none();
+                let graph =
+                    self.batch_graph(1 + usize::from(is_full_frame && estimate.is_some()))?;
+                if is_full_frame {
+                    if let Some(estimate) = estimate {
+                        let kernel = estimate_kernel.ok_or_else(|| {
+                            ShellError::Adapter(
+                                "missing sensor_denoise_estimate kernel".to_string(),
+                            )
+                        })?;
+                        graph
+                            .dispatch(
+                                &kernel,
+                                &[&estimate, &input, &destination, &state, &origin],
+                                1,
+                                1,
+                            )
+                            .map_err(shell_error)?;
+                    }
                 }
                 dispatch_planned_tiles(
                     graph,
@@ -3889,42 +4013,70 @@ impl ExecutionAdapter for VulkanAdapter {
                 )
             }
             "boost" => {
-                let pass1 = required(
-                    self.boost_reduce_pass1_params.clone(),
-                    "boost pass-1 reduce params",
-                )?;
-                let pass2 = required(
-                    self.boost_reduce_pass2_params.clone(),
-                    "boost pass-2 reduce params",
-                )?;
                 let apply = required(self.boost_apply_params.clone(), "boost apply params")?;
                 let state = required(self.boost_state.clone(), "boost state")?;
                 let input = self.input_canvas(stage.epoch)?;
                 let kernel = self.kernels["boost"].clone();
-                let reduce_groups = self.boost_reduce_groups;
-                let width = self.geometry.width();
-                let height = self.geometry.height();
-                let graph = self.batch_graph(3)?;
-                graph
-                    .dispatch(
-                        &kernel,
-                        &[&pass1, &input, &destination, &state],
-                        reduce_groups * 8,
-                        1,
-                    )
-                    .map_err(shell_error)?;
-                graph
-                    .dispatch(&kernel, &[&pass2, &input, &destination, &state], 1, 1)
-                    .map_err(shell_error)?;
-                graph
-                    .dispatch(
+                let context = self.context.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window()?;
+                if striped {
+                    let graph = self.batch_graph(1)?;
+                    dispatch_window_tiles(
+                        graph,
+                        &context,
                         &kernel,
                         &[&apply, &input, &destination, &state],
-                        width,
-                        height,
+                        dispatch_width,
+                        dispatch_height,
+                        stage,
+                        &tiles,
+                        &origins,
+                        full_origin.as_ref(),
+                        striped,
                     )
-                    .map_err(shell_error)?;
-                Ok(())
+                } else {
+                    let pass1 = required(
+                        self.boost_reduce_pass1_params.clone(),
+                        "boost pass-1 reduce params",
+                    )?;
+                    let pass2 = required(
+                        self.boost_reduce_pass2_params.clone(),
+                        "boost pass-2 reduce params",
+                    )?;
+                    let reduce_groups = self.boost_reduce_groups;
+                    let origin = required(full_origin.clone(), "full-frame origin")?;
+                    let graph = self.batch_graph(3)?;
+                    graph
+                        .dispatch(
+                            &kernel,
+                            &[&pass1, &input, &destination, &state, &origin],
+                            reduce_groups * 8,
+                            1,
+                        )
+                        .map_err(shell_error)?;
+                    graph
+                        .dispatch(
+                            &kernel,
+                            &[&pass2, &input, &destination, &state, &origin],
+                            1,
+                            1,
+                        )
+                        .map_err(shell_error)?;
+                    dispatch_window_tiles(
+                        graph,
+                        &context,
+                        &kernel,
+                        &[&apply, &input, &destination, &state],
+                        dispatch_width,
+                        dispatch_height,
+                        stage,
+                        &tiles,
+                        &origins,
+                        full_origin.as_ref(),
+                        striped,
+                    )
+                }
             }
             "develop" => {
                 let params = required(self.base_develop.clone(), "develop params")?;
@@ -3932,19 +4084,21 @@ impl ExecutionAdapter for VulkanAdapter {
                 let table = required(self.table.clone(), "profile table")?;
                 let kernel = self.kernels["develop"].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window()?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
                     &[&params, &input, &table, &destination],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "dir_correction" => {
@@ -4433,6 +4587,8 @@ impl ExecutionAdapter for VulkanAdapter {
         self.halation_passes = Vec::new();
         self.boost_reduce_pass1_params = None;
         self.boost_reduce_pass2_params = None;
+        self.boost_reduce_init_params = None;
+        self.boost_reduce_accum_params = None;
         self.boost_apply_params = None;
         self.boost_state = None;
         self.camera_diffusion = None;
@@ -8887,5 +9043,473 @@ mod tests {
         shell.adapter_mut().begin_stripe(stripe0).unwrap();
         drop(shell);
         assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
+    }
+
+    #[test]
+    fn striped_highlight_boost_matches_full_frame_and_preserves_global_max_across_stripes() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut params = super::super::vertical_fixture();
+        params.film_render.grain.active = false;
+        params.film_render.halation.active = false;
+        params.film_render.halation.boost_ev = 2.0;
+        params.film_render.halation.boost_range = 0.6;
+        params.film_render.halation.protect_ev = 1.0;
+
+        let geometries = [(19usize, 13usize), (33, 25)];
+        let stripe_heights = [1usize, 4, 7];
+
+        for &(w, h) in &geometries {
+            // Move an isolated bright highlight across stripe boundaries:
+            // top stripe (y=0), middle stripe (y=h/2), bottom stripe (y=h-1).
+            for &(hot_x, hot_y) in &[(3usize, 0usize), (w / 2, h / 2), (w - 2, h - 1)] {
+                let mut image = RgbImage::from_fn(w, h, |x, y| {
+                    [
+                        0.05 + 0.15 * ((x * 7 + y * 3) % 17) as f64 / 17.0,
+                        0.06 + 0.15 * ((x * 5 + y * 11) % 19) as f64 / 19.0,
+                        0.04 + 0.15 * ((x * 3 + y * 13) % 23) as f64 / 23.0,
+                    ]
+                });
+                image.data[(hot_y * w + hot_x) * 3..(hot_y * w + hot_x) * 3 + 3]
+                    .copy_from_slice(&[3.2, 2.4, 1.8]);
+
+                let full = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    &params,
+                    42,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{w}x{h} hot=({hot_x},{hot_y}) full failed: {e}"));
+
+                let recipe = super::super::BalancedRecipe::new(&params).unwrap();
+                let geometry = FrameGeometry::new(w, h).unwrap();
+                let f32_data: Vec<f32> = image.data.iter().map(|v| *v as f32).collect();
+                let full_plan = recipe
+                    .plan_for_input_with_override(
+                        geometry,
+                        DeviceFacts::from_context(&context),
+                        super::super::adaptive_budget(&context),
+                        42,
+                        crate::execution::FrameInputMemory::DirectF32 {
+                            bytes: (f32_data.capacity() * std::mem::size_of::<f32>()) as u64,
+                        },
+                        crate::execution::ScheduleOverride::ForceFullFrame,
+                    )
+                    .unwrap();
+                let mut full_shell = crate::execution::ExecutionShell::bind(
+                    VulkanAdapter::new_f32(
+                        context.clone(),
+                        recipe.clone(),
+                        f32_data.clone(),
+                        &full_plan,
+                        42,
+                    )
+                    .unwrap(),
+                    &full_plan,
+                )
+                .unwrap();
+                full_shell.prepare_stages().unwrap();
+                full_shell.execute_stages().unwrap();
+                let full_state_buf = full_shell.adapter().boost_state.clone().unwrap();
+                let full_state_readback = Arc::new(
+                    context
+                        .readback_buffer(
+                            full_state_buf.allocated_bytes().unwrap(),
+                            vk::BufferUsageFlags::TRANSFER_DST,
+                        )
+                        .unwrap(),
+                );
+                {
+                    let mut graph =
+                        crate::graph::ComputeGraph::new_owned(Arc::clone(&context), 1).unwrap();
+                    graph
+                        .copy(&full_state_buf, &full_state_readback, 24)
+                        .unwrap();
+                    graph.finish().unwrap();
+                }
+                full_state_readback.invalidate_host_cache().unwrap();
+                let mut full_boost_state = [0.0f32; 6];
+                let full_state_view = full_state_readback.subview(0, 24).unwrap();
+                full_state_view.read_raw(&mut full_boost_state).unwrap();
+
+                for &stripe_height in &stripe_heights {
+                    let plan = recipe
+                        .plan_for_input_with_override(
+                            geometry,
+                            DeviceFacts::from_context(&context),
+                            super::super::adaptive_budget(&context),
+                            42,
+                            crate::execution::FrameInputMemory::DirectF32 {
+                                bytes: (f32_data.capacity() * std::mem::size_of::<f32>()) as u64,
+                            },
+                            crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+                        )
+                        .unwrap();
+                    let adapter = VulkanAdapter::new_f32(
+                        context.clone(),
+                        recipe.clone(),
+                        f32_data.clone(),
+                        &plan,
+                        42,
+                    )
+                    .unwrap();
+                    let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+                    shell.prepare_stages().unwrap();
+                    let report = shell.execute_stages().unwrap();
+                    assert_eq!(
+                        report.schedule,
+                        crate::execution::ExecutionScheduleKind::StripedPointwise {
+                            stripe_height: stripe_height.min(h)
+                        }
+                    );
+                    let rgb8 = shell.adapter_mut().read_output().unwrap();
+                    assert_eq!(
+                        rgb8, full.rgb8,
+                        "{w}x{h} hot=({hot_x},{hot_y}) sh={stripe_height} rgb8 mismatch"
+                    );
+                    let striped_state_buf = shell.adapter().boost_state.clone().unwrap();
+                    let striped_state_readback = Arc::new(
+                        context
+                            .readback_buffer(
+                                striped_state_buf.allocated_bytes().unwrap(),
+                                vk::BufferUsageFlags::TRANSFER_DST,
+                            )
+                            .unwrap(),
+                    );
+                    {
+                        let mut graph =
+                            crate::graph::ComputeGraph::new_owned(Arc::clone(&context), 1).unwrap();
+                        graph
+                            .copy(&striped_state_buf, &striped_state_readback, 24)
+                            .unwrap();
+                        graph.finish().unwrap();
+                    }
+                    striped_state_readback.invalidate_host_cache().unwrap();
+                    let mut striped_boost_state = [0.0f32; 6];
+                    let striped_state_view = striped_state_readback.subview(0, 24).unwrap();
+                    striped_state_view
+                        .read_raw(&mut striped_boost_state)
+                        .unwrap();
+                    assert_eq!(
+                        striped_boost_state
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        full_boost_state
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{w}x{h} hot=({hot_x},{hot_y}) sh={stripe_height} boost_state mismatch: {striped_boost_state:?} vs {full_boost_state:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn striped_sensor_denoise_estimate_matches_full_frame_across_odd_dims_and_calibrated_noise() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let kernel = context
+            .balanced_kernel(
+                "balanced-sensor-denoise-estimate",
+                balanced_spirv::SENSOR_DENOISE_ESTIMATE_SPV,
+                5,
+                [8, 8],
+            )
+            .unwrap();
+
+        let cases = [
+            (19usize, 13usize, 0.0f32, 0.04f64),
+            (33, 25, 1600.0, 0.02),
+            (257, 193, 0.0, 0.03),
+        ];
+        let stripe_heights = [1usize, 4, 7];
+
+        for &(w, h, iso, noise_amp) in &cases {
+            for &(spike_x, spike_y) in &[(1usize, 1usize), (w / 2, h / 2), (w - 2, h - 2)] {
+                let mut input = vec![0.0f32; w * h * 3];
+                for y in 0..h {
+                    for x in 0..w {
+                        let hash = ((x as u64).wrapping_mul(0x9e37_79b1)
+                            ^ (y as u64).wrapping_mul(0x85eb_ca77))
+                        .wrapping_mul(0xc2b2_ae3d);
+                        let n0 = (((hash >> 16) & 0xff) as f64 / 255.0 - 0.5) * noise_amp;
+                        let n1 = (((hash >> 24) & 0xff) as f64 / 255.0 - 0.5) * noise_amp;
+                        let n2 = (((hash >> 32) & 0xff) as f64 / 255.0 - 0.5) * noise_amp;
+                        let base_val =
+                            0.14 + 0.2 * (x as f64 / w as f64) + 0.1 * (y as f64 / h as f64);
+                        let idx = (y * w + x) * 3;
+                        input[idx] = (base_val + n0).max(0.005) as f32;
+                        input[idx + 1] = (base_val + n1).max(0.005) as f32;
+                        input[idx + 2] = (base_val + n2).max(0.005) as f32;
+                    }
+                }
+                let spike_idx = (spike_y * w + spike_x) * 3;
+                input[spike_idx] += 0.18;
+                input[spike_idx + 1] += 0.12;
+                input[spike_idx + 2] += 0.09;
+
+                let full_input_buf = context
+                    .upload_buffer(
+                        (input.len() * 4) as u64,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )
+                    .unwrap();
+                full_input_buf.write_raw(&input).unwrap();
+                let full_input_buf = Arc::new(full_input_buf);
+                let dummy_out = Arc::new(
+                    context
+                        .device_buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER)
+                        .unwrap(),
+                );
+                let full_state = Arc::new(
+                    context
+                        .device_buffer(
+                            (SENSOR_DENOISE_STATE_FLOATS * 4) as u64,
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::TRANSFER_SRC,
+                        )
+                        .unwrap(),
+                );
+                let full_origin = context
+                    .upload_buffer(24, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .unwrap();
+                full_origin.write_raw(&[0u32; 6]).unwrap();
+                let full_origin = Arc::new(full_origin);
+                let full_params = context
+                    .upload_buffer(
+                        std::mem::size_of::<SensorDenoiseParams>() as u64,
+                        vk::BufferUsageFlags::UNIFORM_BUFFER,
+                    )
+                    .unwrap();
+                let base_params = SensorDenoiseParams {
+                    width: w as u32,
+                    height: h as u32,
+                    operation: 1,
+                    auto_mode: 1,
+                    strength: 0.0,
+                    iso,
+                    decode_input: 0,
+                    transfer_id: 0,
+                    luma_weights: [0.2126, 0.7152, 0.0722, 0.0],
+                    filters: [1.5, 0.03, 0.0, 0.0],
+                    noise_profile_a: [0.0; 4],
+                    noise_profile_b: [0.0; 4],
+                };
+                full_params.write(&base_params).unwrap();
+                let full_params = Arc::new(full_params);
+
+                let full_readback = Arc::new(
+                    context
+                        .readback_buffer(
+                            full_state.allocated_bytes().unwrap(),
+                            vk::BufferUsageFlags::TRANSFER_DST,
+                        )
+                        .unwrap(),
+                );
+                {
+                    let mut graph =
+                        crate::graph::ComputeGraph::new_owned(Arc::clone(&context), 2).unwrap();
+                    graph
+                        .dispatch(
+                            &kernel,
+                            &[
+                                &full_params,
+                                &full_input_buf,
+                                &dummy_out,
+                                &full_state,
+                                &full_origin,
+                            ],
+                            1,
+                            1,
+                        )
+                        .unwrap();
+                    graph.copy(&full_state, &full_readback, 773 * 4).unwrap();
+                    graph.finish().unwrap();
+                }
+                full_readback.invalidate_host_cache().unwrap();
+                let mut full_slots = [0.0f32; 773];
+                full_readback
+                    .subview(0, 773 * 4)
+                    .unwrap()
+                    .read_raw(&mut full_slots)
+                    .unwrap();
+
+                for &stripe_height in &stripe_heights {
+                    let stripe_rows = (stripe_height + 2).min(h);
+                    let stripe_buf = Arc::new(
+                        context
+                            .upload_buffer(
+                                (stripe_rows * w * 3 * 4) as u64,
+                                vk::BufferUsageFlags::STORAGE_BUFFER,
+                            )
+                            .unwrap(),
+                    );
+                    let striped_state = Arc::new(
+                        context
+                            .device_buffer(
+                                (SENSOR_DENOISE_STATE_FLOATS * 4) as u64,
+                                vk::BufferUsageFlags::STORAGE_BUFFER
+                                    | vk::BufferUsageFlags::TRANSFER_SRC,
+                            )
+                            .unwrap(),
+                    );
+                    let init_params = Arc::new(
+                        context
+                            .upload_buffer(
+                                std::mem::size_of::<SensorDenoiseParams>() as u64,
+                                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                            )
+                            .unwrap(),
+                    );
+                    init_params
+                        .write(&SensorDenoiseParams {
+                            operation: 2,
+                            ..base_params
+                        })
+                        .unwrap();
+                    let stripe_params = Arc::new(
+                        context
+                            .upload_buffer(
+                                std::mem::size_of::<SensorDenoiseParams>() as u64,
+                                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                            )
+                            .unwrap(),
+                    );
+                    stripe_params
+                        .write(&SensorDenoiseParams {
+                            operation: 3,
+                            ..base_params
+                        })
+                        .unwrap();
+                    let finalize_params = Arc::new(
+                        context
+                            .upload_buffer(
+                                std::mem::size_of::<SensorDenoiseParams>() as u64,
+                                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                            )
+                            .unwrap(),
+                    );
+                    finalize_params
+                        .write(&SensorDenoiseParams {
+                            operation: 4,
+                            ..base_params
+                        })
+                        .unwrap();
+                    let origin_buf = Arc::new(
+                        context
+                            .upload_buffer(24, vk::BufferUsageFlags::STORAGE_BUFFER)
+                            .unwrap(),
+                    );
+                    {
+                        let mut graph =
+                            crate::graph::ComputeGraph::new_owned(Arc::clone(&context), 1).unwrap();
+                        graph
+                            .dispatch(
+                                &kernel,
+                                &[
+                                    &init_params,
+                                    &stripe_buf,
+                                    &dummy_out,
+                                    &striped_state,
+                                    &full_origin,
+                                ],
+                                1,
+                                1,
+                            )
+                            .unwrap();
+                        graph.finish().unwrap();
+                    }
+                    let mut y0 = 0usize;
+                    while y0 < h {
+                        let y1 = (y0 + stripe_height).min(h);
+                        let sy0 = y0.saturating_sub(1);
+                        let sy1 = (y1 + 1).min(h);
+                        let slice = &input[sy0 * w * 3..sy1 * w * 3];
+                        stripe_buf
+                            .subview(0, (slice.len() * 4) as u64)
+                            .unwrap()
+                            .write_raw(slice)
+                            .unwrap();
+                        origin_buf
+                            .write_raw(&[0u32, y0 as u32, 0u32, sy0 as u32, 0u32, y1 as u32])
+                            .unwrap();
+                        let mut graph =
+                            crate::graph::ComputeGraph::new_owned(Arc::clone(&context), 1).unwrap();
+                        graph
+                            .dispatch(
+                                &kernel,
+                                &[
+                                    &stripe_params,
+                                    &stripe_buf,
+                                    &dummy_out,
+                                    &striped_state,
+                                    &origin_buf,
+                                ],
+                                1,
+                                1,
+                            )
+                            .unwrap();
+                        graph.finish().unwrap();
+                        y0 = y1;
+                    }
+                    let striped_readback = Arc::new(
+                        context
+                            .readback_buffer(
+                                striped_state.allocated_bytes().unwrap(),
+                                vk::BufferUsageFlags::TRANSFER_DST,
+                            )
+                            .unwrap(),
+                    );
+                    {
+                        let mut graph =
+                            crate::graph::ComputeGraph::new_owned(Arc::clone(&context), 2).unwrap();
+                        graph
+                            .dispatch(
+                                &kernel,
+                                &[
+                                    &finalize_params,
+                                    &stripe_buf,
+                                    &dummy_out,
+                                    &striped_state,
+                                    &full_origin,
+                                ],
+                                1,
+                                1,
+                            )
+                            .unwrap();
+                        graph
+                            .copy(&striped_state, &striped_readback, 773 * 4)
+                            .unwrap();
+                        graph.finish().unwrap();
+                    }
+                    striped_readback.invalidate_host_cache().unwrap();
+                    let mut striped_slots = [0.0f32; 773];
+                    striped_readback
+                        .subview(0, 773 * 4)
+                        .unwrap()
+                        .read_raw(&mut striped_slots)
+                        .unwrap();
+                    assert_eq!(
+                        striped_slots[768..772]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        full_slots[768..772]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{w}x{h} iso={iso} spike=({spike_x},{spike_y}) sh={stripe_height} noise_state mismatch: {:?} vs {:?}",
+                        &striped_slots[768..772],
+                        &full_slots[768..772]
+                    );
+                }
+            }
+        }
     }
 }

@@ -33,11 +33,15 @@ struct SensorDenoiseParams {
 
 const OP_FILTER: u32 = 0u;
 const OP_ESTIMATE: u32 = 1u;
+const OP_ESTIMATE_INIT: u32 = 2u;
+const OP_ESTIMATE_STRIPE: u32 = 3u;
+const OP_ESTIMATE_FINALIZE: u32 = 4u;
 
 const HIST_BINS: u32 = 256u;
 const HIST_LAPLACIAN_MAX: f32 = 0.25;
 const SIGMA_SLOT: u32 = 768u;
 const STRENGTH_SLOT: u32 = 771u;
+const COUNT_SLOT: u32 = 772u;
 const LAPLACIAN_QUANTILE_SCALE: f32 = 1.425;
 const MAX_SIGMA: f32 = 0.06;
 const DEMOSAIC_CORRELATION: f32 = 1.8;
@@ -74,7 +78,8 @@ fn reflect_index(value: i32, size: i32) -> u32 {
 }
 
 fn load_rgb(x: u32, y: u32) -> vec3<f32> {
-    let base = (y * params.width + x) * 3u;
+    let local_y = y - tile_origin[3];
+    let base = (local_y * params.width + x) * 3u;
     var rgb = vec3<f32>(
         input_pixels[base],
         input_pixels[base + 1u],
