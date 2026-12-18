@@ -370,6 +370,12 @@ pub struct PlanRequest {
     /// execution peaks. Only set when every stage is pointwise and no later
     /// stage needs distinct source/destination or scratch buffers.
     pub shared_input_canvas: bool,
+    /// True when sensor denoise requires the full-frame Laplacian-quantile
+    /// global reduction (`sensor_denoise` without a fixed `noise_profile`).
+    pub sensor_denoise_global_estimate: bool,
+    /// Internal finite-support halo for `print_glare` when `blur < 3.0` (FIR).
+    /// `None` when `print_glare` is absent or uses the IIR recurrence.
+    pub print_glare_finite_support_halo: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,7 +451,13 @@ pub struct EpochImageResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionScheduleKind {
     FullFrame,
-    StripedPointwise { stripe_height: usize },
+    StripedPointwise {
+        stripe_height: usize,
+    },
+    StripedFiniteSupport {
+        stripe_height: usize,
+        cumulative_halo: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,11 +465,17 @@ pub struct Stripe {
     pub index: usize,
     pub y0: usize,
     pub y1: usize,
+    pub input_y0: usize,
+    pub input_y1: usize,
 }
 
 impl Stripe {
     pub fn height(self) -> usize {
         self.y1 - self.y0
+    }
+
+    pub fn input_height(self) -> usize {
+        self.input_y1 - self.input_y0
     }
 }
 
@@ -480,6 +498,7 @@ pub struct ExecutionPlan {
     shared_input_canvas: bool,
     schedule: ExecutionScheduleKind,
     stripes: Vec<Stripe>,
+    downstream_halos: Vec<usize>,
 }
 
 impl ExecutionPlan {
@@ -523,10 +542,23 @@ impl ExecutionPlan {
         &self.stripes
     }
 
+    pub fn downstream_halos(&self) -> &[usize] {
+        &self.downstream_halos
+    }
+
+    pub fn stage_output_rows(&self, stripe: Stripe, epoch: usize) -> (usize, usize) {
+        let halo = self.downstream_halos.get(epoch).copied().unwrap_or(0);
+        (
+            stripe.y0.saturating_sub(halo),
+            (stripe.y1 + halo).min(self.geometry.height()),
+        )
+    }
+
     pub fn retains_decoded_input(&self) -> bool {
         matches!(
             self.schedule,
             ExecutionScheduleKind::StripedPointwise { .. }
+                | ExecutionScheduleKind::StripedFiniteSupport { .. }
         )
     }
 }
@@ -554,7 +586,14 @@ impl ExecutionPlanner {
         let override_arg = match schedule_override {
             ScheduleOverride::ForceFullFrame => Some(ExecutionScheduleKind::FullFrame),
             ScheduleOverride::ForceStriped { stripe_height } => {
-                Some(ExecutionScheduleKind::StripedPointwise { stripe_height })
+                if is_striped_pointwise_eligible(&request) {
+                    Some(ExecutionScheduleKind::StripedPointwise { stripe_height })
+                } else {
+                    Some(ExecutionScheduleKind::StripedFiniteSupport {
+                        stripe_height,
+                        cumulative_halo: 0,
+                    })
+                }
             }
         };
         Self::plan_with_schedule(request, input, override_arg)
@@ -604,7 +643,7 @@ impl ExecutionPlanner {
             return Err(accumulated_errors(violations));
         }
 
-        let (schedule, stripes, certificate) = match forced_schedule {
+        let (schedule, stripes, downstream_halos, certificate) = match forced_schedule {
             Some(ExecutionScheduleKind::FullFrame) => {
                 if full_frame_ops > MAX_PLAN_TILES {
                     return Err(PlanError::PlanTooLarge);
@@ -615,7 +654,12 @@ impl ExecutionPlanner {
                     input,
                     ExecutionScheduleKind::FullFrame,
                 )?;
-                (ExecutionScheduleKind::FullFrame, Vec::new(), cert)
+                (
+                    ExecutionScheduleKind::FullFrame,
+                    Vec::new(),
+                    vec![0; request.stages.len()],
+                    cert,
+                )
             }
             Some(ExecutionScheduleKind::StripedPointwise { stripe_height }) => {
                 if !is_striped_pointwise_eligible(&request) {
@@ -625,7 +669,7 @@ impl ExecutionPlanner {
                     return Err(PlanError::ZeroDimension);
                 }
                 let clamped = stripe_height.min(request.geometry.height());
-                let stripes = generate_stripes(request.geometry, clamped);
+                let stripes = generate_stripes(request.geometry, clamped, 0);
                 let tile_count = stripes
                     .len()
                     .checked_mul(request.geometry.width().div_ceil(TILE_WIDTH))
@@ -640,7 +684,41 @@ impl ExecutionPlanner {
                     stripe_height: clamped,
                 };
                 let cert = resource_certificate(&request, tile_count, input, sched)?;
-                (sched, stripes, cert)
+                (sched, stripes, vec![0; request.stages.len()], cert)
+            }
+            Some(ExecutionScheduleKind::StripedFiniteSupport { stripe_height, .. }) => {
+                if !is_striped_finite_support_eligible(&request) {
+                    return Err(PlanError::InvalidStageContract(request.stages[0].name));
+                }
+                if stripe_height == 0 {
+                    return Err(PlanError::ZeroDimension);
+                }
+                let (downstream_halos, cumulative_halo) = compute_downstream_halos(
+                    &request.stages,
+                    request.print_glare_finite_support_halo,
+                )?;
+                let clamped = stripe_height.min(request.geometry.height());
+                let stripes = generate_stripes(request.geometry, clamped, cumulative_halo);
+                let x_tiles = request.geometry.width().div_ceil(TILE_WIDTH);
+                let base_tiles = stripes
+                    .len()
+                    .checked_mul(x_tiles)
+                    .ok_or(PlanError::AddressOverflow)?;
+                let ops = base_tiles
+                    .checked_mul(request.stages.len())
+                    .ok_or(PlanError::AddressOverflow)?;
+                if ops > MAX_PLAN_TILES {
+                    return Err(PlanError::PlanTooLarge);
+                }
+                let metadata_tiles = base_tiles
+                    .checked_mul(request.stages.len() + 1)
+                    .ok_or(PlanError::AddressOverflow)?;
+                let sched = ExecutionScheduleKind::StripedFiniteSupport {
+                    stripe_height: clamped,
+                    cumulative_halo,
+                };
+                let cert = resource_certificate(&request, metadata_tiles, input, sched)?;
+                (sched, stripes, downstream_halos, cert)
             }
             None => {
                 let full_frame_result = if full_frame_ops > MAX_PLAN_TILES {
@@ -663,7 +741,12 @@ impl ExecutionPlanner {
                     )
                 };
                 match full_frame_result {
-                    Ok(cert) => (ExecutionScheduleKind::FullFrame, Vec::new(), cert),
+                    Ok(cert) => (
+                        ExecutionScheduleKind::FullFrame,
+                        Vec::new(),
+                        vec![0; request.stages.len()],
+                        cert,
+                    ),
                     Err(full_error) => {
                         let can_fallback_to_striped = match &full_error {
                             PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge => true,
@@ -676,7 +759,11 @@ impl ExecutionPlanner {
                             if let Some((sched, stripes, cert)) =
                                 select_striped_pointwise(&request, input)
                             {
-                                (sched, stripes, cert)
+                                (sched, stripes, vec![0; request.stages.len()], cert)
+                            } else if let Some((sched, stripes, downstream_halos, cert)) =
+                                select_striped_finite_support(&request, input)
+                            {
+                                (sched, stripes, downstream_halos, cert)
                             } else {
                                 return Err(full_error);
                             }
@@ -751,6 +838,7 @@ impl ExecutionPlanner {
             shared_input_canvas: request.shared_input_canvas,
             schedule,
             stripes,
+            downstream_halos,
         })
     }
 }
@@ -1135,17 +1223,144 @@ fn is_striped_pointwise_eligible(request: &PlanRequest) -> bool {
         })
 }
 
-fn generate_stripes(geometry: FrameGeometry, stripe_height: usize) -> Vec<Stripe> {
+fn compute_downstream_halos(
+    stages: &[StageContract],
+    print_glare_finite_support_halo: Option<u32>,
+) -> Result<(Vec<usize>, usize), PlanError> {
+    let mut downstream = vec![0usize; stages.len()];
+    let mut cumulative = 0usize;
+    for (index, stage) in stages.iter().enumerate().rev() {
+        downstream[index] = cumulative;
+        let halo = if stage.name == "print_glare" {
+            print_glare_finite_support_halo.unwrap_or(0) as usize
+        } else {
+            stage.finite_support_halo.unwrap_or(0) as usize
+        };
+        cumulative = cumulative
+            .checked_add(halo)
+            .ok_or(PlanError::AddressOverflow)?;
+    }
+    Ok((downstream, cumulative))
+}
+
+fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
+    request.profile == PipelineProfile::MobileBalanced
+        && !request.shared_input_canvas
+        && !request.sensor_denoise_global_estimate
+        && request.stages.iter().all(|stage| {
+            stage.persistent_plane == PersistentPlane::None
+                && stage.reduction_contract.is_none()
+                && (matches!(
+                    stage.name,
+                    "sensor_chroma_denoise"
+                        | "sensor_luma_denoise"
+                        | "expose"
+                        | "develop"
+                        | "base"
+                        | "camera_lens_blur"
+                        | "grain"
+                        | "grain_blur"
+                        | "print_expose"
+                        | "print_develop"
+                        | "print"
+                        | "scan"
+                        | "transform"
+                        | "scanner_lens_blur"
+                        | "scanner_unsharp"
+                        | "output"
+                ) || (stage.name == "print_glare"
+                    && request.print_glare_finite_support_halo.is_some()))
+        })
+}
+
+fn generate_stripes(
+    geometry: FrameGeometry,
+    stripe_height: usize,
+    cumulative_halo: usize,
+) -> Vec<Stripe> {
     let mut stripes = Vec::new();
     let mut y0 = 0;
     let mut index = 0;
-    while y0 < geometry.height() {
-        let y1 = (y0 + stripe_height).min(geometry.height());
-        stripes.push(Stripe { index, y0, y1 });
+    let height = geometry.height();
+    while y0 < height {
+        let y1 = (y0 + stripe_height).min(height);
+        let input_y0 = y0.saturating_sub(cumulative_halo);
+        let input_y1 = y1.saturating_add(cumulative_halo).min(height);
+        stripes.push(Stripe {
+            index,
+            y0,
+            y1,
+            input_y0,
+            input_y1,
+        });
         y0 = y1;
         index += 1;
     }
     stripes
+}
+
+fn select_striped_finite_support(
+    request: &PlanRequest,
+    input: FrameInputMemory,
+) -> Option<(
+    ExecutionScheduleKind,
+    Vec<Stripe>,
+    Vec<usize>,
+    ResourceCertificate,
+)> {
+    if !is_striped_finite_support_eligible(request) {
+        return None;
+    }
+    let (downstream_halos, cumulative_halo) =
+        compute_downstream_halos(&request.stages, request.print_glare_finite_support_halo).ok()?;
+    let row_bytes = (request.geometry.width() as u64).checked_mul(12)?;
+    let aligned_limit = request
+        .device
+        .max_storage_buffer_range
+        .saturating_sub(request.device.max_storage_buffer_range % 256);
+    let max_rows_by_range = aligned_limit / row_bytes;
+    let max_rows_by_wg = (request.device.max_workgroup_count[1] as u64).saturating_mul(8);
+    let height = request.geometry.height();
+    let halo_overhead = (cumulative_halo as u64).checked_mul(2)?;
+    let max_input_rows = max_rows_by_range.min(max_rows_by_wg).min(height as u64);
+    let min_needed_rows = (1u64.saturating_add(halo_overhead)).min(height as u64);
+    if max_input_rows < min_needed_rows {
+        return None;
+    }
+    let max_stripe_rows = height.saturating_sub(1);
+    let cap = (max_input_rows.saturating_sub(halo_overhead) as usize)
+        .min(max_stripe_rows)
+        .max(1);
+    if max_stripe_rows == 0 {
+        return None;
+    }
+    let mut stripe_height = if cap >= 8 { (cap / 8) * 8 } else { cap };
+    loop {
+        let stripes = generate_stripes(request.geometry, stripe_height, cumulative_halo);
+        let x_tiles = request.geometry.width().div_ceil(TILE_WIDTH);
+        if let Some(base_tiles) = stripes.len().checked_mul(x_tiles) {
+            if let Some(ops) = base_tiles.checked_mul(request.stages.len()) {
+                if ops <= MAX_PLAN_TILES {
+                    if let Some(metadata_tiles) = base_tiles.checked_mul(request.stages.len() + 1) {
+                        let sched = ExecutionScheduleKind::StripedFiniteSupport {
+                            stripe_height,
+                            cumulative_halo,
+                        };
+                        if let Ok(cert) =
+                            resource_certificate(request, metadata_tiles, input, sched)
+                        {
+                            return Some((sched, stripes, downstream_halos, cert));
+                        }
+                    }
+                }
+            }
+        }
+        if stripe_height == 1 {
+            break;
+        }
+        stripe_height = (stripe_height / 2).max(1);
+    }
+    None
 }
 
 fn select_striped_pointwise(
@@ -1171,7 +1386,7 @@ fn select_striped_pointwise(
     }
     let candidate_height = if cap >= 8 { (cap / 8) * 8 } else { cap };
     for stripe_height in [candidate_height, (candidate_height / 2).max(1), 1] {
-        let stripes = generate_stripes(request.geometry, stripe_height);
+        let stripes = generate_stripes(request.geometry, stripe_height, 0);
         let Some(tile_count) = stripes
             .len()
             .checked_mul(request.geometry.width().div_ceil(TILE_WIDTH))
@@ -1199,7 +1414,28 @@ fn resource_certificate(
     schedule: ExecutionScheduleKind,
 ) -> Result<ResourceCertificate, PlanError> {
     let pixels = request.geometry.pixels() as u64;
-    let canvas_bytes = PersistentPlane::Rgb.certified_bytes(request.geometry)?;
+    let canvas_bytes = match schedule {
+        ExecutionScheduleKind::FullFrame | ExecutionScheduleKind::StripedPointwise { .. } => {
+            PersistentPlane::Rgb.certified_bytes(request.geometry)?
+        }
+        ExecutionScheduleKind::StripedFiniteSupport {
+            stripe_height,
+            cumulative_halo,
+        } => {
+            let max_rows = stripe_height
+                .saturating_add(cumulative_halo.saturating_mul(2))
+                .min(request.geometry.height());
+            let row_pixels = (request.geometry.width() as u64)
+                .checked_mul(max_rows as u64)
+                .ok_or(PlanError::AddressOverflow)?;
+            checked_align(
+                row_pixels
+                    .checked_mul(12)
+                    .ok_or(PlanError::AddressOverflow)?,
+                256,
+            )?
+        }
+    };
     let rgb_f32_bytes = pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?;
     let rgb_f64_bytes = pixels.checked_mul(24).ok_or(PlanError::AddressOverflow)?;
     let (decoded_input_bytes, f64_bytes, source_preparation_bytes) = match input {
@@ -1220,6 +1456,17 @@ fn resource_certificate(
             as u64)
             .checked_mul(stripe_height.min(request.geometry.height()) as u64)
             .ok_or(PlanError::AddressOverflow)?,
+        ExecutionScheduleKind::StripedFiniteSupport {
+            stripe_height,
+            cumulative_halo,
+        } => {
+            let max_rows = stripe_height
+                .saturating_add(cumulative_halo.saturating_mul(2))
+                .min(request.geometry.height());
+            (request.geometry.width() as u64)
+                .checked_mul(max_rows as u64)
+                .ok_or(PlanError::AddressOverflow)?
+        }
     };
     let upload_bytes = checked_align(
         upload_pixels
@@ -1250,7 +1497,9 @@ fn resource_certificate(
     // maxStorageBufferRange. Comparing the summed scratch here would reject
     // valid combined diffusion+halation plans.
     let range_candidates: [u64; 3] = match schedule {
-        ExecutionScheduleKind::FullFrame => [canvas_bytes, halo_single, packed_readback_bytes],
+        ExecutionScheduleKind::FullFrame | ExecutionScheduleKind::StripedFiniteSupport { .. } => {
+            [canvas_bytes, halo_single, packed_readback_bytes]
+        }
         ExecutionScheduleKind::StripedPointwise { .. } => {
             [upload_bytes, halo_single, packed_readback_bytes]
         }
@@ -1327,6 +1576,17 @@ fn resource_certificate(
                     1,
                 ][axis]
                     as u64,
+                ExecutionScheduleKind::StripedFiniteSupport {
+                    stripe_height,
+                    cumulative_halo,
+                } => [
+                    TILE_WIDTH.min(request.geometry.width()).div_ceil(8),
+                    stripe_height
+                        .saturating_add(cumulative_halo.saturating_mul(2))
+                        .min(request.geometry.height())
+                        .div_ceil(8),
+                    1,
+                ][axis] as u64,
             };
             let maximum_groups = request.device.max_workgroup_count[axis];
             if groups > maximum_groups as u64 {
@@ -1420,7 +1680,11 @@ fn resource_certificate(
             .checked_add(tile_count as u64)
             .ok_or(PlanError::AddressOverflow)?,
     )?;
-    let retains_decoded_input = matches!(schedule, ExecutionScheduleKind::StripedPointwise { .. });
+    let retains_decoded_input = matches!(
+        schedule,
+        ExecutionScheduleKind::StripedPointwise { .. }
+            | ExecutionScheduleKind::StripedFiniteSupport { .. }
+    );
     let execution_peak_bytes = owner_bytes
         .iter()
         .filter(|(owner, _)| retains_decoded_input || **owner != "decoded_input")
@@ -1533,6 +1797,8 @@ mod tests {
             },
             budget: ResourceBudget::native_working_set(64 * 1024 * 1024),
             shared_input_canvas: false,
+            sensor_denoise_global_estimate: false,
+            print_glare_finite_support_halo: None,
             stages,
         }
     }
@@ -2177,5 +2443,111 @@ mod tests {
             ScheduleOverride::ForceStriped { stripe_height: 64 },
         )
         .is_err());
+    }
+
+    #[test]
+    fn finite_support_selects_striped_schedule_propagates_cumulative_halo_and_certifies_storage() {
+        let mut expose = StageContract::spectral("expose");
+        expose.output_domain = ImageDomain::FilmExposure;
+        let mut cam_blur = StageContract::finite_support("camera_lens_blur", 5);
+        cam_blur.input_domain = ImageDomain::FilmExposure;
+        cam_blur.output_domain = ImageDomain::FilmExposure;
+        cam_blur.finite_support_scratch_bytes = Some(0);
+        cam_blur.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut develop = StageContract::pointwise("develop");
+        develop.input_domain = ImageDomain::FilmExposure;
+        develop.output_domain = ImageDomain::FilmDensity;
+        develop.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut grain_blur = StageContract::finite_support("grain_blur", 3);
+        grain_blur.input_domain = ImageDomain::FilmDensity;
+        grain_blur.output_domain = ImageDomain::FilmDensity;
+        grain_blur.finite_support_scratch_bytes = Some(0);
+        grain_blur.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut print = StageContract::pointwise("print");
+        print.input_domain = ImageDomain::FilmDensity;
+        print.output_domain = ImageDomain::PrintDensity;
+        print.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut scan = StageContract::pointwise("scan");
+        scan.input_domain = ImageDomain::PrintDensity;
+        scan.output_domain = ImageDomain::LinearXyz;
+        scan.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut transform = StageContract::pointwise("transform");
+        transform.input_domain = ImageDomain::LinearXyz;
+        transform.output_domain = ImageDomain::EncodedRgb;
+        transform.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut unsharp = StageContract::finite_support("scanner_unsharp", 4);
+        unsharp.input_domain = ImageDomain::EncodedRgb;
+        unsharp.output_domain = ImageDomain::EncodedRgb;
+        unsharp.finite_support_scratch_bytes = Some(0);
+        unsharp.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut output = StageContract::pointwise("output");
+        output.input_domain = ImageDomain::EncodedRgb;
+        output.output_domain = ImageDomain::EncodedRgb;
+
+        let mut req = request(
+            1024,
+            256,
+            vec![
+                expose, cam_blur, develop, grain_blur, print, scan, transform, unsharp, output,
+            ],
+        );
+        req.device.max_storage_buffer_range = 1_572_864;
+        req.budget = ResourceBudget::native_working_set(32 * 1024 * 1024);
+
+        let plan = ExecutionPlanner::plan(req.clone()).expect("finite-support should stripe");
+        let (stripe_height, cumulative_halo) = match plan.schedule() {
+            ExecutionScheduleKind::StripedFiniteSupport {
+                stripe_height,
+                cumulative_halo,
+            } => (stripe_height, cumulative_halo),
+            other => panic!("expected StripedFiniteSupport, got {other:?}"),
+        };
+        assert_eq!(cumulative_halo, 12);
+        assert!(stripe_height > 0 && stripe_height < 256);
+        assert_eq!(plan.downstream_halos(), &[12, 7, 7, 4, 4, 4, 4, 0, 0]);
+        assert!(plan.retains_decoded_input());
+
+        let first = plan.stripes().first().unwrap();
+        assert_eq!(first.y0, 0);
+        assert_eq!(first.input_y0, 0);
+        assert_eq!(first.input_y1, (first.y1 + 12).min(256));
+        let last = plan.stripes().last().unwrap();
+        assert_eq!(last.y1, 256);
+        assert_eq!(last.input_y1, 256);
+        assert_eq!(last.input_y0, last.y0.saturating_sub(12));
+
+        let max_rows = (stripe_height + 2 * cumulative_halo).min(256) as u64;
+        let expected_stripe_bytes = checked_align(1024 * max_rows * 12, 256).unwrap();
+        assert_eq!(
+            plan.certificate().owner_bytes["host_staging"],
+            expected_stripe_bytes
+        );
+        assert_eq!(
+            plan.certificate().owner_bytes["frame_local_device"],
+            expected_stripe_bytes * 2
+        );
+
+        // Global sensor denoise estimate cannot run in stripes.
+        let mut global_est_req = req.clone();
+        global_est_req.sensor_denoise_global_estimate = true;
+        assert!(ExecutionPlanner::plan(global_est_req).is_err());
+
+        // Fixed noise profile (no global estimate) can run in stripes.
+        let mut chroma = StageContract::finite_support("sensor_chroma_denoise", 3);
+        chroma.input_domain = ImageDomain::SceneLinearRgb;
+        chroma.output_domain = ImageDomain::SceneLinearRgb;
+        chroma.finite_support_scratch_bytes = Some(0);
+        chroma.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut fixed_req = req;
+        fixed_req.stages.insert(0, chroma);
+        let fixed_plan =
+            ExecutionPlanner::plan(fixed_req).expect("fixed-noise denoise should stripe");
+        assert!(matches!(
+            fixed_plan.schedule(),
+            ExecutionScheduleKind::StripedFiniteSupport {
+                cumulative_halo: 15,
+                ..
+            }
+        ));
     }
 }

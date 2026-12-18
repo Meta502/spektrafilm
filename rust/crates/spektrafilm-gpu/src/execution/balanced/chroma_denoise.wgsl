@@ -20,6 +20,8 @@ fn main(
     @builtin(local_invocation_index) tid: u32,
 ) {
     let origin = vec2<u32>(tile_origin[0], tile_origin[1]);
+    let storage_origin = vec2<u32>(tile_origin[2], tile_origin[3]);
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
     let tile_base = vec2<i32>(
         i32(origin.x + workgroup.x * 8u) - CHROMA_RADIUS,
         i32(origin.y + workgroup.y * 8u) - CHROMA_RADIUS,
@@ -31,18 +33,23 @@ fn main(
     for (var idx = tid; idx < CHROMA_TILE_PIXELS; idx += 64u) {
         let tx = i32(idx % CHROMA_TILE_DIM);
         let ty = i32(idx / CHROMA_TILE_DIM);
-        let x = reflect_index(tile_base.x + tx, w);
-        let y = reflect_index(tile_base.y + ty, h);
-        let sample = load_rgb(x, y);
-        if (finite_rgb(sample)) {
-            let sample_luma = luma(sample);
-            if (finite_value(sample_luma)) {
-                wg_chroma_tile[idx] = vec4<f32>(
-                    sample_luma,
-                    sample.z - sample_luma,
-                    sample.x - sample_luma,
-                    1.0,
-                );
+        let raw_y = tile_base.y + ty;
+        if (raw_y >= i32(origin.y) - CHROMA_RADIUS && raw_y < i32(limit.y) + CHROMA_RADIUS) {
+            let x = reflect_index(tile_base.x + tx, w);
+            let y = reflect_index(raw_y, h) - storage_origin.y;
+            let sample = load_rgb(x, y);
+            if (finite_rgb(sample)) {
+                let sample_luma = luma(sample);
+                if (finite_value(sample_luma)) {
+                    wg_chroma_tile[idx] = vec4<f32>(
+                        sample_luma,
+                        sample.z - sample_luma,
+                        sample.x - sample_luma,
+                        1.0,
+                    );
+                } else {
+                    wg_chroma_tile[idx] = vec4<f32>(0.0);
+                }
             } else {
                 wg_chroma_tile[idx] = vec4<f32>(0.0);
             }
@@ -53,11 +60,12 @@ fn main(
     workgroupBarrier();
 
     let absolute = absolute_pixel(workgroup, local, origin);
-    if (absolute.x >= params.width || absolute.y >= params.height) {
+    if (absolute.x >= limit.x || absolute.y >= limit.y) {
         return;
     }
-    let base = (absolute.y * params.width + absolute.x) * 3u;
-    let center = load_rgb(absolute.x, absolute.y);
+    let local_pos = local_pixel(absolute, storage_origin);
+    let base = (local_pos.y * params.width + local_pos.x) * 3u;
+    let center = load_rgb(local_pos.x, local_pos.y);
     if (!finite_rgb(center)) {
         store_rgb(base, center);
         return;

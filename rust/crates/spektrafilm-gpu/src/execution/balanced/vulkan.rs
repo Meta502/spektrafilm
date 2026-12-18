@@ -825,9 +825,13 @@ struct VulkanAdapter {
     midgray_origin: Option<Arc<GpuBuffer>>,
     schedule: crate::execution::ExecutionScheduleKind,
     stripes: Vec<crate::execution::Stripe>,
+    downstream_halos: Vec<usize>,
+    print_glare_halo: Option<u32>,
     current_stripe: Option<crate::execution::Stripe>,
     stripe_tiles: Vec<Vec<Tile>>,
     stripe_origin_views: Vec<Vec<Arc<GpuBuffer>>>,
+    stripe_stage_tiles: Vec<Vec<Vec<Tile>>>,
+    stripe_stage_origin_views: Vec<Vec<Vec<Arc<GpuBuffer>>>>,
     stripe_full_origins: Vec<Arc<GpuBuffer>>,
     seed: u64,
     base_frame: Option<Arc<GpuBuffer>>,
@@ -1005,9 +1009,13 @@ impl VulkanAdapter {
             midgray_origin: None,
             schedule: plan.schedule(),
             stripes: plan.stripes().to_vec(),
+            downstream_halos: plan.downstream_halos().to_vec(),
+            print_glare_halo: None,
             current_stripe: None,
             stripe_tiles: Vec::new(),
             stripe_origin_views: Vec::new(),
+            stripe_stage_tiles: Vec::new(),
+            stripe_stage_origin_views: Vec::new(),
             stripe_full_origins: Vec::new(),
             seed,
             base_frame: None,
@@ -2044,6 +2052,7 @@ impl VulkanAdapter {
                 glare_filter = Some(filter);
             } else {
                 let (taps, radius) = print_glare_kernel(blur as f32);
+                self.print_glare_halo = Some(radius);
                 glare_radius = radius;
                 let (taps, bytes) =
                     self.host_buffer(&taps, vk::BufferUsageFlags::STORAGE_BUFFER)?;
@@ -2371,7 +2380,30 @@ impl VulkanAdapter {
         let mut total = 0u64;
         if !self.shared_input_canvas {
             for index in 0..2 {
-                let (canvas, actual) = self.reserve_plane(PersistentPlane::Rgb)?;
+                let (canvas, actual) = match self.schedule {
+                    crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
+                        stripe_height,
+                        cumulative_halo,
+                    } => {
+                        let max_rows = stripe_height
+                            .saturating_add(cumulative_halo.saturating_mul(2))
+                            .min(self.geometry.height());
+                        let bytes =
+                            (self.geometry.width() * max_rows * 3 * std::mem::size_of::<f32>())
+                                as u64;
+                        let certified = bytes.div_ceil(256) * 256;
+                        let buffer = self
+                            .context
+                            .bounded_device_buffer(
+                                bytes,
+                                vk::BufferUsageFlags::STORAGE_BUFFER,
+                                certified,
+                            )
+                            .map_err(shell_error)?;
+                        self.own(buffer)?
+                    }
+                    _ => self.reserve_plane(PersistentPlane::Rgb)?,
+                };
                 self.canvases[index] = Some(canvas);
                 total = total.checked_add(actual).ok_or_else(|| {
                     ShellError::Adapter("canvas allocation total overflow".to_string())
@@ -2395,6 +2427,15 @@ impl VulkanAdapter {
             }
             crate::execution::ExecutionScheduleKind::StripedPointwise { stripe_height } => {
                 let rows = stripe_height.min(self.geometry.height());
+                (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
+            }
+            crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
+                stripe_height,
+                cumulative_halo,
+            } => {
+                let rows = stripe_height
+                    .saturating_add(cumulative_halo.saturating_mul(2))
+                    .min(self.geometry.height());
                 (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
             }
         };
@@ -2528,6 +2569,8 @@ impl VulkanAdapter {
             self.full_frame_origin = None;
             self.stripe_tiles.clear();
             self.stripe_origin_views.clear();
+            self.stripe_stage_tiles.clear();
+            self.stripe_stage_origin_views.clear();
             self.stripe_full_origins.clear();
             if self.geometry.width() < 2 {
                 let mid = self
@@ -2538,6 +2581,89 @@ impl VulkanAdapter {
                 let (mid, _) = self.own(mid)?;
                 self.midgray_origin = Some(mid);
             }
+            return Ok(actual);
+        }
+
+        if matches!(
+            self.schedule,
+            crate::execution::ExecutionScheduleKind::StripedFiniteSupport { .. }
+        ) {
+            let x_tiles_per_stripe = self.geometry.width().div_ceil(crate::execution::TILE_WIDTH);
+            let slots_per_stripe = self.downstream_halos.len() + 1;
+            let tile_slots = self
+                .stripes
+                .len()
+                .checked_mul(x_tiles_per_stripe)
+                .and_then(|n| n.checked_mul(slots_per_stripe))
+                .ok_or_else(|| ShellError::Adapter("stripe tile count overflow".to_string()))?;
+            let bytes = (tile_slots as u64)
+                .checked_mul(TILE_ORIGIN_STRIDE)
+                .ok_or_else(|| {
+                    ShellError::Adapter("stripe-origin allocation overflow".to_string())
+                })?;
+            let buffer = self
+                .context
+                .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let mut stripe_stage_tiles = Vec::with_capacity(self.stripes.len());
+            let mut stripe_stage_views = Vec::with_capacity(self.stripes.len());
+            let mut slot_index = 0usize;
+            for stripe in &self.stripes {
+                let mut stage_tiles = Vec::with_capacity(slots_per_stripe);
+                let mut stage_views = Vec::with_capacity(slots_per_stripe);
+                for slot in 0..slots_per_stripe {
+                    let (y0, y1) = if slot < self.downstream_halos.len() {
+                        let halo = self.downstream_halos[slot];
+                        (
+                            stripe.y0.saturating_sub(halo),
+                            (stripe.y1 + halo).min(self.geometry.height()),
+                        )
+                    } else {
+                        (stripe.input_y0, stripe.input_y1)
+                    };
+                    let mut tiles = Vec::with_capacity(x_tiles_per_stripe);
+                    let mut views = Vec::with_capacity(x_tiles_per_stripe);
+                    for (x_index, x0) in (0..self.geometry.width())
+                        .step_by(crate::execution::TILE_WIDTH)
+                        .enumerate()
+                    {
+                        let tile = Tile {
+                            x0,
+                            y0,
+                            x1: (x0 + crate::execution::TILE_WIDTH).min(self.geometry.width()),
+                            y1,
+                        };
+                        let mut origin = encode_origin(&tile, stripe.input_y0)?;
+                        if x_index == 0 {
+                            origin[4] = 0;
+                        }
+                        let view = buffer
+                            .subview(slot_index as u64 * TILE_ORIGIN_STRIDE, 24)
+                            .map_err(shell_error)?;
+                        view.write_raw(&origin).map_err(shell_error)?;
+                        tiles.push(tile);
+                        views.push(view);
+                        slot_index += 1;
+                    }
+                    stage_tiles.push(tiles);
+                    stage_views.push(views);
+                }
+                stripe_stage_tiles.push(stage_tiles);
+                stripe_stage_views.push(stage_views);
+            }
+            let (buffer, actual) = self.own(buffer)?;
+            self.tile_origin_buffer = Some(buffer);
+            self.tile_origin_views = stripe_stage_views
+                .first()
+                .and_then(|stages| stages.first())
+                .cloned()
+                .unwrap_or_default();
+            self.full_frame_origin = None;
+            self.stripe_tiles.clear();
+            self.stripe_origin_views.clear();
+            self.stripe_stage_tiles = stripe_stage_tiles;
+            self.stripe_stage_origin_views = stripe_stage_views;
+            self.stripe_full_origins.clear();
             return Ok(actual);
         }
 
@@ -2593,6 +2719,8 @@ impl VulkanAdapter {
         self.full_frame_origin = None;
         self.stripe_tiles = stripe_tiles;
         self.stripe_origin_views = stripe_views;
+        self.stripe_stage_tiles.clear();
+        self.stripe_stage_origin_views.clear();
         self.stripe_full_origins.clear();
         if self.geometry.width() < 2 {
             let mid = self
@@ -3037,16 +3165,54 @@ impl VulkanAdapter {
         }
         let source = self.input_canvas(stage.epoch)?;
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
-        } else {
-            required(self.tile_origin_views.first().cloned(), "first tile origin")?
-        };
         let kernel = self
             .kernels
             .get(name)
             .cloned()
             .ok_or_else(|| ShellError::Adapter(format!("missing {name} kernel")))?;
+        if self.current_stripe.is_some() && !prepared.iir {
+            let context = self.context.clone();
+            let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                self.active_dispatch_window_for_slot(stage.epoch)?;
+            let needed = prepared.passes.len() + usize::from(prepared.combine.is_some());
+            let graph = self.batch_graph(needed)?;
+            for params in &prepared.passes {
+                dispatch_window_tiles(
+                    graph,
+                    &context,
+                    &kernel,
+                    &[params, &source, &scratch, &destination, &prepared.taps],
+                    dispatch_width,
+                    dispatch_height,
+                    stage,
+                    &tiles,
+                    &origins,
+                    full_origin.as_ref(),
+                    striped,
+                )?;
+            }
+            if let Some(combine) = &prepared.combine {
+                dispatch_window_tiles(
+                    graph,
+                    &context,
+                    &kernel,
+                    &[combine, &source, &scratch, &destination, &prepared.taps],
+                    dispatch_width,
+                    dispatch_height,
+                    stage,
+                    &tiles,
+                    &origins,
+                    full_origin.as_ref(),
+                    striped,
+                )?;
+            }
+            return Ok(());
+        }
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let geometry = self.geometry;
         let needed = prepared.passes.len() + usize::from(prepared.combine.is_some());
         let graph = self.batch_graph(needed)?;
@@ -3318,8 +3484,9 @@ impl VulkanAdapter {
         }
         result
     }
-    fn active_dispatch_window(
+    fn active_dispatch_window_for_slot(
         &self,
+        slot: usize,
     ) -> std::result::Result<
         (
             usize,
@@ -3332,6 +3499,35 @@ impl VulkanAdapter {
         ShellError,
     > {
         if let Some(stripe) = self.current_stripe {
+            if !self.stripe_stage_tiles.is_empty() {
+                let stage_tiles = self
+                    .stripe_stage_tiles
+                    .get(stripe.index)
+                    .and_then(|slots| slots.get(slot))
+                    .cloned()
+                    .ok_or_else(|| ShellError::Adapter("missing stripe stage tiles".to_string()))?;
+                let stage_origins = self
+                    .stripe_stage_origin_views
+                    .get(stripe.index)
+                    .and_then(|slots| slots.get(slot))
+                    .cloned()
+                    .ok_or_else(|| {
+                        ShellError::Adapter("missing stripe stage origin views".to_string())
+                    })?;
+                let dispatch_height = stage_tiles
+                    .first()
+                    .map(|tile| tile.y1 - tile.y0)
+                    .unwrap_or(0);
+                let full_origin = stage_origins.first().cloned();
+                return Ok((
+                    self.geometry.width(),
+                    dispatch_height,
+                    stage_tiles,
+                    stage_origins,
+                    full_origin,
+                    true,
+                ));
+            }
             let tiles = self
                 .stripe_tiles
                 .get(stripe.index)
@@ -3762,8 +3958,8 @@ impl ExecutionAdapter for VulkanAdapter {
         self.current_stripe = Some(stripe);
         let input = required(self.input.clone(), "frame input")?;
         let row_floats = self.geometry.width() * 3;
-        let start = stripe.y0 * row_floats;
-        let end = stripe.y1 * row_floats;
+        let start = stripe.input_y0 * row_floats;
+        let end = stripe.input_y1 * row_floats;
         let slice = self
             .image
             .get(start..end)
@@ -3806,17 +4002,15 @@ impl ExecutionAdapter for VulkanAdapter {
                 let params = required(self.chroma_denoise.clone(), "chroma denoise params")?;
                 let input = required(self.input.clone(), "frame input")?;
                 let state = required(self.sensor_denoise_state.clone(), "sensor denoise state")?;
-                let origin =
-                    required(self.tile_origin_views.first().cloned(), "first tile origin")?;
                 let estimate = self.chroma_denoise_estimate.clone();
                 let chroma_kernel = self.kernels["sensor_chroma_denoise"].clone();
                 let estimate_kernel = self.kernels.get("sensor_denoise_estimate").cloned();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1 + usize::from(estimate.is_some()))?;
                 if let Some(estimate) = estimate {
+                    let origin = required(origins.first().cloned(), "first tile origin")?;
                     let kernel = estimate_kernel.ok_or_else(|| {
                         ShellError::Adapter("missing sensor_denoise_estimate kernel".to_string())
                     })?;
@@ -3829,15 +4023,18 @@ impl ExecutionAdapter for VulkanAdapter {
                         )
                         .map_err(shell_error)?;
                 }
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &chroma_kernel,
                     &[&params, &input, &destination, &state],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "sensor_luma_denoise" => {
@@ -3846,19 +4043,21 @@ impl ExecutionAdapter for VulkanAdapter {
                 let state = required(self.sensor_denoise_state.clone(), "sensor denoise state")?;
                 let kernel = self.kernels["sensor_luma_denoise"].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
                     &[&params, &input, &destination, &state],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "base" | "expose" => {
@@ -3872,7 +4071,7 @@ impl ExecutionAdapter for VulkanAdapter {
                 let kernel = self.kernels[name].clone();
                 let context = self.context.clone();
                 let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
-                    self.active_dispatch_window()?;
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1)?;
                 dispatch_window_tiles(
                     graph,
@@ -3932,19 +4131,21 @@ impl ExecutionAdapter for VulkanAdapter {
                 let table = required(self.table.clone(), "profile table")?;
                 let kernel = self.kernels["develop"].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
                     &[&params, &input, &table, &destination],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "dir_correction" => {
@@ -4078,7 +4279,7 @@ impl ExecutionAdapter for VulkanAdapter {
                     let kernel = self.kernels["grain"].clone();
                     let context = self.context.clone();
                     let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
-                        self.active_dispatch_window()?;
+                        self.active_dispatch_window_for_slot(stage.epoch)?;
                     let graph = self.batch_graph(1)?;
                     dispatch_window_tiles(
                         graph,
@@ -4184,32 +4385,86 @@ impl ExecutionAdapter for VulkanAdapter {
                         ));
                     }
                     let taps = required(self.print_glare_taps.clone(), "print glare taps")?;
-                    let graph = self.batch_graph(3)?;
-                    graph
-                        .dispatch(
+                    if self.current_stripe.is_some() {
+                        let context = self.context.clone();
+                        let (
+                            field_w,
+                            field_h,
+                            field_tiles,
+                            field_origins,
+                            field_full_origin,
+                            striped,
+                        ) = self.active_dispatch_window_for_slot(self.downstream_halos.len())?;
+                        let (out_w, out_h, out_tiles, out_origins, out_full_origin, _) =
+                            self.active_dispatch_window_for_slot(stage.epoch)?;
+                        let graph = self.batch_graph(3)?;
+                        dispatch_window_tiles(
+                            graph,
+                            &context,
                             &glare_kernel,
-                            &[&passes[0], &source, &destination, &scratch, &taps, &origin],
-                            width,
-                            height,
-                        )
-                        .map_err(shell_error)?;
-                    graph
-                        .dispatch(
+                            &[&passes[0], &source, &destination, &scratch, &taps],
+                            field_w,
+                            field_h,
+                            stage,
+                            &field_tiles,
+                            &field_origins,
+                            field_full_origin.as_ref(),
+                            striped,
+                        )?;
+                        dispatch_window_tiles(
+                            graph,
+                            &context,
                             &glare_kernel,
-                            &[&passes[1], &destination, &scratch, &scratch, &taps, &origin],
-                            width,
-                            height,
-                        )
-                        .map_err(shell_error)?;
-                    graph
-                        .dispatch(
+                            &[&passes[1], &destination, &scratch, &scratch, &taps],
+                            out_w,
+                            out_h,
+                            stage,
+                            &out_tiles,
+                            &out_origins,
+                            out_full_origin.as_ref(),
+                            striped,
+                        )?;
+                        dispatch_window_tiles(
+                            graph,
+                            &context,
                             &glare_kernel,
-                            &[&passes[2], &source, &destination, &scratch, &taps, &origin],
-                            width,
-                            height,
+                            &[&passes[2], &source, &destination, &scratch, &taps],
+                            out_w,
+                            out_h,
+                            stage,
+                            &out_tiles,
+                            &out_origins,
+                            out_full_origin.as_ref(),
+                            striped,
                         )
-                        .map_err(shell_error)?;
-                    Ok(())
+                    } else {
+                        let graph = self.batch_graph(3)?;
+                        graph
+                            .dispatch(
+                                &glare_kernel,
+                                &[&passes[0], &source, &destination, &scratch, &taps, &origin],
+                                width,
+                                height,
+                            )
+                            .map_err(shell_error)?;
+                        graph
+                            .dispatch(
+                                &glare_kernel,
+                                &[&passes[1], &destination, &scratch, &scratch, &taps, &origin],
+                                width,
+                                height,
+                            )
+                            .map_err(shell_error)?;
+                        graph
+                            .dispatch(
+                                &glare_kernel,
+                                &[&passes[2], &source, &destination, &scratch, &taps, &origin],
+                                width,
+                                height,
+                            )
+                            .map_err(shell_error)?;
+                        Ok(())
+                    }
                 }
             }
             "print" | "print_expose" | "print_develop" => {
@@ -4225,7 +4480,7 @@ impl ExecutionAdapter for VulkanAdapter {
                 let kernel = self.kernels[name].clone();
                 let context = self.context.clone();
                 let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
-                    self.active_dispatch_window()?;
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1)?;
                 dispatch_window_tiles(
                     graph,
@@ -4255,7 +4510,7 @@ impl ExecutionAdapter for VulkanAdapter {
                     let kernel = self.kernels["scan"].clone();
                     let context = self.context.clone();
                     let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
-                        self.active_dispatch_window()?;
+                        self.active_dispatch_window_for_slot(stage.epoch)?;
                     let graph = self.batch_graph(1)?;
                     dispatch_window_tiles(
                         graph,
@@ -4293,7 +4548,7 @@ impl ExecutionAdapter for VulkanAdapter {
                     let kernel = self.kernels["transform"].clone();
                     let context = self.context.clone();
                     let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
-                        self.active_dispatch_window()?;
+                        self.active_dispatch_window_for_slot(stage.epoch)?;
                     let graph = self.batch_graph(1)?;
                     dispatch_window_tiles(
                         graph,
@@ -4315,7 +4570,7 @@ impl ExecutionAdapter for VulkanAdapter {
                 let kernel = self.kernels["output"].clone();
                 let context = self.context.clone();
                 let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
-                    self.active_dispatch_window()?;
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let sentinel_fill = !striped;
                 match self.tail_fusion {
                     TailFusion::ScanTransformPack => {
@@ -8887,5 +9142,251 @@ mod tests {
         shell.adapter_mut().begin_stripe(stripe0).unwrap();
         drop(shell);
         assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
+    }
+
+    #[test]
+    fn striped_fir_filters_match_full_frame_across_boundaries_short_stripes_and_reflection() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut neg_stacked = super::super::grain_only_fixture();
+        neg_stacked.film_render.dir_couplers.active = false;
+        neg_stacked.film_render.grain.sublayers_active = false;
+        neg_stacked.camera.lens_blur_um = 1500.0;
+        neg_stacked.film_render.grain.active = true;
+        neg_stacked.film_render.grain.blur = 40.0;
+        neg_stacked.scanner.lens_blur = 40.0;
+        neg_stacked.scanner.unsharp_mask = [40.0, 0.75];
+
+        let mut pos_stacked = super::super::positive_fixture();
+        pos_stacked.debug.deactivate_spatial_effects = false;
+        pos_stacked.film_render.halation.active = false;
+        pos_stacked.camera.diffusion_filter.active = false;
+        pos_stacked.enlarger.diffusion_filter.active = false;
+        pos_stacked.print_render.glare.active = false;
+        pos_stacked.film_render.dir_couplers.active = false;
+        pos_stacked.film_render.grain.active = false;
+        pos_stacked.camera.lens_blur_um = 1500.0;
+        pos_stacked.scanner.lens_blur = 40.0;
+        pos_stacked.scanner.unsharp_mask = [40.0, 0.6];
+
+        let geometries = [(31usize, 53usize), (47usize, 39usize)];
+        // Include stripe_height=3 (shorter than cumulative support), 16 (boundary), 19 (odd).
+        let stripe_heights = [3usize, 16usize, 19usize];
+
+        for (label, params) in [("neg_stacked", &neg_stacked), ("pos_stacked", &pos_stacked)] {
+            for &(w, h) in &geometries {
+                // Place impulses at top edge (y=0,1), internal stripe boundary (y=15,16,17),
+                // and bottom edge (y=h-2, h-1) on a non-zero background.
+                let image = RgbImage::from_fn(w, h, |x, y| {
+                    let is_impulse = (x == w / 2 || x == 0 || x + 1 == w)
+                        && (y <= 1 || (15..=17).contains(&y) || y + 2 >= h);
+                    if is_impulse {
+                        [0.95, 0.85, 0.75]
+                    } else {
+                        [
+                            0.12 + 0.08 * ((x * 7 + y * 5) % 19) as f64 / 19.0,
+                            0.10 + 0.07 * ((x * 5 + y * 11) % 23) as f64 / 23.0,
+                            0.08 + 0.06 * ((x * 3 + y * 13) % 17) as f64 / 17.0,
+                        ]
+                    }
+                });
+                let full = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    params,
+                    42,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{label} {w}x{h} full failed: {e}"));
+                assert_eq!(
+                    full.report.schedule,
+                    crate::execution::ExecutionScheduleKind::FullFrame
+                );
+
+                for &stripe_height in &stripe_heights {
+                    let striped = simulate_with_schedule_override(
+                        context.clone(),
+                        &image,
+                        params,
+                        42,
+                        crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+                        false,
+                    )
+                    .unwrap_or_else(|e| panic!("{label} {w}x{h} sh={stripe_height} failed: {e}"));
+                    assert_eq!(
+                        striped.rgb8, full.rgb8,
+                        "{label} {w}x{h} sh={stripe_height} pixel mismatch"
+                    );
+                    match striped.report.schedule {
+                        crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
+                            stripe_height: actual_sh,
+                            cumulative_halo,
+                        } => {
+                            assert_eq!(actual_sh, stripe_height.min(h));
+                            assert!(cumulative_halo > 0);
+                        }
+                        other => panic!("expected StripedFiniteSupport, got {other:?}"),
+                    }
+                    assert_eq!(
+                        striped.report.stripe_count,
+                        h.div_ceil(stripe_height.min(h))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn striped_sensor_denoise_with_fixed_noise_matches_full_frame_and_global_estimate_stays_full_frame(
+    ) {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut manual_chroma = super::super::grain_only_fixture();
+        manual_chroma.film_render.dir_couplers.active = false;
+        manual_chroma.film_render.grain.active = false;
+        manual_chroma.camera.sensor_denoise = false;
+        manual_chroma.camera.sensor_chroma_denoise = 0.85;
+        manual_chroma.scanner.unsharp_mask = [40.0, 0.5];
+
+        let mut profile_auto = super::super::grain_only_fixture();
+        profile_auto.film_render.dir_couplers.active = false;
+        profile_auto.film_render.grain.active = false;
+        profile_auto.camera.sensor_denoise = true;
+        profile_auto.camera.sensor_denoise_noise_profile =
+            Some([2.0e-4, 1.0e-5, 1.8e-4, 9.0e-6, 2.5e-4, 1.2e-5]);
+
+        for (label, params) in [
+            ("manual_chroma", &manual_chroma),
+            ("profile_auto", &profile_auto),
+        ] {
+            for &(w, h) in &[(29usize, 47usize), (41usize, 35usize)] {
+                let image = RgbImage::from_fn(w, h, |x, y| {
+                    let spike = if (x == 0 || x == w / 2) && (y <= 1 || y == 16 || y + 2 >= h) {
+                        0.45
+                    } else {
+                        0.0
+                    };
+                    [
+                        0.15 + spike + 0.05 * ((x * 11 + y * 3) % 13) as f64 / 13.0,
+                        0.14 + 0.04 * ((x * 7 + y * 5) % 17) as f64 / 17.0,
+                        0.13 + spike * 0.5 + 0.06 * ((x * 5 + y * 9) % 19) as f64 / 19.0,
+                    ]
+                });
+                let full = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    params,
+                    11,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{label} {w}x{h} full failed: {e}"));
+
+                for &stripe_height in &[2usize, 16usize] {
+                    let striped = simulate_with_schedule_override(
+                        context.clone(),
+                        &image,
+                        params,
+                        11,
+                        crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+                        false,
+                    )
+                    .unwrap_or_else(|e| panic!("{label} {w}x{h} sh={stripe_height} failed: {e}"));
+                    assert_eq!(
+                        striped.rgb8, full.rgb8,
+                        "{label} {w}x{h} sh={stripe_height} pixel mismatch"
+                    );
+                }
+            }
+        }
+
+        // Global Laplacian-quantile estimate (`sensor_denoise = true` without noise profile)
+        // must reject striped execution and succeed in full-frame.
+        let mut global_auto = profile_auto;
+        global_auto.camera.sensor_denoise_noise_profile = None;
+        let image = RgbImage::filled(29, 37, [0.18, 0.18, 0.18]);
+        assert!(simulate_with_schedule_override(
+            context.clone(),
+            &image,
+            &global_auto,
+            11,
+            crate::execution::ScheduleOverride::ForceStriped { stripe_height: 8 },
+            false,
+        )
+        .is_err());
+        assert!(simulate_with_schedule_override(
+            context.clone(),
+            &image,
+            &global_auto,
+            11,
+            crate::execution::ScheduleOverride::ForceFullFrame,
+            false,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn striped_finite_support_print_glare_matches_full_frame_and_iir_rejects_striping() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let mut fir_glare = super::super::grain_only_fixture();
+        fir_glare.film_render.dir_couplers.active = false;
+        fir_glare.film_render.grain.active = false;
+        fir_glare.print_render.glare.active = true;
+        fir_glare.print_render.glare.percent = 12.0;
+        fir_glare.print_render.glare.roughness = 0.4;
+        fir_glare.print_render.glare.blur = 1.8;
+        fir_glare.scanner.unsharp_mask = [40.0, 0.5];
+
+        for &(w, h) in &[(31usize, 49usize), (43usize, 37usize)] {
+            let image = RgbImage::from_fn(w, h, |x, y| {
+                [
+                    0.18 + 0.12 * ((x * 7 + y * 3) % 19) as f64 / 19.0,
+                    0.16 + 0.10 * ((x * 5 + y * 11) % 23) as f64 / 23.0,
+                    0.14 + 0.08 * ((x * 3 + y * 13) % 17) as f64 / 17.0,
+                ]
+            });
+            let full = simulate_with_schedule_override(
+                context.clone(),
+                &image,
+                &fir_glare,
+                23,
+                crate::execution::ScheduleOverride::ForceFullFrame,
+                false,
+            )
+            .unwrap();
+            for &stripe_height in &[3usize, 16usize] {
+                let striped = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    &fir_glare,
+                    23,
+                    crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+                    false,
+                )
+                .unwrap();
+                assert_eq!(
+                    striped.rgb8, full.rgb8,
+                    "fir glare {w}x{h} sh={stripe_height} pixel mismatch"
+                );
+            }
+        }
+
+        let mut iir_glare = fir_glare;
+        iir_glare.print_render.glare.blur = 4.0;
+        let image = RgbImage::filled(31, 49, [0.18, 0.18, 0.18]);
+        assert!(simulate_with_schedule_override(
+            context,
+            &image,
+            &iir_glare,
+            23,
+            crate::execution::ScheduleOverride::ForceStriped { stripe_height: 8 },
+            false,
+        )
+        .is_err());
     }
 }

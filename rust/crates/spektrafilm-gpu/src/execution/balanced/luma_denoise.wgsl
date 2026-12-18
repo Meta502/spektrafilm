@@ -21,6 +21,8 @@ fn main(
     @builtin(local_invocation_index) tid: u32,
 ) {
     let origin = vec2<u32>(tile_origin[0], tile_origin[1]);
+    let storage_origin = vec2<u32>(tile_origin[2], tile_origin[3]);
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
     let radius = i32(params.filters.z);
     let tiled = radius >= 0 && radius <= LUMA_MAX_TILED_RADIUS;
     let tile_dim = 8u + u32(max(radius, 0)) * 2u;
@@ -36,14 +38,20 @@ fn main(
         for (var idx = tid; idx < tile_pixels; idx += 64u) {
             let tx = i32(idx % tile_dim);
             let ty = i32(idx / tile_dim);
-            let x = reflect_index(tile_base.x + tx, w);
-            let y = reflect_index(tile_base.y + ty, h);
-            let sample = load_rgb(x, y);
-            if (finite_rgb(sample)) {
-                let sample_luma = luma(sample);
-                if (finite_value(sample_luma)) {
-                    wg_luma_val[idx] = sample_luma;
-                    wg_luma_valid[idx] = 1u;
+            let raw_y = tile_base.y + ty;
+            if (raw_y >= i32(origin.y) - radius && raw_y < i32(limit.y) + radius) {
+                let x = reflect_index(tile_base.x + tx, w);
+                let y = reflect_index(raw_y, h) - storage_origin.y;
+                let sample = load_rgb(x, y);
+                if (finite_rgb(sample)) {
+                    let sample_luma = luma(sample);
+                    if (finite_value(sample_luma)) {
+                        wg_luma_val[idx] = sample_luma;
+                        wg_luma_valid[idx] = 1u;
+                    } else {
+                        wg_luma_val[idx] = 0.0;
+                        wg_luma_valid[idx] = 0u;
+                    }
                 } else {
                     wg_luma_val[idx] = 0.0;
                     wg_luma_valid[idx] = 0u;
@@ -57,11 +65,12 @@ fn main(
     }
 
     let absolute = absolute_pixel(workgroup, local, origin);
-    if (absolute.x >= params.width || absolute.y >= params.height) {
+    if (absolute.x >= limit.x || absolute.y >= limit.y) {
         return;
     }
-    let base = (absolute.y * params.width + absolute.x) * 3u;
-    let center = load_rgb(absolute.x, absolute.y);
+    let local_pos = local_pixel(absolute, storage_origin);
+    let base = (local_pos.y * params.width + local_pos.x) * 3u;
+    let center = load_rgb(local_pos.x, local_pos.y);
     if (!finite_rgb(center)) {
         store_rgb(base, center);
         return;
@@ -99,7 +108,7 @@ fn main(
         for (var dy = -radius; dy <= radius; dy += 1) {
             for (var dx = -radius; dx <= radius; dx += 1) {
                 let x = reflect_index(i32(absolute.x) + dx, i32(params.width));
-                let y = reflect_index(i32(absolute.y) + dy, i32(params.height));
+                let y = reflect_index(i32(absolute.y) + dy, i32(params.height)) - storage_origin.y;
                 let sample = load_rgb(x, y);
                 if (!finite_rgb(sample)) {
                     continue;
