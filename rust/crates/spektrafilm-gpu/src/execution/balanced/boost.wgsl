@@ -20,10 +20,13 @@ struct BoostParams {
 // [0..6]: max_raw, raw_x0, a, scale, inverse_max, mode
 // [8..264]: per-workgroup partial maxima
 @group(0) @binding(3) var<storage, read_write> boost_state: array<f32>;
+@group(0) @binding(4) var<storage, read> tile_origin: array<u32>;
 
 const OP_REDUCE_PASS1: u32 = 0u;
 const OP_APPLY: u32 = 1u;
 const OP_REDUCE_PASS2: u32 = 2u;
+const OP_REDUCE_INIT: u32 = 3u;
+const OP_REDUCE_PASS1_ACCUM: u32 = 4u;
 
 const MODE_COPY: f32 = 0.0;
 const MODE_ZERO: f32 = 1.0;
@@ -39,14 +42,25 @@ fn main(
     @builtin(local_invocation_index) tid: u32,
     @builtin(num_workgroups) num_groups: vec3<u32>,
 ) {
-    let sample_count = params.width * params.height * 3u;
-    if (params.operation == OP_REDUCE_PASS1) {
+    if (params.operation == OP_REDUCE_INIT) {
+        var idx = tid;
+        while (idx < params.partial_count) {
+            boost_state[8u + idx] = -3.402823466e38;
+            idx += 64u;
+        }
+        return;
+    }
+
+    if (params.operation == OP_REDUCE_PASS1 || params.operation == OP_REDUCE_PASS1_ACCUM) {
+        let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+        let active_rows = limit.y - tile_origin[1];
+        let stripe_samples = params.width * active_rows * 3u;
         let group_index = workgroup.y * num_groups.x + workgroup.x;
         let total_groups = num_groups.x * num_groups.y;
         let stride = total_groups * 64u;
         var local_max = -3.402823466e38;
         var idx = group_index * 64u + tid;
-        while (idx < sample_count) {
+        while (idx < stripe_samples) {
             local_max = max(local_max, raw[idx]);
             idx += stride;
         }
@@ -58,7 +72,11 @@ fn main(
             }
         }
         if (tid == 0u) {
-            boost_state[8u + group_index] = wg_max[0];
+            if (params.operation == OP_REDUCE_PASS1_ACCUM) {
+                boost_state[8u + group_index] = max(boost_state[8u + group_index], wg_max[0]);
+            } else {
+                boost_state[8u + group_index] = wg_max[0];
+            }
         }
         return;
     }
@@ -114,12 +132,13 @@ fn main(
         return;
     }
 
-    let x = workgroup.x * 8u + local.x;
-    let y = workgroup.y * 8u + local.y;
-    if (x >= params.width || y >= params.height) {
+    let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+    if (absolute.x >= limit.x || absolute.y >= limit.y) {
         return;
     }
-    let base = (y * params.width + x) * 3u;
+    let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+    let base = (local_pos.y * params.width + local_pos.x) * 3u;
     let mode = boost_state[5];
     for (var channel = 0u; channel < 3u; channel += 1u) {
         let index = base + channel;

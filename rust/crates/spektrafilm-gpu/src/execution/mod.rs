@@ -25,13 +25,14 @@ pub(crate) const HOST_CONVERSION_SCRATCH_BYTES: u64 = 4096 * std::mem::size_of::
 /// The upload is reserved immediately after the decoded input so a shared
 /// input/canvas can release the decoded host image before the remaining
 /// full-frame buffers are allocated.
-const RESERVATION_ORDER: [&str; 9] = [
+const RESERVATION_ORDER: [&str; 10] = [
     "decoded_input",
     "host_staging",
     "prepared_recipe",
     "frame_local_device",
     "final_readback",
     "finite_support_scratch",
+    "reduction_scratch",
     "host_conversion_scratch",
     "runtime_native_reserve",
     "schedule_metadata",
@@ -1209,6 +1210,26 @@ fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<(u64, u64)
     Ok((retained, halo_maximum))
 }
 
+fn reduction_scratch_bytes(stages: &[StageContract]) -> Result<u64, PlanError> {
+    let mut total = 0u64;
+    if stages.iter().any(|stage| stage.name == "boost") {
+        let boost_bytes = checked_align(((8 + 256) * std::mem::size_of::<f32>()) as u64, 4096)?;
+        total = total
+            .checked_add(boost_bytes)
+            .ok_or(PlanError::AddressOverflow)?;
+    }
+    if stages
+        .iter()
+        .any(|stage| matches!(stage.name, "sensor_chroma_denoise" | "sensor_luma_denoise"))
+    {
+        let denoise_bytes = checked_align((1024 * std::mem::size_of::<f32>()) as u64, 4096)?;
+        total = total
+            .checked_add(denoise_bytes)
+            .ok_or(PlanError::AddressOverflow)?;
+    }
+    Ok(total)
+}
+
 fn is_striped_pointwise_eligible(request: &PlanRequest) -> bool {
     request.profile == PipelineProfile::MobileBalanced
         && request.shared_input_canvas
@@ -1218,7 +1239,15 @@ fn is_striped_pointwise_eligible(request: &PlanRequest) -> bool {
                 && stage.reduction_contract.is_none()
                 && matches!(
                     stage.name,
-                    "base" | "grain" | "print" | "scan" | "transform" | "output"
+                    "base"
+                        | "expose"
+                        | "boost"
+                        | "develop"
+                        | "grain"
+                        | "print"
+                        | "scan"
+                        | "transform"
+                        | "output"
                 )
         })
 }
@@ -1491,6 +1520,7 @@ fn resource_certificate(
     let halo_bytes = retained_scratch
         .checked_add(halo_single)
         .ok_or(PlanError::AddressOverflow)?;
+    let reduction_bytes = reduction_scratch_bytes(&request.stages)?;
     let mut violations = Vec::new();
     // Retained scratch is several distinct buffers; only the canvas and the
     // generic expanded-tile workspace are single allocations subject to
@@ -1654,6 +1684,7 @@ fn resource_certificate(
         ("host_staging", 0),
         ("final_readback", 0),
         ("finite_support_scratch", 0),
+        ("reduction_scratch", 0),
         ("runtime_native_reserve", 0),
         ("schedule_metadata", 0),
     ]);
@@ -1668,6 +1699,7 @@ fn resource_certificate(
     add_owner_bytes(&mut owner_bytes, "host_staging", upload_bytes)?;
     add_owner_bytes(&mut owner_bytes, "final_readback", final_readback_bytes)?;
     add_owner_bytes(&mut owner_bytes, "finite_support_scratch", halo_bytes)?;
+    add_owner_bytes(&mut owner_bytes, "reduction_scratch", reduction_bytes)?;
     add_owner_bytes(
         &mut owner_bytes,
         "schedule_metadata",
@@ -2359,7 +2391,7 @@ mod tests {
     }
 
     #[test]
-    fn pointwise_selects_striped_schedule_when_full_frame_exceeds_storage_range_and_excludes_boost()
+    fn pointwise_selects_striped_schedule_when_full_frame_exceeds_storage_range_and_includes_boost()
     {
         let mut req = request(1024, 256, pointwise_stages());
         req.shared_input_canvas = true;
@@ -2415,34 +2447,48 @@ mod tests {
         tiny_budget.budget = ResourceBudget::native_working_set(1024 * 1024);
         assert!(ExecutionPlanner::plan(tiny_budget).is_err());
 
-        // A Recipe with `boost` (global 2-pass max reduction) must NOT be
-        // admitted to StripedPointwise even when full-frame fails.
+        // A Recipe with `boost` (global 2-pass max reduction) is admitted to
+        // StripedPointwise and reserves reduction scratch.
         let mut boost_req = req;
         let mut expose = StageContract::spectral("expose");
         expose.output_domain = ImageDomain::FilmExposure;
         let mut boost = StageContract::pointwise("boost");
         boost.input_domain = ImageDomain::FilmExposure;
         boost.output_domain = ImageDomain::FilmExposure;
+        boost.preparation_lifetime = PreparationLifetime::RecipeLocal;
         let mut develop = StageContract::pointwise("develop");
         develop.input_domain = ImageDomain::FilmExposure;
         develop.output_domain = ImageDomain::FilmDensity;
+        develop.preparation_lifetime = PreparationLifetime::RecipeLocal;
         let mut scan = StageContract::pointwise("scan");
         scan.input_domain = ImageDomain::FilmDensity;
         scan.output_domain = ImageDomain::LinearXyz;
+        scan.preparation_lifetime = PreparationLifetime::RecipeLocal;
         let mut transform = StageContract::pointwise("transform");
         transform.input_domain = ImageDomain::LinearXyz;
         transform.output_domain = ImageDomain::EncodedRgb;
+        transform.preparation_lifetime = PreparationLifetime::RecipeLocal;
         let mut output = StageContract::pointwise("output");
         output.input_domain = ImageDomain::EncodedRgb;
         output.output_domain = ImageDomain::EncodedRgb;
         boost_req.stages = vec![expose, boost, develop, scan, transform, output];
-        assert!(ExecutionPlanner::plan(boost_req.clone()).is_err());
-        assert!(ExecutionPlanner::plan_with_override(
+        let boost_plan =
+            ExecutionPlanner::plan(boost_req.clone()).expect("boost pointwise should stripe");
+        assert!(matches!(
+            boost_plan.schedule(),
+            ExecutionScheduleKind::StripedPointwise { .. }
+        ));
+        assert!(boost_plan.certificate().owner_bytes["reduction_scratch"] > 0);
+        let forced_boost = ExecutionPlanner::plan_with_override(
             boost_req,
             FrameInputMemory::UnspecifiedSource,
             ScheduleOverride::ForceStriped { stripe_height: 64 },
         )
-        .is_err());
+        .expect("forced striped boost should fit");
+        assert_eq!(
+            forced_boost.schedule(),
+            ExecutionScheduleKind::StripedPointwise { stripe_height: 64 }
+        );
     }
 
     #[test]
