@@ -436,6 +436,25 @@ impl DiffusionFit {
                 .sum::<f64>()
     }
 
+    pub fn hierarchical_parent(&self, index: usize) -> Option<usize> {
+        let parent = index.checked_sub(1)?;
+        let factor = self.levels[index].factor;
+        let parent_factor = self.levels[parent].factor;
+        (factor > parent_factor && factor % parent_factor == 0).then_some(parent)
+    }
+
+    /// A stripe owns a direct-minification chunk by its first input row.
+    /// Keep the remaining input rows available to that chunk and keep the
+    /// native residual's two-pixel support available to reconstruction.
+    pub fn streaming_halo(&self) -> u32 {
+        self.levels
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.hierarchical_parent(*index).is_none())
+            .map(|(_, level)| level.factor.min(64) - 1)
+            .fold(RESIDUAL_RADIUS as u32, u32::max)
+    }
+
     pub fn scratch_bytes(&self) -> u64 {
         self.levels.iter().map(DiffusionLevel::scratch_bytes).sum()
     }

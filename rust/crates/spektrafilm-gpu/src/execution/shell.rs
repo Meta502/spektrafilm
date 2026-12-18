@@ -83,6 +83,10 @@ pub trait ExecutionAdapter {
     fn begin_striped_execution(&mut self) -> Result<(), ShellError> {
         Ok(())
     }
+    /// Prepare any device-resident inputs shared by the final stripe sweep.
+    fn prepare_striped_passes(&mut self, _plan: &ExecutionPlan) -> Result<(), ShellError> {
+        Ok(())
+    }
     fn begin_stripe(&mut self, _stripe: super::Stripe) -> Result<(), ShellError> {
         Ok(())
     }
@@ -260,6 +264,7 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
             } else {
                 self.validate_generation()?;
                 self.adapter.begin_striped_execution()?;
+                self.adapter.prepare_striped_passes(&self.plan)?;
                 let stripes = self.plan.stripes().to_vec();
                 for stripe in stripes {
                     self.validate_generation()?;

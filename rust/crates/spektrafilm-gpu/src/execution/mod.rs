@@ -766,15 +766,16 @@ impl ExecutionPlanner {
                         cert,
                     ),
                     Err(full_error) => {
-                        let layered_grain = request.stages.iter().any(|stage| {
-                            stage.name == "grain"
-                                && stage.persistent_plane == PersistentPlane::Scalar
+                        let permits_budget_fallback = request.stages.iter().any(|stage| {
+                            is_diffusion_stage(stage.name)
+                                || (stage.name == "grain"
+                                    && stage.persistent_plane == PersistentPlane::Scalar)
                         });
                         let permits_fallback = |error: &PlanError| {
                             matches!(
                                 error,
                                 PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge
-                            ) || (layered_grain
+                            ) || (permits_budget_fallback
                                 && matches!(error, PlanError::BudgetExceeded { .. }))
                         };
                         let can_fallback_to_striped = match &full_error {
@@ -1309,6 +1310,10 @@ fn compute_downstream_halos(
     Ok((downstream, cumulative))
 }
 
+fn is_diffusion_stage(name: &str) -> bool {
+    matches!(name, "camera_diffusion" | "enlarger_diffusion")
+}
+
 fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
     request.profile == PipelineProfile::MobileBalanced
         && !request.shared_input_canvas
@@ -1333,6 +1338,8 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
                         | "dir_tail"
                         | "develop_final"
                         | "base"
+                        | "camera_diffusion"
+                        | "enlarger_diffusion"
                         | "camera_lens_blur"
                         | "grain"
                         | "grain_blur"
@@ -1551,7 +1558,18 @@ fn resource_certificate(
             [upload_bytes, halo_single, packed_readback_bytes]
         }
     };
-    for largest_single_allocation in range_candidates {
+    // Each diffusion binding covers at most one slab. The per-stage scratch
+    // covers two slabs of all its levels, including their subview alignment.
+    let diffusion_slab_bound = request.stages.iter().try_fold(0u64, |bytes, stage| {
+        bytes
+            .checked_add(if is_diffusion_stage(stage.name) {
+                stage.finite_support_scratch_bytes.unwrap_or(0) / 2
+            } else {
+                0
+            })
+            .ok_or(PlanError::AddressOverflow)
+    })?;
+    for largest_single_allocation in range_candidates.into_iter().chain([diffusion_slab_bound]) {
         if largest_single_allocation > request.device.max_storage_buffer_range {
             append_plan_error(
                 &mut violations,
@@ -1634,6 +1652,21 @@ fn resource_certificate(
                         .div_ceil(8),
                     1,
                 ][axis] as u64,
+            };
+            // Striped diffusion still filters and hierarchically minifies
+            // complete coarse levels. Revision 1 decimates by at least four.
+            let groups = if matches!(schedule, ExecutionScheduleKind::StripedFiniteSupport { .. })
+                && is_diffusion_stage(stage.name)
+            {
+                groups.max(
+                    [
+                        request.geometry.width().div_ceil(32) as u64,
+                        request.geometry.height().div_ceil(32) as u64,
+                        1,
+                    ][axis],
+                )
+            } else {
+                groups
             };
             let maximum_groups = request.device.max_workgroup_count[axis];
             if groups > maximum_groups as u64 {
