@@ -461,6 +461,23 @@ pub enum ExecutionScheduleKind {
     },
 }
 
+impl ExecutionScheduleKind {
+    fn frame_plane_geometry(self, geometry: FrameGeometry) -> Result<FrameGeometry, PlanError> {
+        match self {
+            Self::StripedFiniteSupport {
+                stripe_height,
+                cumulative_halo,
+            } => {
+                let rows = stripe_height
+                    .saturating_add(cumulative_halo.saturating_mul(2))
+                    .min(geometry.height());
+                FrameGeometry::new(geometry.width(), rows)
+            }
+            _ => Ok(geometry),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stripe {
     pub index: usize,
@@ -945,8 +962,10 @@ fn validate_named_contract(stage: &StageContract) -> Result<(), PlanError> {
                 && stage.preparation_lifetime == PreparationLifetime::RecipeLocal
         }
         "dir_gaussian" | "dir_tail" => {
-            stage.dependency == DependencyKind::FiniteSupport
-                && stage.input_domain == ImageDomain::FilmDensity
+            matches!(
+                stage.dependency,
+                DependencyKind::FiniteSupport | DependencyKind::AxisRecurrence
+            ) && stage.input_domain == ImageDomain::FilmDensity
                 && stage.output_domain == ImageDomain::FilmDensity
                 && stage.preparation_lifetime == PreparationLifetime::RecipeLocal
                 && stage.finite_support_scratch_bytes == Some(0)
@@ -1095,10 +1114,10 @@ fn validate_stages(stages: &[StageContract]) -> Result<(), PlanError> {
         if !names.insert(stage.name) {
             errors.push(PlanError::DuplicateStageName);
         }
-        if matches!(
-            stage.dependency,
-            DependencyKind::AxisRecurrence | DependencyKind::GlobalTransform
-        ) {
+        if stage.dependency == DependencyKind::GlobalTransform
+            || (stage.dependency == DependencyKind::AxisRecurrence
+                && !matches!(stage.name, "dir_gaussian" | "dir_tail"))
+        {
             errors.push(PlanError::UnsupportedDependency);
             continue;
         }
@@ -1258,6 +1277,7 @@ fn compute_downstream_halos(
 ) -> Result<(Vec<usize>, usize), PlanError> {
     let mut downstream = vec![0usize; stages.len()];
     let mut cumulative = 0usize;
+    let mut dir_tail_halo = 0;
     for (index, stage) in stages.iter().enumerate().rev() {
         downstream[index] = cumulative;
         let halo = if stage.name == "print_glare" {
@@ -1265,8 +1285,14 @@ fn compute_downstream_halos(
         } else {
             stage.finite_support_halo.unwrap_or(0) as usize
         };
+        // Both DIR filters read the raw correction. The tail accumulates
+        // into the Gaussian's output rows, so the source needs their maximum radius.
+        if stage.name == "dir_tail" && index > 0 && stages[index - 1].name == "dir_gaussian" {
+            dir_tail_halo = halo;
+            continue;
+        }
         cumulative = cumulative
-            .checked_add(halo)
+            .checked_add(halo.max(std::mem::take(&mut dir_tail_halo)))
             .ok_or(PlanError::AddressOverflow)?;
     }
     Ok((downstream, cumulative))
@@ -1277,7 +1303,11 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
         && !request.shared_input_canvas
         && !request.sensor_denoise_global_estimate
         && request.stages.iter().all(|stage| {
-            stage.persistent_plane == PersistentPlane::None
+            let dir_plane_user =
+                matches!(stage.name, "dir_gaussian" | "dir_tail" | "develop_final")
+                    && stage.persistent_plane == PersistentPlane::Rgb;
+            (stage.persistent_plane == PersistentPlane::None || dir_plane_user)
+                && stage.dependency != DependencyKind::AxisRecurrence
                 && stage.reduction_contract.is_none()
                 && (matches!(
                     stage.name,
@@ -1285,6 +1315,10 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
                         | "sensor_luma_denoise"
                         | "expose"
                         | "develop"
+                        | "dir_correction"
+                        | "dir_gaussian"
+                        | "dir_tail"
+                        | "develop_final"
                         | "base"
                         | "camera_lens_blur"
                         | "grain"
@@ -1443,28 +1477,8 @@ fn resource_certificate(
     schedule: ExecutionScheduleKind,
 ) -> Result<ResourceCertificate, PlanError> {
     let pixels = request.geometry.pixels() as u64;
-    let canvas_bytes = match schedule {
-        ExecutionScheduleKind::FullFrame | ExecutionScheduleKind::StripedPointwise { .. } => {
-            PersistentPlane::Rgb.certified_bytes(request.geometry)?
-        }
-        ExecutionScheduleKind::StripedFiniteSupport {
-            stripe_height,
-            cumulative_halo,
-        } => {
-            let max_rows = stripe_height
-                .saturating_add(cumulative_halo.saturating_mul(2))
-                .min(request.geometry.height());
-            let row_pixels = (request.geometry.width() as u64)
-                .checked_mul(max_rows as u64)
-                .ok_or(PlanError::AddressOverflow)?;
-            checked_align(
-                row_pixels
-                    .checked_mul(12)
-                    .ok_or(PlanError::AddressOverflow)?,
-                256,
-            )?
-        }
-    };
+    let plane_geometry = schedule.frame_plane_geometry(request.geometry)?;
+    let canvas_bytes = PersistentPlane::Rgb.certified_bytes(plane_geometry)?;
     let rgb_f32_bytes = pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?;
     let rgb_f64_bytes = pixels.checked_mul(24).ok_or(PlanError::AddressOverflow)?;
     let (decoded_input_bytes, f64_bytes, source_preparation_bytes) = match input {
@@ -1485,17 +1499,7 @@ fn resource_certificate(
             as u64)
             .checked_mul(stripe_height.min(request.geometry.height()) as u64)
             .ok_or(PlanError::AddressOverflow)?,
-        ExecutionScheduleKind::StripedFiniteSupport {
-            stripe_height,
-            cumulative_halo,
-        } => {
-            let max_rows = stripe_height
-                .saturating_add(cumulative_halo.saturating_mul(2))
-                .min(request.geometry.height());
-            (request.geometry.width() as u64)
-                .checked_mul(max_rows as u64)
-                .ok_or(PlanError::AddressOverflow)?
-        }
+        ExecutionScheduleKind::StripedFiniteSupport { .. } => plane_geometry.pixels() as u64,
     };
     let upload_bytes = checked_align(
         upload_pixels
@@ -1665,7 +1669,7 @@ fn resource_certificate(
         .max()
         .unwrap_or_default();
     let canvases = if request.shared_input_canvas { 0 } else { 2 };
-    let persistent_bytes = persistent_plane.certified_bytes(request.geometry)?;
+    let persistent_bytes = persistent_plane.certified_bytes(plane_geometry)?;
     let device_bytes = canvas_bytes
         .checked_mul(canvases)
         .and_then(|bytes| bytes.checked_add(persistent_bytes))

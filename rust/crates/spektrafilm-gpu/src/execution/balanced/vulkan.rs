@@ -501,32 +501,6 @@ fn required<T>(value: Option<T>, name: &str) -> std::result::Result<T, ShellErro
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_planned_tiles(
-    graph: &mut ComputeGraph<'_>,
-    context: &GpuContext,
-    kernel: &Kernel,
-    resources: &[&Arc<GpuBuffer>],
-    geometry: FrameGeometry,
-    stage: &PlannedStage,
-    schedule_tiles: &[Tile],
-    origins: &[Arc<GpuBuffer>],
-) -> std::result::Result<(), ShellError> {
-    dispatch_window_tiles(
-        graph,
-        context,
-        kernel,
-        resources,
-        geometry.width(),
-        geometry.height(),
-        stage,
-        schedule_tiles,
-        origins,
-        origins.first(),
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn dispatch_window_tiles(
     graph: &mut ComputeGraph<'_>,
     context: &GpuContext,
@@ -2396,8 +2370,12 @@ impl VulkanAdapter {
         plane: PersistentPlane,
     ) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
         let size_error = |error| ShellError::Adapter(format!("invalid frame plane: {error:?}"));
-        let bytes = plane.buffer_bytes(self.geometry).map_err(size_error)?;
-        let certified = plane.certified_bytes(self.geometry).map_err(size_error)?;
+        let geometry = self
+            .schedule
+            .frame_plane_geometry(self.geometry)
+            .map_err(size_error)?;
+        let bytes = plane.buffer_bytes(geometry).map_err(size_error)?;
+        let certified = plane.certified_bytes(geometry).map_err(size_error)?;
         let buffer = self
             .context
             .bounded_device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, certified)
@@ -2409,30 +2387,7 @@ impl VulkanAdapter {
         let mut total = 0u64;
         if !self.shared_input_canvas {
             for index in 0..2 {
-                let (canvas, actual) = match self.schedule {
-                    crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
-                        stripe_height,
-                        cumulative_halo,
-                    } => {
-                        let max_rows = stripe_height
-                            .saturating_add(cumulative_halo.saturating_mul(2))
-                            .min(self.geometry.height());
-                        let bytes =
-                            (self.geometry.width() * max_rows * 3 * std::mem::size_of::<f32>())
-                                as u64;
-                        let certified = bytes.div_ceil(256) * 256;
-                        let buffer = self
-                            .context
-                            .bounded_device_buffer(
-                                bytes,
-                                vk::BufferUsageFlags::STORAGE_BUFFER,
-                                certified,
-                            )
-                            .map_err(shell_error)?;
-                        self.own(buffer)?
-                    }
-                    _ => self.reserve_plane(PersistentPlane::Rgb)?,
-                };
+                let (canvas, actual) = self.reserve_plane(PersistentPlane::Rgb)?;
                 self.canvases[index] = Some(canvas);
                 total = total.checked_add(actual).ok_or_else(|| {
                     ShellError::Adapter("canvas allocation total overflow".to_string())
@@ -2458,14 +2413,16 @@ impl VulkanAdapter {
                 let rows = stripe_height.min(self.geometry.height());
                 (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
             }
-            crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
-                stripe_height,
-                cumulative_halo,
-            } => {
-                let rows = stripe_height
-                    .saturating_add(cumulative_halo.saturating_mul(2))
-                    .min(self.geometry.height());
-                (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
+            crate::execution::ExecutionScheduleKind::StripedFiniteSupport { .. } => {
+                let size_error =
+                    |error| ShellError::Adapter(format!("invalid stripe input: {error:?}"));
+                let geometry = self
+                    .schedule
+                    .frame_plane_geometry(self.geometry)
+                    .map_err(size_error)?;
+                PersistentPlane::Rgb
+                    .buffer_bytes(geometry)
+                    .map_err(size_error)?
             }
         };
         let buffer = self
@@ -3193,139 +3150,74 @@ impl VulkanAdapter {
             )));
         }
         let source = self.input_canvas(stage.epoch)?;
+        self.execute_prepared_filters(stage, &[prepared], source, destination)
+    }
+
+    fn execute_prepared_filters(
+        &mut self,
+        stage: &PlannedStage,
+        filters: &[PreparedSpatialFilter],
+        source: Arc<GpuBuffer>,
+        destination: Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
+        let name = stage.contract.name;
         let kernel = self
             .kernels
             .get(name)
             .cloned()
             .ok_or_else(|| ShellError::Adapter(format!("missing {name} kernel")))?;
-        if self.current_stripe.is_some() && !prepared.iir {
+        let passes = filters
+            .iter()
+            .map(|filter| filter.passes.len() + usize::from(filter.combine.is_some()))
+            .sum();
+        if self.current_stripe.is_some() {
+            if filters.iter().any(|filter| filter.iir) {
+                return Err(ShellError::Adapter(format!(
+                    "recursive {name} filter requires full lines"
+                )));
+            }
             let context = self.context.clone();
             let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
                 self.active_dispatch_window_for_slot(stage.epoch)?;
-            let needed = prepared.passes.len() + usize::from(prepared.combine.is_some());
-            let graph = self.batch_graph(needed)?;
-            for params in &prepared.passes {
-                dispatch_window_tiles(
-                    graph,
-                    &context,
+            let graph = self.batch_graph(passes)?;
+            for filter in filters {
+                for params in filter.passes.iter().chain(filter.combine.iter()) {
+                    dispatch_window_tiles(
+                        graph,
+                        &context,
+                        &kernel,
+                        &[params, &source, &scratch, &destination, &filter.taps],
+                        dispatch_width,
+                        dispatch_height,
+                        stage,
+                        &tiles,
+                        &origins,
+                        full_origin.as_ref(),
+                        striped,
+                    )?;
+                }
+            }
+        } else {
+            let origin = if let Some(mid) = self.midgray_origin.clone() {
+                mid
+            } else {
+                required(self.tile_origin_views.first().cloned(), "first tile origin")?
+            };
+            let geometry = self.geometry;
+            let graph = self.batch_graph(passes)?;
+            for filter in filters {
+                Self::dispatch_filter_into(
+                    geometry,
                     &kernel,
-                    &[params, &source, &scratch, &destination, &prepared.taps],
-                    dispatch_width,
-                    dispatch_height,
-                    stage,
-                    &tiles,
-                    &origins,
-                    full_origin.as_ref(),
-                    striped,
+                    filter,
+                    &source,
+                    &scratch,
+                    &destination,
+                    &origin,
+                    graph,
                 )?;
             }
-            if let Some(combine) = &prepared.combine {
-                dispatch_window_tiles(
-                    graph,
-                    &context,
-                    &kernel,
-                    &[combine, &source, &scratch, &destination, &prepared.taps],
-                    dispatch_width,
-                    dispatch_height,
-                    stage,
-                    &tiles,
-                    &origins,
-                    full_origin.as_ref(),
-                    striped,
-                )?;
-            }
-            return Ok(());
-        }
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
-        } else {
-            required(self.tile_origin_views.first().cloned(), "first tile origin")?
-        };
-        let geometry = self.geometry;
-        let needed = prepared.passes.len() + usize::from(prepared.combine.is_some());
-        let graph = self.batch_graph(needed)?;
-        Self::dispatch_filter_into(
-            geometry,
-            &kernel,
-            &prepared,
-            &source,
-            &scratch,
-            &destination,
-            &origin,
-            graph,
-        )
-    }
-
-    fn execute_dir_gaussian(
-        &mut self,
-        source: Arc<GpuBuffer>,
-    ) -> std::result::Result<(), ShellError> {
-        let prepared = required(self.dir_gaussian_filter.clone(), "DIR Gaussian filter")?;
-        // One reusable plane stores the combined correction. The Gaussian
-        // component overwrites it with weight (1 - tail_weight).
-        let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
-        let scratch = required(self.input.clone(), "spatial filter scratch")?;
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
-        } else {
-            required(self.tile_origin_views.first().cloned(), "first tile origin")?
-        };
-        let kernel = self
-            .kernels
-            .get("dir_gaussian")
-            .cloned()
-            .ok_or_else(|| ShellError::Adapter("missing dir_gaussian kernel".to_string()))?;
-        let geometry = self.geometry;
-        let graph = self.batch_graph(prepared.passes.len())?;
-        Self::dispatch_filter_into(
-            geometry,
-            &kernel,
-            &prepared,
-            &source,
-            &scratch,
-            &destination,
-            &origin,
-            graph,
-        )
-    }
-
-    fn execute_dir_tail(&mut self, source: Arc<GpuBuffer>) -> std::result::Result<(), ShellError> {
-        let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
-        let scratch = required(self.input.clone(), "spatial filter scratch")?;
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
-        } else {
-            required(self.tile_origin_views.first().cloned(), "first tile origin")?
-        };
-        if self.dir_tail_filters.is_empty() {
-            return Err(ShellError::Adapter(
-                "DIR tail stage has no fitted filters".to_string(),
-            ));
-        }
-        let kernel = self
-            .kernels
-            .get("dir_tail")
-            .cloned()
-            .ok_or_else(|| ShellError::Adapter("missing dir_tail kernel".to_string()))?;
-        let filters = self.dir_tail_filters.clone();
-        let geometry = self.geometry;
-        let passes = filters
-            .iter()
-            .map(|filter| filter.passes.len())
-            .sum::<usize>();
-        let graph = self.batch_graph(passes)?;
-        for filter in &filters {
-            Self::dispatch_filter_into(
-                geometry,
-                &kernel,
-                filter,
-                &source,
-                &scratch,
-                &destination,
-                &origin,
-                graph,
-            )?;
         }
         Ok(())
     }
@@ -4307,11 +4199,10 @@ impl ExecutionAdapter for VulkanAdapter {
                 let pre_dir = required(self.dir_pre_curves.clone(), "DIR pre-DIR curves")?;
                 let kernel = self.kernels["dir_correction"].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
@@ -4324,19 +4215,35 @@ impl ExecutionAdapter for VulkanAdapter {
                         &correction,
                         &correction,
                     ],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
-            "dir_gaussian" => {
+            "dir_gaussian" | "dir_tail" => {
+                // Correction replaces the initial density in place. Both
+                // filters read those rows without touching the exposure canvas.
                 let develop_epoch = required(self.develop_epoch, "develop epoch")?;
-                self.execute_dir_gaussian(self.canvas(develop_epoch)?)
-            }
-            "dir_tail" => {
-                let develop_epoch = required(self.develop_epoch, "develop epoch")?;
-                self.execute_dir_tail(self.canvas(develop_epoch)?)
+                let source = self.canvas(develop_epoch)?;
+                let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
+                let filters = if name == "dir_gaussian" {
+                    vec![required(
+                        self.dir_gaussian_filter.clone(),
+                        "DIR Gaussian filter",
+                    )?]
+                } else {
+                    self.dir_tail_filters.clone()
+                };
+                if filters.is_empty() {
+                    return Err(ShellError::Adapter(
+                        "DIR tail stage has no fitted filters".to_string(),
+                    ));
+                }
+                self.execute_prepared_filters(stage, &filters, source, destination)
             }
             "develop_final" => {
                 let params = required(self.dir_final_params.clone(), "DIR final params")?;
@@ -4344,6 +4251,8 @@ impl ExecutionAdapter for VulkanAdapter {
                 let exposure_epoch = develop_epoch.checked_sub(1).ok_or_else(|| {
                     ShellError::Adapter("DIR develop has no exposure producer".to_string())
                 })?;
+                // Final development can write in place over either source:
+                // each invocation reads its own exposure and correction first.
                 let exposure = self.canvas(exposure_epoch)?;
                 let raw = self.canvas(develop_epoch)?;
                 let table = required(self.table.clone(), "profile table")?;
@@ -4356,11 +4265,10 @@ impl ExecutionAdapter for VulkanAdapter {
                 };
                 let kernel = self.kernels["develop_final"].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window_for_slot(stage.epoch)?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
@@ -4373,10 +4281,13 @@ impl ExecutionAdapter for VulkanAdapter {
                         &destination,
                         &raw,
                     ],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "halation" => {
@@ -9296,6 +9207,244 @@ mod tests {
         shell.adapter_mut().begin_stripe(stripe0).unwrap();
         drop(shell);
         assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
+    }
+
+    #[test]
+    fn striped_dir_matches_full_frame_at_edges_and_seams() {
+        use crate::execution::{ExecutionScheduleKind, ExecutionShell, ScheduleOverride};
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        for (w, h, positive) in [(31, 53, true), (61, 47, false)] {
+            let geometry = FrameGeometry::new(w, h).unwrap();
+            for (gaussian_sigma, tail_decay, dir_halo) in
+                [(0.0, 0.0, 0), (1.5, 0.0, 5), (1.5, 0.8, 7)]
+            {
+                let mut params = super::super::dir_fixture(positive, true);
+                let pixel_um = params.camera.film_format_mm * 1000.0 / w.max(h) as f64;
+                let scanner_halo = if positive {
+                    0
+                } else {
+                    params.scanner.lens_blur = 0.95 * 2048.0 / w.max(h) as f64;
+                    4
+                };
+                let halo = dir_halo + scanner_halo;
+                let dir = &mut params.film_render.dir_couplers;
+                dir.diffusion_size_um = gaussian_sigma * pixel_um;
+                dir.diffusion_tail_um = tail_decay * pixel_um;
+                dir.diffusion_tail_weight = 0.4;
+                let recipe = BalancedRecipe::new(&params).unwrap();
+                let image = RgbImage::from_fn(w, h, |x, y| {
+                    if (x == 0 || x == w / 2 || x + 1 == w)
+                        && (y <= 3 || (15..=16).contains(&y) || y + 2 >= h)
+                    {
+                        [1.4, 0.6, 0.9]
+                    } else {
+                        [0.08 + (x * 7 % 19) as f64 / 70.0, 0.12, 0.18]
+                    }
+                });
+                let run = |schedule| {
+                    let plan = recipe
+                        .plan_for_input_with_override(
+                            geometry,
+                            DeviceFacts::from_context(&context),
+                            super::super::adaptive_budget(&context),
+                            42,
+                            crate::execution::FrameInputMemory::UnspecifiedSource,
+                            schedule,
+                        )
+                        .unwrap();
+                    let adapter = VulkanAdapter::new(
+                        context.clone(),
+                        recipe.clone(),
+                        image.clone(),
+                        &plan,
+                        42,
+                    )
+                    .unwrap();
+                    let mut shell = ExecutionShell::bind(adapter, &plan).unwrap();
+                    shell.prepare_stages().unwrap();
+                    let report = shell.execute_stages().unwrap();
+                    let rgb8 = shell.adapter_mut().read_output().unwrap();
+                    let mut status = [0; 4];
+                    shell
+                        .adapter()
+                        .readback_status
+                        .as_ref()
+                        .unwrap()
+                        .read_raw(&mut status)
+                        .unwrap();
+                    (plan, report, rgb8, status)
+                };
+                let (_, full, full_rgb8, full_status) = run(ScheduleOverride::ForceFullFrame);
+                let dir_stages = &full.stage_names[..full
+                    .stage_names
+                    .iter()
+                    .position(|name| *name == "develop_final")
+                    .unwrap()
+                    + 1];
+                let mut expected = vec!["expose", "develop", "dir_correction"];
+                if gaussian_sigma > 0.0 {
+                    expected.push("dir_gaussian");
+                }
+                if tail_decay > 0.0 {
+                    expected.push("dir_tail");
+                }
+                expected.push("develop_final");
+                assert_eq!(dir_stages, expected);
+                for stripe_height in [3, 16] {
+                    let (plan, striped, rgb8, status) =
+                        run(ScheduleOverride::ForceStriped { stripe_height });
+                    assert_eq!(striped.stage_names, full.stage_names);
+                    assert_eq!(
+                        striped.schedule,
+                        ExecutionScheduleKind::StripedFiniteSupport {
+                            stripe_height,
+                            cumulative_halo: halo,
+                        }
+                    );
+                    let interior = plan.stripes()[1];
+                    for (epoch, name) in dir_stages.iter().enumerate() {
+                        let stage_halo = match *name {
+                            "expose" | "develop" | "dir_correction" => halo,
+                            _ => scanner_halo,
+                        };
+                        assert_eq!(
+                            plan.stage_output_rows(interior, epoch),
+                            (
+                                interior.y0.saturating_sub(stage_halo),
+                                (interior.y1 + stage_halo).min(h),
+                            ),
+                            "{name}"
+                        );
+                    }
+                    assert_eq!(status, full_status);
+                    assert_eq!(
+                        rgb8, full_rgb8,
+                        "{w}x{h}, halo={halo}, stripe={stripe_height}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dir_striping_certifies_correction_memory_and_rejects_infeasible_plans() {
+        use crate::execution::{
+            ExecutionScheduleKind, ExecutionShell, FrameInputMemory, ResourceBudget,
+            ScheduleOverride,
+        };
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let geometry = FrameGeometry::new(131, 193).unwrap();
+        let mut params = super::super::dir_fixture(false, true);
+        let pixel_um = params.camera.film_format_mm * 1000.0 / 193.0;
+        params.film_render.dir_couplers.diffusion_size_um = 1.5 * pixel_um;
+        params.film_render.dir_couplers.diffusion_tail_um = 0.8 * pixel_um;
+        let recipe = BalancedRecipe::new(&params).unwrap();
+        let device = DeviceFacts::from_context(&context);
+        let mut constrained = device;
+        constrained.max_storage_buffer_range = 128 * 1024;
+        let budget = super::super::adaptive_budget(&context);
+        let full = recipe
+            .plan_with_budget(geometry, device, budget, 42)
+            .unwrap();
+        let striped = recipe
+            .plan_with_budget(geometry, constrained, budget, 42)
+            .unwrap();
+        assert_eq!(full.schedule(), ExecutionScheduleKind::FullFrame);
+        let ExecutionScheduleKind::StripedFiniteSupport {
+            stripe_height,
+            cumulative_halo: 7,
+        } = striped.schedule()
+        else {
+            panic!("unexpected schedule {:?}", striped.schedule());
+        };
+        assert_eq!(stripe_height, 64);
+        assert_eq!(striped.certificate().persistent_plane, PersistentPlane::Rgb);
+
+        let before = GpuContext::completed_submissions();
+        let too_small = ResourceBudget::native_working_set(1);
+        assert!(recipe
+            .plan_with_budget(geometry, constrained, too_small, 42)
+            .is_err());
+        for (sigma, decay, recursive_stage) in [(3.01, 0.8, "dir_gaussian"), (1.5, 1.2, "dir_tail")]
+        {
+            params.film_render.dir_couplers.diffusion_size_um = sigma * pixel_um;
+            params.film_render.dir_couplers.diffusion_tail_um = decay * pixel_um;
+            let recursive = BalancedRecipe::new(&params).unwrap();
+            let plan = recursive
+                .plan_with_budget(geometry, device, budget, 42)
+                .unwrap();
+            assert_eq!(plan.schedule(), ExecutionScheduleKind::FullFrame);
+            assert_eq!(
+                plan.stages()
+                    .iter()
+                    .find(|stage| stage.contract.name == recursive_stage)
+                    .unwrap()
+                    .contract
+                    .dependency,
+                crate::execution::DependencyKind::AxisRecurrence
+            );
+            assert!(recursive
+                .plan_with_budget(geometry, constrained, budget, 42)
+                .is_err());
+        }
+        assert_eq!(GpuContext::completed_submissions(), before);
+
+        // Bind using the adapter's real facts and the stripe height selected
+        // by the constrained planner above.
+        let striped_on_device = recipe
+            .plan_for_input_with_override(
+                geometry,
+                device,
+                budget,
+                42,
+                FrameInputMemory::UnspecifiedSource,
+                ScheduleOverride::ForceStriped { stripe_height },
+            )
+            .unwrap();
+        assert_eq!(
+            striped_on_device.certificate().owner_bytes,
+            striped.certificate().owner_bytes
+        );
+        let mut outputs = Vec::new();
+        for (plan, rows) in [(&full, 193), (&striped_on_device, 78)] {
+            let adapter = VulkanAdapter::new(
+                context.clone(),
+                recipe.clone(),
+                RgbImage::filled(131, 193, [0.16, 0.18, 0.21]),
+                plan,
+                42,
+            )
+            .unwrap();
+            let mut shell = ExecutionShell::bind(adapter, plan).unwrap();
+            let prepared = shell.prepare_stages().unwrap();
+            let logical_plane: u64 = 131 * rows * 12;
+            let certified_plane = logical_plane.div_ceil(256) * 256;
+            let observed_plane = shell
+                .adapter()
+                .persistent_frame
+                .as_ref()
+                .unwrap()
+                .allocated_bytes()
+                .unwrap();
+            let certified_frame = plan.certificate().owner_bytes["frame_local_device"];
+            let observed_frame = prepared.resources.actual_bytes["frame_local_device"];
+            assert_eq!(certified_frame, 3 * certified_plane);
+            assert!((logical_plane..=certified_plane).contains(&observed_plane));
+            assert!((3 * logical_plane..=certified_frame).contains(&observed_frame));
+            eprintln!(
+                "{} {:?}: frame_local_device certified {certified_frame}, observed {observed_frame}; RGB correction certified {certified_plane}, observed {observed_plane}",
+                context.info().name, plan.schedule(),
+            );
+            shell.execute_stages().unwrap();
+            outputs.push(shell.adapter_mut().read_output().unwrap());
+        }
+        assert_eq!(outputs[0], outputs[1]);
     }
 
     #[test]
