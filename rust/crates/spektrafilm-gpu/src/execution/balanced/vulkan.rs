@@ -526,6 +526,15 @@ fn dispatch_planned_tiles(
     )
 }
 
+type DispatchWindow = (
+    usize,
+    usize,
+    Vec<Tile>,
+    Vec<Arc<GpuBuffer>>,
+    Option<Arc<GpuBuffer>>,
+    bool,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_window_tiles(
     graph: &mut ComputeGraph<'_>,
@@ -2396,8 +2405,12 @@ impl VulkanAdapter {
         plane: PersistentPlane,
     ) -> std::result::Result<(Arc<GpuBuffer>, u64), ShellError> {
         let size_error = |error| ShellError::Adapter(format!("invalid frame plane: {error:?}"));
-        let bytes = plane.buffer_bytes(self.geometry).map_err(size_error)?;
-        let certified = plane.certified_bytes(self.geometry).map_err(size_error)?;
+        let geometry = self
+            .schedule
+            .canvas_geometry(self.geometry)
+            .map_err(size_error)?;
+        let bytes = plane.buffer_bytes(geometry).map_err(size_error)?;
+        let certified = plane.certified_bytes(geometry).map_err(size_error)?;
         let buffer = self
             .context
             .bounded_device_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, certified)
@@ -2409,30 +2422,7 @@ impl VulkanAdapter {
         let mut total = 0u64;
         if !self.shared_input_canvas {
             for index in 0..2 {
-                let (canvas, actual) = match self.schedule {
-                    crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
-                        stripe_height,
-                        cumulative_halo,
-                    } => {
-                        let max_rows = stripe_height
-                            .saturating_add(cumulative_halo.saturating_mul(2))
-                            .min(self.geometry.height());
-                        let bytes =
-                            (self.geometry.width() * max_rows * 3 * std::mem::size_of::<f32>())
-                                as u64;
-                        let certified = bytes.div_ceil(256) * 256;
-                        let buffer = self
-                            .context
-                            .bounded_device_buffer(
-                                bytes,
-                                vk::BufferUsageFlags::STORAGE_BUFFER,
-                                certified,
-                            )
-                            .map_err(shell_error)?;
-                        self.own(buffer)?
-                    }
-                    _ => self.reserve_plane(PersistentPlane::Rgb)?,
-                };
+                let (canvas, actual) = self.reserve_plane(PersistentPlane::Rgb)?;
                 self.canvases[index] = Some(canvas);
                 total = total.checked_add(actual).ok_or_else(|| {
                     ShellError::Adapter("canvas allocation total overflow".to_string())
@@ -2458,14 +2448,18 @@ impl VulkanAdapter {
                 let rows = stripe_height.min(self.geometry.height());
                 (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
             }
-            crate::execution::ExecutionScheduleKind::StripedFiniteSupport {
-                stripe_height,
-                cumulative_halo,
-            } => {
-                let rows = stripe_height
-                    .saturating_add(cumulative_halo.saturating_mul(2))
-                    .min(self.geometry.height());
-                (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
+            crate::execution::ExecutionScheduleKind::StripedFiniteSupport { .. } => {
+                let geometry = self
+                    .schedule
+                    .canvas_geometry(self.geometry)
+                    .map_err(|error| {
+                        ShellError::Adapter(format!("invalid stripe upload geometry: {error:?}"))
+                    })?;
+                PersistentPlane::Rgb
+                    .buffer_bytes(geometry)
+                    .map_err(|error| {
+                        ShellError::Adapter(format!("invalid stripe upload size: {error:?}"))
+                    })?
             }
         };
         let buffer = self
@@ -3341,20 +3335,60 @@ impl VulkanAdapter {
         // The uploaded frame is free after exposure/development; use it as the
         // summed layer accumulation plane instead of a second full-frame plane.
         let accumulated = required(self.input.clone(), "layered grain accumulation plane")?;
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
-        } else {
-            required(self.tile_origin_views.first().cloned(), "first tile origin")?
-        };
         let grain_kernel = self
             .kernels
             .get("grain")
             .cloned()
             .ok_or_else(|| ShellError::Adapter("missing layered grain kernel".to_string()))?;
         let filter_kernel = self.kernels.get("grain_layers_filter").cloned();
-        let geometry = self.geometry;
-        let width = geometry.width();
-        let height = geometry.height();
+        let context = self.context.clone();
+        let output_window = self.active_dispatch_window_for_slot(stage.epoch)?;
+        // The preceding stage produced the complete dye-cloud support. Both
+        // FIR passes then write the output window, since vertical runs first.
+        let input_slot = stage
+            .epoch
+            .checked_sub(1)
+            .unwrap_or(self.downstream_halos.len());
+        let input_window = if stage.contract.finite_support_halo.unwrap_or(0) > 0 {
+            Some(self.active_dispatch_window_for_slot(input_slot)?)
+        } else {
+            None
+        };
+        let dispatch =
+            |graph: &mut ComputeGraph<'_>,
+             kernel: &Kernel,
+             bindings: &[&Arc<GpuBuffer>],
+             (width, height, tiles, origins, origin, striped): &DispatchWindow| {
+                dispatch_window_tiles(
+                    graph,
+                    &context,
+                    kernel,
+                    bindings,
+                    *width,
+                    *height,
+                    stage,
+                    tiles,
+                    origins,
+                    origin.as_ref(),
+                    *striped,
+                )
+            };
+        let grain_dispatch = |graph: &mut ComputeGraph<'_>, params, window| {
+            dispatch(
+                graph,
+                &grain_kernel,
+                &[
+                    params,
+                    &source,
+                    &work_a,
+                    &accumulated,
+                    &destination,
+                    &layered.layer_curves,
+                    &layered.axes,
+                ],
+                window,
+            )
+        };
         for channel in 0..3 {
             let mut channel_ops = 3 + usize::from(channel == 2);
             for layer in 0..3 {
@@ -3365,78 +3399,30 @@ impl VulkanAdapter {
             let graph = self.batch_graph(channel_ops)?;
             for layer in 0..3 {
                 let index = channel * 3 + layer;
-                graph
-                    .dispatch(
-                        &grain_kernel,
-                        &[
-                            &layered.generate[index],
-                            &source,
-                            &work_a,
-                            &accumulated,
-                            &destination,
-                            &layered.layer_curves,
-                            &layered.axes,
-                            &origin,
-                        ],
-                        width,
-                        height,
-                    )
-                    .map_err(shell_error)?;
-                if let Some(filter) = &layered.dye_filters[index] {
+                let filter = layered.dye_filters[index].as_ref();
+                let generate_window = filter.and(input_window.as_ref()).unwrap_or(&output_window);
+                grain_dispatch(graph, &layered.generate[index], generate_window)?;
+                if let Some(filter) = filter {
                     let filter_kernel = filter_kernel.as_ref().ok_or_else(|| {
                         ShellError::Adapter(
                             "layered grain dye filter has no prepared kernel".to_string(),
                         )
                     })?;
                     // Scalar 1-channel blur: A -> destination (scratch) -> A.
-                    Self::dispatch_filter_into(
-                        geometry,
-                        filter_kernel,
-                        filter,
-                        &work_a,
-                        &destination,
-                        &work_a,
-                        &origin,
-                        graph,
-                    )?;
-                    graph
-                        .dispatch(
-                            &grain_kernel,
-                            &[
-                                &layered.accumulate[index],
-                                &source,
-                                &work_a,
-                                &accumulated,
-                                &destination,
-                                &layered.layer_curves,
-                                &layered.axes,
-                                &origin,
-                            ],
-                            width,
-                            height,
-                        )
-                        .map_err(shell_error)?;
+                    for params in &filter.passes {
+                        dispatch(
+                            graph,
+                            filter_kernel,
+                            &[params, &work_a, &destination, &work_a, &filter.taps],
+                            &output_window,
+                        )?;
+                    }
+                    grain_dispatch(graph, &layered.accumulate[index], &output_window)?;
                 }
             }
             if channel == 2 {
                 // OP_LAYER_FINISH evaluates microstructure inline when `micro_active != 0`.
-                graph
-                    .dispatch(
-                        &grain_kernel,
-                        &[
-                            &layered.finish,
-                            &source,
-                            &work_a,
-                            &accumulated,
-                            &destination,
-                            &layered.layer_curves,
-                            &layered.axes,
-                            &origin,
-                        ],
-                        width,
-                        height,
-                    )
-                    .map_err(shell_error)?;
+                grain_dispatch(graph, &layered.finish, &output_window)?;
             }
             // Keep each submission bounded for mobile GPU watchdogs.
             self.maybe_flush_batch(false)?;
@@ -3516,17 +3502,7 @@ impl VulkanAdapter {
     fn active_dispatch_window_for_slot(
         &self,
         slot: usize,
-    ) -> std::result::Result<
-        (
-            usize,
-            usize,
-            Vec<Tile>,
-            Vec<Arc<GpuBuffer>>,
-            Option<Arc<GpuBuffer>>,
-            bool,
-        ),
-        ShellError,
-    > {
+    ) -> std::result::Result<DispatchWindow, ShellError> {
         if let Some(stripe) = self.current_stripe {
             if !self.stripe_stage_tiles.is_empty() {
                 let stage_tiles = self
@@ -5538,11 +5514,13 @@ mod tests {
         for (label, params, logical_frame, certified_frame) in cases {
             let recipe = BalancedRecipe::new(&params).unwrap();
             let plan_at = |budget| {
-                recipe.plan_with_budget(
+                recipe.plan_for_input_with_override(
                     geometry,
                     device,
                     crate::execution::ResourceBudget::native_working_set(budget),
                     seed,
+                    crate::execution::FrameInputMemory::UnspecifiedSource,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
                 )
             };
             let roomy = plan_at(512 * 1024 * 1024).unwrap();
@@ -5652,11 +5630,13 @@ mod tests {
         for (label, params, logical_frame, certified_frame) in cases {
             let recipe = BalancedRecipe::new(&params).unwrap();
             let plan_at = |budget| {
-                recipe.plan_with_budget(
+                recipe.plan_for_input_with_override(
                     geometry,
                     device,
                     crate::execution::ResourceBudget::native_working_set(budget),
                     seed,
+                    crate::execution::FrameInputMemory::UnspecifiedSource,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
                 )
             };
             let roomy = plan_at(512 * 1024 * 1024).unwrap();
@@ -9072,6 +9052,25 @@ mod tests {
         schedule_override: crate::execution::ScheduleOverride,
         unfused_tail: bool,
     ) -> Result<BalancedOutput> {
+        simulate_with_schedule_and_status(
+            context,
+            image,
+            parameters,
+            seed,
+            schedule_override,
+            unfused_tail,
+        )
+        .map(|(output, _)| output)
+    }
+
+    fn simulate_with_schedule_and_status(
+        context: Arc<GpuContext>,
+        image: &RgbImage,
+        parameters: &spektrafilm::RuntimePhotoParams,
+        seed: u64,
+        schedule_override: crate::execution::ScheduleOverride,
+        unfused_tail: bool,
+    ) -> Result<(BalancedOutput, [u32; 4])> {
         let recipe = super::super::BalancedRecipe::new(parameters)?;
         let geometry = input_geometry(image.width, image.height, image.data.len())?;
         let facts = DeviceFacts::from_context(&context);
@@ -9101,14 +9100,24 @@ mod tests {
             .map_err(|error| Error::Internal(format!("execute failed: {error:?}")))?;
         let adapter_name = shell.adapter().context.info().name.clone();
         let rgb8 = shell.adapter_mut().read_output()?;
-        Ok(BalancedOutput {
-            rgb8,
-            width: geometry.width(),
-            height: geometry.height(),
-            report,
-            adapter_name,
-            model_revision: MODEL_REVISION,
-        })
+        let mut status = [0; 4];
+        shell
+            .adapter()
+            .readback_status
+            .as_ref()
+            .unwrap()
+            .read_raw(&mut status)?;
+        Ok((
+            BalancedOutput {
+                rgb8,
+                width: geometry.width(),
+                height: geometry.height(),
+                report,
+                adapter_name,
+                model_revision: MODEL_REVISION,
+            },
+            status,
+        ))
     }
 
     #[test]
@@ -9296,6 +9305,144 @@ mod tests {
         shell.adapter_mut().begin_stripe(stripe0).unwrap();
         drop(shell);
         assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
+    }
+
+    #[test]
+    fn striped_layered_grain_matches_full_frame_across_effects_and_seeds() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        use crate::execution::{ExecutionScheduleKind, ScheduleOverride};
+
+        for (width, height) in [(31, 53), (137, 39)] {
+            let image = RgbImage::from_fn(width, height, |x, y| {
+                [0.08 + x as f64 / 200.0, 0.10 + y as f64 / 200.0, 0.22]
+            });
+            for (dye, micro, post_blur) in [
+                (false, false, false),
+                (false, true, true),
+                (true, false, false),
+                (true, true, true),
+            ] {
+                let mut params = super::super::layered_grain_fixture();
+                params.film_render.dir_couplers.active = false;
+                let grain = &mut params.film_render.grain;
+                grain.blur_dye_clouds_um = if dye { 1600.0 } else { 0.0 };
+                grain.micro_structure = if micro { [4.0, 8000.0] } else { [0.0, 0.0] };
+                grain.blur = if post_blur { 40.0 } else { 0.0 };
+
+                let mut previous = None;
+                for seed in [42, 0x1234_5678_90ab_cdef] {
+                    let render = |schedule| {
+                        simulate_with_schedule_and_status(
+                            context.clone(), &image, &params, seed, schedule, false,
+                        )
+                        .unwrap_or_else(|e| panic!("{width}x{height}, dye={dye}, micro={micro}, post={post_blur}, seed={seed}, {schedule:?}: {e}"))
+                    };
+                    let (full, full_status) = render(ScheduleOverride::ForceFullFrame);
+                    for stripe_height in [3, 16, 19] {
+                        let (striped, striped_status) =
+                            render(ScheduleOverride::ForceStriped { stripe_height });
+                        let ExecutionScheduleKind::StripedFiniteSupport {
+                            cumulative_halo, ..
+                        } = striped.report.schedule
+                        else {
+                            panic!("expected finite-support stripes");
+                        };
+                        assert_eq!(cumulative_halo > 0, dye || post_blur);
+                        assert_eq!(striped.report.stripe_count, height.div_ceil(stripe_height));
+                        assert_eq!(striped_status, full_status);
+                        assert!(
+                            striped.rgb8 == full.rgb8,
+                            "{width}x{height}, dye={dye}, micro={micro}, post={post_blur}, seed={seed}, stripe={stripe_height}"
+                        );
+                    }
+                    if let Some(previous) = previous {
+                        assert_ne!(full.rgb8, previous, "seed must change the rendered grain");
+                    }
+                    previous = Some(full.rgb8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn striped_layered_grain_3072_memory_evidence() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        use crate::execution::{
+            ExecutionScheduleKind, FrameInputMemory, ResourceBudget, ScheduleOverride,
+        };
+
+        let geometry = FrameGeometry::new(3072, 2304).unwrap();
+        let mut params = super::super::layered_grain_fixture();
+        params.film_render.grain.blur_dye_clouds_um = 24.0;
+        params.film_render.grain.micro_structure = [0.2, 30.0];
+        params.film_render.grain.blur = 1.2;
+        let recipe = BalancedRecipe::new(&params).unwrap();
+        let seed = 42;
+        let input = [0.2f32, 0.16, 0.28].repeat(geometry.pixels());
+
+        let render = |schedule_override| {
+            let before = GpuContext::allocation_stats().live_bytes;
+            let plan = recipe
+                .plan_for_input_with_override(
+                    geometry,
+                    DeviceFacts::from_context(&context),
+                    ResourceBudget::native_working_set(512 * 1024 * 1024),
+                    seed,
+                    FrameInputMemory::DirectF32 {
+                        bytes: (input.len() * 4) as u64,
+                    },
+                    schedule_override,
+                )
+                .unwrap();
+            let adapter =
+                VulkanAdapter::new_f32(context.clone(), recipe.clone(), input.clone(), &plan, seed)
+                    .unwrap();
+            let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+            let report = shell.prepare_stages().unwrap();
+            let device_peak = GpuContext::allocation_stats().live_bytes - before;
+            let rows = match plan.schedule() {
+                ExecutionScheduleKind::FullFrame => geometry.height(),
+                ExecutionScheduleKind::StripedFiniteSupport {
+                    stripe_height,
+                    cumulative_halo,
+                } => {
+                    assert!(cumulative_halo > 0);
+                    stripe_height + 2 * cumulative_halo
+                }
+                other => panic!("unexpected grain schedule {other:?}"),
+            };
+            let pixels = (geometry.width() * rows) as u64;
+            let frame_local = report.resources.actual_bytes["frame_local_device"];
+            let upload = report.resources.actual_bytes["host_staging"];
+            assert_eq!(frame_local, pixels * (2 * 12 + 4));
+            assert_eq!(
+                frame_local,
+                report.resources.predicted_bytes["frame_local_device"]
+            );
+            assert_eq!(upload, pixels * 12);
+            assert_eq!(upload, report.resources.predicted_bytes["host_staging"]);
+            shell.execute_stages().unwrap();
+            let rgb8 = shell.adapter_mut().read_output().unwrap();
+            assert_eq!(
+                GpuContext::allocation_stats().live_bytes - before,
+                device_peak
+            );
+            eprintln!(
+                "{} {:?}: {rows} allocated rows, frame-local {frame_local} B, upload {upload} B, total Vulkan buffers {device_peak} B",
+                context.info().name, plan.schedule()
+            );
+            (rgb8, frame_local, device_peak)
+        };
+        let (full, full_frame, full_device) = render(ScheduleOverride::ForceFullFrame);
+        let (striped, striped_frame, striped_device) =
+            render(ScheduleOverride::ForceStriped { stripe_height: 128 });
+        assert!(striped == full, "3072x2304 RGB8 mismatch");
+        assert!(striped_frame < full_frame / 4);
+        assert!(striped_device < full_device / 4);
     }
 
     #[test]

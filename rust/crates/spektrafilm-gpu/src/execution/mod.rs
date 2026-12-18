@@ -461,6 +461,23 @@ pub enum ExecutionScheduleKind {
     },
 }
 
+impl ExecutionScheduleKind {
+    fn canvas_geometry(self, geometry: FrameGeometry) -> Result<FrameGeometry, PlanError> {
+        if let Self::StripedFiniteSupport {
+            stripe_height,
+            cumulative_halo,
+        } = self
+        {
+            let rows = stripe_height
+                .saturating_add(cumulative_halo.saturating_mul(2))
+                .min(geometry.height());
+            FrameGeometry::new(geometry.width(), rows)
+        } else {
+            Ok(geometry)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stripe {
     pub index: usize,
@@ -749,12 +766,20 @@ impl ExecutionPlanner {
                         cert,
                     ),
                     Err(full_error) => {
+                        let layered_grain = request.stages.iter().any(|stage| {
+                            stage.name == "grain"
+                                && stage.persistent_plane == PersistentPlane::Scalar
+                        });
+                        let permits_fallback = |error: &PlanError| {
+                            matches!(
+                                error,
+                                PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge
+                            ) || (layered_grain
+                                && matches!(error, PlanError::BudgetExceeded { .. }))
+                        };
                         let can_fallback_to_striped = match &full_error {
-                            PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge => true,
-                            PlanError::Multiple(errs) => errs.iter().any(|e| {
-                                matches!(e, PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge)
-                            }),
-                            _ => false,
+                            PlanError::Multiple(errors) => errors.iter().any(permits_fallback),
+                            error => permits_fallback(error),
                         };
                         if can_fallback_to_striped {
                             if let Some((sched, stripes, cert)) =
@@ -1106,8 +1131,11 @@ fn validate_stages(stages: &[StageContract]) -> Result<(), PlanError> {
         if !domain_valid {
             errors.push(PlanError::InvalidDomainTransition);
         }
-        if matches!(stage.dependency, DependencyKind::FiniteSupport)
-            != stage.finite_support_halo.is_some()
+        let requires_halo = stage.dependency == DependencyKind::FiniteSupport;
+        let allows_halo = requires_halo
+            || (stage.name == "grain" && stage.persistent_plane == PersistentPlane::Scalar);
+        if (requires_halo && stage.finite_support_halo.is_none())
+            || (!allows_halo && stage.finite_support_halo.is_some())
         {
             errors.push(PlanError::InvalidFiniteSupport);
         }
@@ -1277,7 +1305,8 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
         && !request.shared_input_canvas
         && !request.sensor_denoise_global_estimate
         && request.stages.iter().all(|stage| {
-            stage.persistent_plane == PersistentPlane::None
+            (stage.persistent_plane == PersistentPlane::None
+                || (stage.name == "grain" && stage.persistent_plane == PersistentPlane::Scalar))
                 && stage.reduction_contract.is_none()
                 && (matches!(
                     stage.name,
@@ -1443,28 +1472,8 @@ fn resource_certificate(
     schedule: ExecutionScheduleKind,
 ) -> Result<ResourceCertificate, PlanError> {
     let pixels = request.geometry.pixels() as u64;
-    let canvas_bytes = match schedule {
-        ExecutionScheduleKind::FullFrame | ExecutionScheduleKind::StripedPointwise { .. } => {
-            PersistentPlane::Rgb.certified_bytes(request.geometry)?
-        }
-        ExecutionScheduleKind::StripedFiniteSupport {
-            stripe_height,
-            cumulative_halo,
-        } => {
-            let max_rows = stripe_height
-                .saturating_add(cumulative_halo.saturating_mul(2))
-                .min(request.geometry.height());
-            let row_pixels = (request.geometry.width() as u64)
-                .checked_mul(max_rows as u64)
-                .ok_or(PlanError::AddressOverflow)?;
-            checked_align(
-                row_pixels
-                    .checked_mul(12)
-                    .ok_or(PlanError::AddressOverflow)?,
-                256,
-            )?
-        }
-    };
+    let canvas_geometry = schedule.canvas_geometry(request.geometry)?;
+    let canvas_bytes = PersistentPlane::Rgb.certified_bytes(canvas_geometry)?;
     let rgb_f32_bytes = pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?;
     let rgb_f64_bytes = pixels.checked_mul(24).ok_or(PlanError::AddressOverflow)?;
     let (decoded_input_bytes, f64_bytes, source_preparation_bytes) = match input {
@@ -1485,17 +1494,7 @@ fn resource_certificate(
             as u64)
             .checked_mul(stripe_height.min(request.geometry.height()) as u64)
             .ok_or(PlanError::AddressOverflow)?,
-        ExecutionScheduleKind::StripedFiniteSupport {
-            stripe_height,
-            cumulative_halo,
-        } => {
-            let max_rows = stripe_height
-                .saturating_add(cumulative_halo.saturating_mul(2))
-                .min(request.geometry.height());
-            (request.geometry.width() as u64)
-                .checked_mul(max_rows as u64)
-                .ok_or(PlanError::AddressOverflow)?
-        }
+        ExecutionScheduleKind::StripedFiniteSupport { .. } => canvas_geometry.pixels() as u64,
     };
     let upload_bytes = checked_align(
         upload_pixels
@@ -1665,7 +1664,7 @@ fn resource_certificate(
         .max()
         .unwrap_or_default();
     let canvases = if request.shared_input_canvas { 0 } else { 2 };
-    let persistent_bytes = persistent_plane.certified_bytes(request.geometry)?;
+    let persistent_bytes = persistent_plane.certified_bytes(canvas_geometry)?;
     let device_bytes = canvas_bytes
         .checked_mul(canvases)
         .and_then(|bytes| bytes.checked_add(persistent_bytes))

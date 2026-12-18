@@ -256,8 +256,11 @@ fn main(
     @builtin(local_invocation_id) local: vec3<u32>,
 ) {
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-    let pixel = absolute.y * params.width + absolute.x;
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+    if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+    let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+    let pixel = local_pos.y * params.width + local_pos.x;
+    let rng_pixel = absolute.y * params.width + absolute.x;
     let base = pixel * 3u;
 
     if (params.operation == OP_LAYER_GENERATE
@@ -270,7 +273,7 @@ fn main(
         if (finite_value(x)) {
             let density = interp_layer(x, channel, sublayer) + params.minimum;
             var valid = true;
-            let value = particle_density(density, channel, sublayer, pixel, &valid);
+            let value = particle_density(density, channel, sublayer, rng_pixel, &valid);
             if (valid
                 && params.particles > 0.0 && finite_value(params.particles)
                 && params.maximum > 0.0 && finite_value(params.maximum)

@@ -247,9 +247,27 @@ impl BalancedRecipe {
         if self.parameters.film_render.grain.active {
             let mut grain = StageContract::absolute_stochastic("grain");
             if self.parameters.film_render.grain.sublayers_active {
-                // Layered grain keeps one persistent full-frame plane (A) and
-                // reuses the stage destination canvas as filter scratch.
+                // The output canvas doubles as scalar FIR scratch. Dye-cloud
+                // filters are independent, so the widest filter sets the input
+                // halo before per-channel accumulation and microstructure.
                 grain.persistent_plane = PersistentPlane::Scalar;
+                if self.parameters.film_render.grain.blur_dye_clouds_um > 0.0 {
+                    if let Some(layered) = layout::layered_grain(
+                        &self.parameters,
+                        geometry.width(),
+                        geometry.height(),
+                        seed,
+                    )? {
+                        let mut halo = 0;
+                        for sigma in layered.dye_sigmas.into_iter().flatten() {
+                            if let Some(spec) = filters::FilterSpec::new(sigma)? {
+                                halo = halo.max(spec.halo());
+                            }
+                        }
+                        grain.finite_support_halo = Some(halo);
+                        grain.finite_support_scratch_bytes = Some(0);
+                    }
+                }
             }
             stages.push(grain);
             if let Some(spec) = &grain_blur {
@@ -1649,11 +1667,13 @@ mod tests {
             for (label, params, expected) in &cases {
                 let recipe = BalancedRecipe::new(params).unwrap();
                 let plan_at = |budget| {
-                    recipe.plan_with_budget(
+                    recipe.plan_for_input_with_override(
                         geometry,
                         device,
                         ResourceBudget::native_working_set(budget),
                         3,
+                        FrameInputMemory::UnspecifiedSource,
+                        crate::execution::ScheduleOverride::ForceFullFrame,
                     )
                 };
                 let roomy = plan_at(1024 * 1024 * 1024).unwrap();
@@ -2483,7 +2503,7 @@ mod tests {
     }
 
     #[test]
-    fn dir_couplers_and_layered_grain_at_3072_are_rejected_by_the_envelope() {
+    fn isolated_layered_grain_at_3072_stripes_within_the_envelope() {
         let device = DeviceFacts {
             max_shared_memory_bytes: 64 * 1024,
             max_workgroup_invocations: 1024,
@@ -2491,18 +2511,32 @@ mod tests {
             max_workgroup_size: [256, 256, 64],
             max_storage_buffer_range: u32::MAX as u64,
         };
-        for (label, parameters) in [
-            ("DIR", dir_fixture(false, true)),
-            ("layered grain", layered_grain_fixture()),
-        ] {
-            let recipe = BalancedRecipe::new(&parameters).unwrap();
-            let error = recipe
-                .plan(FrameGeometry::new(3072, 2304).unwrap(), device, 1)
-                .expect_err("3072 non-pointwise plan must exceed the envelope");
-            let message = format!("{error:?}");
-            assert!(message.contains("3072x2304"), "{label}: {message}");
-            assert!(message.contains("256 MiB"), "{label}: {message}");
-        }
+        let geometry = FrameGeometry::new(3072, 2304).unwrap();
+        let grain = BalancedRecipe::new(&layered_grain_fixture()).unwrap();
+        let plan = grain
+            .plan_for_input(
+                geometry,
+                device,
+                ResourceBudget::native_working_set(WORKING_SET_BUDGET),
+                1,
+                FrameInputMemory::DirectF32 {
+                    bytes: (geometry.pixels() * 12) as u64,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            plan.schedule(),
+            crate::execution::ExecutionScheduleKind::StripedFiniteSupport { .. }
+        ));
+        assert_eq!(plan.certificate().persistent_plane, PersistentPlane::Scalar);
+        assert!(plan.certificate().total_predicted_bytes <= WORKING_SET_BUDGET);
+
+        let dir = BalancedRecipe::new(&dir_fixture(false, true)).unwrap();
+        let message = dir.plan(geometry, device, 1).unwrap_err().to_string();
+        assert!(
+            message.contains("3072x2304") && message.contains("256 MiB"),
+            "{message}"
+        );
     }
 
     #[test]
