@@ -68,8 +68,10 @@ fn main(
     }
 
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-    let base = (absolute.y * params.width + absolute.x) * 3u;
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+    if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+    let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+    let base = (local_pos.y * params.width + local_pos.x) * 3u;
     let cmy = vec3<f32>(input_rgb[base], input_rgb[base + 1u], input_rgb[base + 2u]);
     if (!finite(cmy.x) || !finite(cmy.y) || !finite(cmy.z)) {
         reject_pixel(base);

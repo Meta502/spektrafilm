@@ -442,6 +442,32 @@ pub struct EpochImageResult {
     pub estimated_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionScheduleKind {
+    FullFrame,
+    StripedPointwise { stripe_height: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stripe {
+    pub index: usize,
+    pub y0: usize,
+    pub y1: usize,
+}
+
+impl Stripe {
+    pub fn height(self) -> usize {
+        self.y1 - self.y0
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleOverride {
+    ForceFullFrame,
+    ForceStriped { stripe_height: usize },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionPlan {
     geometry: FrameGeometry,
@@ -452,6 +478,8 @@ pub struct ExecutionPlan {
     cross_epoch_results: Vec<EpochImageResult>,
     certificate: ResourceCertificate,
     shared_input_canvas: bool,
+    schedule: ExecutionScheduleKind,
+    stripes: Vec<Stripe>,
 }
 
 impl ExecutionPlan {
@@ -486,6 +514,21 @@ impl ExecutionPlan {
     pub fn shared_input_canvas(&self) -> bool {
         self.shared_input_canvas
     }
+
+    pub fn schedule(&self) -> ExecutionScheduleKind {
+        self.schedule
+    }
+
+    pub fn stripes(&self) -> &[Stripe] {
+        &self.stripes
+    }
+
+    pub fn retains_decoded_input(&self) -> bool {
+        matches!(
+            self.schedule,
+            ExecutionScheduleKind::StripedPointwise { .. }
+        )
+    }
 }
 
 pub struct ExecutionPlanner;
@@ -498,6 +541,29 @@ impl ExecutionPlanner {
     pub fn plan_with_input(
         request: PlanRequest,
         input: FrameInputMemory,
+    ) -> Result<ExecutionPlan, PlanError> {
+        Self::plan_with_schedule(request, input, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_with_override(
+        request: PlanRequest,
+        input: FrameInputMemory,
+        schedule_override: ScheduleOverride,
+    ) -> Result<ExecutionPlan, PlanError> {
+        let override_arg = match schedule_override {
+            ScheduleOverride::ForceFullFrame => Some(ExecutionScheduleKind::FullFrame),
+            ScheduleOverride::ForceStriped { stripe_height } => {
+                Some(ExecutionScheduleKind::StripedPointwise { stripe_height })
+            }
+        };
+        Self::plan_with_schedule(request, input, override_arg)
+    }
+
+    fn plan_with_schedule(
+        request: PlanRequest,
+        input: FrameInputMemory,
+        forced_schedule: Option<ExecutionScheduleKind>,
     ) -> Result<ExecutionPlan, PlanError> {
         if request.model_revision != 1 {
             return Err(PlanError::UnsupportedModelRevision(request.model_revision));
@@ -514,25 +580,114 @@ impl ExecutionPlanner {
         if let Err(error) = validate_stages(&request.stages) {
             append_plan_error(&mut violations, error);
         }
-        let tile_count = request
+        let full_frame_tile_count = request
             .geometry
             .width()
             .div_ceil(TILE_WIDTH)
             .checked_mul(request.geometry.height().div_ceil(TILE_HEIGHT))
             .ok_or(PlanError::AddressOverflow)?;
-        let operation_count = tile_count
+        let full_frame_ops = full_frame_tile_count
             .checked_mul(request.stages.len())
             .ok_or(PlanError::AddressOverflow)?;
-        if operation_count > MAX_PLAN_TILES {
-            append_plan_error(&mut violations, PlanError::PlanTooLarge);
-        }
         if !violations.is_empty() {
-            if let Err(error) = resource_certificate(&request, tile_count, input) {
+            if full_frame_ops > MAX_PLAN_TILES {
+                append_plan_error(&mut violations, PlanError::PlanTooLarge);
+            }
+            if let Err(error) = resource_certificate(
+                &request,
+                full_frame_tile_count,
+                input,
+                ExecutionScheduleKind::FullFrame,
+            ) {
                 append_plan_error(&mut violations, error);
             }
             return Err(accumulated_errors(violations));
         }
-        let certificate = resource_certificate(&request, tile_count, input)?;
+
+        let (schedule, stripes, certificate) = match forced_schedule {
+            Some(ExecutionScheduleKind::FullFrame) => {
+                if full_frame_ops > MAX_PLAN_TILES {
+                    return Err(PlanError::PlanTooLarge);
+                }
+                let cert = resource_certificate(
+                    &request,
+                    full_frame_tile_count,
+                    input,
+                    ExecutionScheduleKind::FullFrame,
+                )?;
+                (ExecutionScheduleKind::FullFrame, Vec::new(), cert)
+            }
+            Some(ExecutionScheduleKind::StripedPointwise { stripe_height }) => {
+                if !is_striped_pointwise_eligible(&request) {
+                    return Err(PlanError::InvalidStageContract(request.stages[0].name));
+                }
+                if stripe_height == 0 {
+                    return Err(PlanError::ZeroDimension);
+                }
+                let clamped = stripe_height.min(request.geometry.height());
+                let stripes = generate_stripes(request.geometry, clamped);
+                let tile_count = stripes
+                    .len()
+                    .checked_mul(request.geometry.width().div_ceil(TILE_WIDTH))
+                    .ok_or(PlanError::AddressOverflow)?;
+                let ops = tile_count
+                    .checked_mul(request.stages.len())
+                    .ok_or(PlanError::AddressOverflow)?;
+                if ops > MAX_PLAN_TILES {
+                    return Err(PlanError::PlanTooLarge);
+                }
+                let sched = ExecutionScheduleKind::StripedPointwise {
+                    stripe_height: clamped,
+                };
+                let cert = resource_certificate(&request, tile_count, input, sched)?;
+                (sched, stripes, cert)
+            }
+            None => {
+                let full_frame_result = if full_frame_ops > MAX_PLAN_TILES {
+                    let mut errs = vec![PlanError::PlanTooLarge];
+                    if let Err(cert_err) = resource_certificate(
+                        &request,
+                        full_frame_tile_count,
+                        input,
+                        ExecutionScheduleKind::FullFrame,
+                    ) {
+                        append_plan_error(&mut errs, cert_err);
+                    }
+                    Err(accumulated_errors(errs))
+                } else {
+                    resource_certificate(
+                        &request,
+                        full_frame_tile_count,
+                        input,
+                        ExecutionScheduleKind::FullFrame,
+                    )
+                };
+                match full_frame_result {
+                    Ok(cert) => (ExecutionScheduleKind::FullFrame, Vec::new(), cert),
+                    Err(full_error) => {
+                        let can_fallback_to_striped = match &full_error {
+                            PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge => true,
+                            PlanError::Multiple(errs) => errs.iter().any(|e| {
+                                matches!(e, PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge)
+                            }),
+                            _ => false,
+                        };
+                        if can_fallback_to_striped {
+                            if let Some((sched, stripes, cert)) =
+                                select_striped_pointwise(&request, input)
+                            {
+                                (sched, stripes, cert)
+                            } else {
+                                return Err(full_error);
+                            }
+                        } else {
+                            return Err(full_error);
+                        }
+                    }
+                }
+            }
+        };
+
         let tiles = generate_tiles(request.geometry);
         let stages = request
             .stages
@@ -594,6 +749,8 @@ impl ExecutionPlanner {
             cross_epoch_results,
             certificate,
             shared_input_canvas: request.shared_input_canvas,
+            schedule,
+            stripes,
         })
     }
 }
@@ -964,10 +1121,82 @@ fn finite_support_workspace_bytes(stages: &[StageContract]) -> Result<(u64, u64)
     Ok((retained, halo_maximum))
 }
 
+fn is_striped_pointwise_eligible(request: &PlanRequest) -> bool {
+    request.profile == PipelineProfile::MobileBalanced
+        && request.shared_input_canvas
+        && request.stages.iter().all(|stage| {
+            stage.persistent_plane == PersistentPlane::None
+                && stage.finite_support_halo.is_none()
+                && stage.reduction_contract.is_none()
+                && matches!(
+                    stage.name,
+                    "base" | "grain" | "print" | "scan" | "transform" | "output"
+                )
+        })
+}
+
+fn generate_stripes(geometry: FrameGeometry, stripe_height: usize) -> Vec<Stripe> {
+    let mut stripes = Vec::new();
+    let mut y0 = 0;
+    let mut index = 0;
+    while y0 < geometry.height() {
+        let y1 = (y0 + stripe_height).min(geometry.height());
+        stripes.push(Stripe { index, y0, y1 });
+        y0 = y1;
+        index += 1;
+    }
+    stripes
+}
+
+fn select_striped_pointwise(
+    request: &PlanRequest,
+    input: FrameInputMemory,
+) -> Option<(ExecutionScheduleKind, Vec<Stripe>, ResourceCertificate)> {
+    if !is_striped_pointwise_eligible(request) {
+        return None;
+    }
+    let row_bytes = (request.geometry.width() as u64).checked_mul(12)?;
+    let aligned_limit = request
+        .device
+        .max_storage_buffer_range
+        .saturating_sub(request.device.max_storage_buffer_range % 256);
+    let max_rows_by_range = aligned_limit / row_bytes;
+    let max_rows_by_wg = (request.device.max_workgroup_count[1] as u64).saturating_mul(8);
+    let max_stripe_rows = request.geometry.height().saturating_sub(1);
+    let cap = max_rows_by_range
+        .min(max_rows_by_wg)
+        .min(max_stripe_rows as u64) as usize;
+    if cap == 0 {
+        return None;
+    }
+    let candidate_height = if cap >= 8 { (cap / 8) * 8 } else { cap };
+    for stripe_height in [candidate_height, (candidate_height / 2).max(1), 1] {
+        let stripes = generate_stripes(request.geometry, stripe_height);
+        let Some(tile_count) = stripes
+            .len()
+            .checked_mul(request.geometry.width().div_ceil(TILE_WIDTH))
+        else {
+            continue;
+        };
+        let Some(ops) = tile_count.checked_mul(request.stages.len()) else {
+            continue;
+        };
+        if ops > MAX_PLAN_TILES {
+            continue;
+        }
+        let sched = ExecutionScheduleKind::StripedPointwise { stripe_height };
+        if let Ok(cert) = resource_certificate(request, tile_count, input, sched) {
+            return Some((sched, stripes, cert));
+        }
+    }
+    None
+}
+
 fn resource_certificate(
     request: &PlanRequest,
     tile_count: usize,
     input: FrameInputMemory,
+    schedule: ExecutionScheduleKind,
 ) -> Result<ResourceCertificate, PlanError> {
     let pixels = request.geometry.pixels() as u64;
     let canvas_bytes = PersistentPlane::Rgb.certified_bytes(request.geometry)?;
@@ -985,8 +1214,17 @@ fn resource_certificate(
             preparation_peak_bytes,
         ),
     };
+    let upload_pixels = match schedule {
+        ExecutionScheduleKind::FullFrame => pixels,
+        ExecutionScheduleKind::StripedPointwise { stripe_height } => (request.geometry.width()
+            as u64)
+            .checked_mul(stripe_height.min(request.geometry.height()) as u64)
+            .ok_or(PlanError::AddressOverflow)?,
+    };
     let upload_bytes = checked_align(
-        pixels.checked_mul(12).ok_or(PlanError::AddressOverflow)?,
+        upload_pixels
+            .checked_mul(12)
+            .ok_or(PlanError::AddressOverflow)?,
         256,
     )?;
     let packed_readback_bytes = checked_align(
@@ -1011,7 +1249,13 @@ fn resource_certificate(
     // generic expanded-tile workspace are single allocations subject to
     // maxStorageBufferRange. Comparing the summed scratch here would reject
     // valid combined diffusion+halation plans.
-    for largest_single_allocation in [canvas_bytes, halo_single] {
+    let range_candidates: [u64; 3] = match schedule {
+        ExecutionScheduleKind::FullFrame => [canvas_bytes, halo_single, packed_readback_bytes],
+        ExecutionScheduleKind::StripedPointwise { .. } => {
+            [upload_bytes, halo_single, packed_readback_bytes]
+        }
+    };
+    for largest_single_allocation in range_candidates {
         if largest_single_allocation > request.device.max_storage_buffer_range {
             append_plan_error(
                 &mut violations,
@@ -1065,14 +1309,24 @@ fn resource_certificate(
                     | "dir_gaussian"
                     | "dir_tail"
             );
-            let groups = if uses_full_frame_dispatch {
-                [
-                    request.geometry.width().div_ceil(8),
-                    request.geometry.height().div_ceil(8),
+            let groups = match schedule {
+                ExecutionScheduleKind::FullFrame => {
+                    if uses_full_frame_dispatch {
+                        [
+                            request.geometry.width().div_ceil(8),
+                            request.geometry.height().div_ceil(8),
+                            1,
+                        ][axis] as u64
+                    } else {
+                        [TILE_WIDTH.div_ceil(8), TILE_HEIGHT.div_ceil(8), 1][axis] as u64
+                    }
+                }
+                ExecutionScheduleKind::StripedPointwise { stripe_height } => [
+                    TILE_WIDTH.min(request.geometry.width()).div_ceil(8),
+                    stripe_height.min(request.geometry.height()).div_ceil(8),
                     1,
-                ][axis] as u64
-            } else {
-                [TILE_WIDTH.div_ceil(8), TILE_HEIGHT.div_ceil(8), 1][axis] as u64
+                ][axis]
+                    as u64,
             };
             let maximum_groups = request.device.max_workgroup_count[axis];
             if groups > maximum_groups as u64 {
@@ -1166,9 +1420,10 @@ fn resource_certificate(
             .checked_add(tile_count as u64)
             .ok_or(PlanError::AddressOverflow)?,
     )?;
+    let retains_decoded_input = matches!(schedule, ExecutionScheduleKind::StripedPointwise { .. });
     let execution_peak_bytes = owner_bytes
         .iter()
-        .filter(|(owner, _)| **owner != "decoded_input")
+        .filter(|(owner, _)| retains_decoded_input || **owner != "decoded_input")
         .try_fold(0u64, |total, (_, bytes)| total.checked_add(*bytes))
         .ok_or(PlanError::AddressOverflow)?;
     // Recipe/cache and runtime allowances may already be resident on a warm
@@ -1217,7 +1472,7 @@ fn resource_certificate(
         return Err(accumulated_errors(violations));
     }
     let identity_payload = format!(
-        "{:?}:{}:{}:{}x{}:{:?}:{}:{}:{:?}:{:?}:{}:{input:?}",
+        "{:?}:{}:{}:{}x{}:{:?}:{}:{}:{:?}:{:?}:{:?}:{}:{input:?}",
         request.profile,
         request.model_revision,
         request.recipe_sha256,
@@ -1226,6 +1481,7 @@ fn resource_certificate(
         request.device,
         request.budget.native_working_set_bytes,
         request.shared_input_canvas,
+        schedule,
         owner_bytes,
         request.stages,
         tile_count,
@@ -1812,5 +2068,114 @@ mod tests {
             ExecutionPlanner::plan(request(127, 65, unsupported)),
             |error| matches!(error, PlanError::InvalidFiniteSupport)
         ));
+    }
+
+    fn pointwise_stages() -> Vec<StageContract> {
+        let mut base = StageContract::spectral("base");
+        base.output_domain = ImageDomain::FilmDensity;
+        let grain = StageContract::absolute_stochastic("grain");
+        let mut print = StageContract::pointwise("print");
+        print.input_domain = ImageDomain::FilmDensity;
+        print.output_domain = ImageDomain::PrintDensity;
+        print.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut scan = StageContract::pointwise("scan");
+        scan.input_domain = ImageDomain::PrintDensity;
+        scan.output_domain = ImageDomain::LinearXyz;
+        scan.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut transform = StageContract::pointwise("transform");
+        transform.input_domain = ImageDomain::LinearXyz;
+        transform.output_domain = ImageDomain::EncodedRgb;
+        transform.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut output = StageContract::pointwise("output");
+        output.input_domain = ImageDomain::EncodedRgb;
+        output.output_domain = ImageDomain::EncodedRgb;
+        vec![base, grain, print, scan, transform, output]
+    }
+
+    #[test]
+    fn pointwise_selects_striped_schedule_when_full_frame_exceeds_storage_range_and_excludes_boost()
+    {
+        let mut req = request(1024, 256, pointwise_stages());
+        req.shared_input_canvas = true;
+        // Full frame f32 RGB = 1024 * 256 * 12 = 3_145_728 bytes (3 MiB).
+        // Packed readback = 1024 * 256 * 4 + 256 = 1_048_832 bytes (~1 MiB).
+        // Set max_storage_buffer_range = 1_572_864 (1.5 MiB) so full-frame
+        // fails maxStorageBufferRange, while striped pointwise and packed
+        // readback both fit.
+        req.device.max_storage_buffer_range = 1_572_864;
+        req.budget = ResourceBudget::native_working_set(32 * 1024 * 1024);
+
+        let plan = ExecutionPlanner::plan(req.clone()).expect("pointwise should stripe");
+        match plan.schedule() {
+            ExecutionScheduleKind::StripedPointwise { stripe_height } => {
+                assert!(stripe_height > 0 && stripe_height < 256);
+                assert_eq!(plan.stripes().first().unwrap().y0, 0);
+                assert_eq!(plan.stripes().last().unwrap().y1, 256);
+                for window in plan.stripes().windows(2) {
+                    assert_eq!(window[0].y1, window[1].y0);
+                }
+            }
+            other => panic!("expected StripedPointwise, got {other:?}"),
+        }
+        assert!(plan.retains_decoded_input());
+
+        // When full-frame fits, full-frame is preferred over striped.
+        let mut roomy = req.clone();
+        roomy.device.max_storage_buffer_range = 16 * 1024 * 1024;
+        let full_plan = ExecutionPlanner::plan(roomy.clone()).expect("full frame should fit");
+        assert_eq!(full_plan.schedule(), ExecutionScheduleKind::FullFrame);
+        assert!(!full_plan.retains_decoded_input());
+
+        // Test-only override can force striped on roomy devices for parity.
+        let forced = ExecutionPlanner::plan_with_override(
+            roomy,
+            FrameInputMemory::UnspecifiedSource,
+            ScheduleOverride::ForceStriped { stripe_height: 64 },
+        )
+        .expect("forced striped pointwise should fit");
+        assert_eq!(
+            forced.schedule(),
+            ExecutionScheduleKind::StripedPointwise { stripe_height: 64 }
+        );
+        assert_eq!(forced.stripes().len(), 4);
+
+        // Explicit rejection when packed_readback_bytes > max_storage_buffer_range.
+        let mut too_small_range = req.clone();
+        too_small_range.device.max_storage_buffer_range = 512 * 1024;
+        assert!(ExecutionPlanner::plan(too_small_range).is_err());
+
+        // Explicit rejection when budget is too small even for 1-row stripe.
+        let mut tiny_budget = req.clone();
+        tiny_budget.budget = ResourceBudget::native_working_set(1024 * 1024);
+        assert!(ExecutionPlanner::plan(tiny_budget).is_err());
+
+        // A Recipe with `boost` (global 2-pass max reduction) must NOT be
+        // admitted to StripedPointwise even when full-frame fails.
+        let mut boost_req = req;
+        let mut expose = StageContract::spectral("expose");
+        expose.output_domain = ImageDomain::FilmExposure;
+        let mut boost = StageContract::pointwise("boost");
+        boost.input_domain = ImageDomain::FilmExposure;
+        boost.output_domain = ImageDomain::FilmExposure;
+        let mut develop = StageContract::pointwise("develop");
+        develop.input_domain = ImageDomain::FilmExposure;
+        develop.output_domain = ImageDomain::FilmDensity;
+        let mut scan = StageContract::pointwise("scan");
+        scan.input_domain = ImageDomain::FilmDensity;
+        scan.output_domain = ImageDomain::LinearXyz;
+        let mut transform = StageContract::pointwise("transform");
+        transform.input_domain = ImageDomain::LinearXyz;
+        transform.output_domain = ImageDomain::EncodedRgb;
+        let mut output = StageContract::pointwise("output");
+        output.input_domain = ImageDomain::EncodedRgb;
+        output.output_domain = ImageDomain::EncodedRgb;
+        boost_req.stages = vec![expose, boost, develop, scan, transform, output];
+        assert!(ExecutionPlanner::plan(boost_req.clone()).is_err());
+        assert!(ExecutionPlanner::plan_with_override(
+            boost_req,
+            FrameInputMemory::UnspecifiedSource,
+            ScheduleOverride::ForceStriped { stripe_height: 64 },
+        )
+        .is_err());
     }
 }

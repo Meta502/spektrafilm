@@ -29,8 +29,10 @@ fn main(
     @builtin(local_invocation_id) local: vec3<u32>,
 ) {
     let absolute = absolute_pixel(workgroup, local, vec2<u32>(tile_origin[0], tile_origin[1]));
-    if (absolute.x >= params.width || absolute.y >= params.height) { return; }
-    let base = (absolute.y * params.width + absolute.x) * 3u;
+    let limit = tile_limit(params.width, params.height, tile_origin[4], tile_origin[5]);
+    if (absolute.x >= limit.x || absolute.y >= limit.y) { return; }
+    let local_pos = local_pixel(absolute, vec2<u32>(tile_origin[2], tile_origin[3]));
+    let base = (local_pos.y * params.width + local_pos.x) * 3u;
     var xyz = vec3<f32>(
         exp(input_log_xyz[base] * LOG10),
         exp(input_log_xyz[base + 1u] * LOG10),

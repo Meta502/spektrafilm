@@ -509,31 +509,65 @@ fn dispatch_planned_tiles(
     schedule_tiles: &[Tile],
     origins: &[Arc<GpuBuffer>],
 ) -> std::result::Result<(), ShellError> {
-    if stage.tiles.is_empty() || stage.tiles != schedule_tiles || origins.len() != stage.tiles.len()
+    dispatch_window_tiles(
+        graph,
+        context,
+        kernel,
+        resources,
+        geometry.width(),
+        geometry.height(),
+        stage,
+        schedule_tiles,
+        origins,
+        origins.first(),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_window_tiles(
+    graph: &mut ComputeGraph<'_>,
+    context: &GpuContext,
+    kernel: &Kernel,
+    resources: &[&Arc<GpuBuffer>],
+    dispatch_width: usize,
+    dispatch_height: usize,
+    stage: &PlannedStage,
+    schedule_tiles: &[Tile],
+    origins: &[Arc<GpuBuffer>],
+    full_window_origin: Option<&Arc<GpuBuffer>>,
+    striped: bool,
+) -> std::result::Result<(), ShellError> {
+    if stage.tiles.is_empty()
+        || (!striped && stage.tiles != schedule_tiles)
+        || schedule_tiles.is_empty()
+        || origins.len() != schedule_tiles.len()
     {
         return Err(ShellError::Adapter(format!(
             "Balanced stage {} does not match its planned tile/origin schedule",
             stage.contract.name
         )));
     }
-    let width = geometry.width();
-    let height = geometry.height();
-    let groups_x = u32::try_from(width.div_ceil(kernel.dispatch_size[0])).unwrap_or(u32::MAX);
-    let groups_y = u32::try_from(height.div_ceil(kernel.dispatch_size[1])).unwrap_or(u32::MAX);
+    let groups_x =
+        u32::try_from(dispatch_width.div_ceil(kernel.dispatch_size[0])).unwrap_or(u32::MAX);
+    let groups_y =
+        u32::try_from(dispatch_height.div_ceil(kernel.dispatch_size[1])).unwrap_or(u32::MAX);
     let limits = context.max_compute_workgroup_count();
     if groups_x <= limits[0] && groups_y <= limits[1] {
-        graph.ensure_capacity(1).map_err(shell_error)?;
-        let mut bindings = resources.to_vec();
-        bindings.push(&origins[0]);
-        graph
-            .dispatch(kernel, &bindings, width, height)
-            .map_err(shell_error)?;
-        return Ok(());
+        if let Some(full_origin) = full_window_origin {
+            graph.ensure_capacity(1).map_err(shell_error)?;
+            let mut bindings = resources.to_vec();
+            bindings.push(full_origin);
+            graph
+                .dispatch(kernel, &bindings, dispatch_width, dispatch_height)
+                .map_err(shell_error)?;
+            return Ok(());
+        }
     }
     graph
-        .ensure_capacity(stage.tiles.len())
+        .ensure_capacity(schedule_tiles.len())
         .map_err(shell_error)?;
-    for (index, tile) in stage.tiles.iter().enumerate() {
+    for (index, tile) in schedule_tiles.iter().enumerate() {
         let mut bindings = resources.to_vec();
         bindings.push(&origins[index]);
         graph
@@ -542,7 +576,7 @@ fn dispatch_planned_tiles(
                 &bindings,
                 tile.x1 - tile.x0,
                 tile.y1 - tile.y0,
-                index + 1 == stage.tiles.len(),
+                index + 1 == schedule_tiles.len(),
             )
             .map_err(shell_error)?;
     }
@@ -787,6 +821,14 @@ struct VulkanAdapter {
     tiles: Vec<Tile>,
     tile_origin_buffer: Option<Arc<GpuBuffer>>,
     tile_origin_views: Vec<Arc<GpuBuffer>>,
+    full_frame_origin: Option<Arc<GpuBuffer>>,
+    midgray_origin: Option<Arc<GpuBuffer>>,
+    schedule: crate::execution::ExecutionScheduleKind,
+    stripes: Vec<crate::execution::Stripe>,
+    current_stripe: Option<crate::execution::Stripe>,
+    stripe_tiles: Vec<Vec<Tile>>,
+    stripe_origin_views: Vec<Vec<Arc<GpuBuffer>>>,
+    stripe_full_origins: Vec<Arc<GpuBuffer>>,
     seed: u64,
     base_frame: Option<Arc<GpuBuffer>>,
     base_develop: Option<Arc<GpuBuffer>>,
@@ -959,6 +1001,14 @@ impl VulkanAdapter {
             tiles,
             tile_origin_buffer: None,
             tile_origin_views: Vec::new(),
+            full_frame_origin: None,
+            midgray_origin: None,
+            schedule: plan.schedule(),
+            stripes: plan.stripes().to_vec(),
+            current_stripe: None,
+            stripe_tiles: Vec::new(),
+            stripe_origin_views: Vec::new(),
+            stripe_full_origins: Vec::new(),
             seed,
             base_frame: None,
             base_develop: None,
@@ -2339,23 +2389,37 @@ impl VulkanAdapter {
     }
 
     fn reserve_input(&mut self) -> std::result::Result<u64, ShellError> {
-        let bytes = (self.image.len() * std::mem::size_of::<f32>()) as u64;
+        let bytes = match self.schedule {
+            crate::execution::ExecutionScheduleKind::FullFrame => {
+                (self.image.len() * std::mem::size_of::<f32>()) as u64
+            }
+            crate::execution::ExecutionScheduleKind::StripedPointwise { stripe_height } => {
+                let rows = stripe_height.min(self.geometry.height());
+                (rows * self.geometry.width() * 3 * std::mem::size_of::<f32>()) as u64
+            }
+        };
         let buffer = self
             .context
             .upload_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
             .map_err(shell_error)?;
-        buffer
-            .write_raw(self.image.as_slice())
-            .map_err(shell_error)?;
-        // The decoded host image is dead after the upload. Release it before the
-        // remaining full-frame buffers are allocated; the shared case promotes
-        // the upload buffer to the second ping-pong canvas.
-        self.image = Vec::new();
+        if matches!(
+            self.schedule,
+            crate::execution::ExecutionScheduleKind::FullFrame
+        ) {
+            buffer
+                .write_raw(self.image.as_slice())
+                .map_err(shell_error)?;
+            // The decoded host image is dead after the upload. Release it before the
+            // remaining full-frame buffers are allocated; the shared case promotes
+            // the upload buffer to the second ping-pong canvas.
+            self.image = Vec::new();
+        }
         let (buffer, actual) = self.own(buffer)?;
         if self.shared_input_canvas {
             // Every admitted stage is pointwise when the upload is shared, so
             // the same buffer is both ping-pong canvases and the pipeline works
-            // in place. The upload is the only full-frame buffer.
+            // in place. For full-frame, the upload is the only full-frame buffer;
+            // for striped pointwise, it is the bounded stripe window.
             self.canvases[0] = Some(buffer.clone());
             self.canvases[1] = Some(buffer.clone());
         }
@@ -2411,32 +2475,134 @@ impl VulkanAdapter {
 
     fn reserve_schedule_metadata(&mut self) -> std::result::Result<u64, ShellError> {
         const TILE_ORIGIN_STRIDE: u64 = 256;
-        let bytes = (self.tiles.len() as u64)
+        let encode_origin =
+            |tile: &Tile, storage_y0: usize| -> std::result::Result<[u32; 6], ShellError> {
+                Ok([
+                    u32::try_from(tile.x0).map_err(|_| {
+                        ShellError::Adapter("tile X origin exceeds u32 indexing".to_string())
+                    })?,
+                    u32::try_from(tile.y0).map_err(|_| {
+                        ShellError::Adapter("tile Y origin exceeds u32 indexing".to_string())
+                    })?,
+                    0,
+                    u32::try_from(storage_y0).map_err(|_| {
+                        ShellError::Adapter("stripe Y origin exceeds u32 indexing".to_string())
+                    })?,
+                    u32::try_from(tile.x1).map_err(|_| {
+                        ShellError::Adapter("tile X extent exceeds u32 indexing".to_string())
+                    })?,
+                    u32::try_from(tile.y1).map_err(|_| {
+                        ShellError::Adapter("tile Y extent exceeds u32 indexing".to_string())
+                    })?,
+                ])
+            };
+
+        if self.stripes.is_empty() {
+            let bytes = (self.tiles.len() as u64)
+                .checked_mul(TILE_ORIGIN_STRIDE)
+                .ok_or_else(|| {
+                    ShellError::Adapter("tile-origin allocation overflow".to_string())
+                })?;
+            let buffer = self
+                .context
+                .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            let mut views = Vec::with_capacity(self.tiles.len());
+            for (index, tile) in self.tiles.iter().enumerate() {
+                let mut origin = encode_origin(tile, 0)?;
+                // `0` in extent_x1/extent_y1 means full frame width/height so
+                // `origins[0]` works for both single-dispatch and tile fallback.
+                if index == 0 {
+                    origin[4] = 0;
+                    origin[5] = 0;
+                }
+                let view = buffer
+                    .subview(index as u64 * TILE_ORIGIN_STRIDE, 24)
+                    .map_err(shell_error)?;
+                view.write_raw(&origin).map_err(shell_error)?;
+                views.push(view);
+            }
+            let (buffer, actual) = self.own(buffer)?;
+            self.tile_origin_buffer = Some(buffer);
+            self.tile_origin_views = views;
+            self.full_frame_origin = None;
+            self.stripe_tiles.clear();
+            self.stripe_origin_views.clear();
+            self.stripe_full_origins.clear();
+            if self.geometry.width() < 2 {
+                let mid = self
+                    .context
+                    .buffer(24, vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .map_err(shell_error)?;
+                mid.write_raw(&[0u32, 0, 0, 0, 2, 1]).map_err(shell_error)?;
+                let (mid, _) = self.own(mid)?;
+                self.midgray_origin = Some(mid);
+            }
+            return Ok(actual);
+        }
+
+        let x_tiles_per_stripe = self.geometry.width().div_ceil(crate::execution::TILE_WIDTH);
+        let tile_slots = self
+            .stripes
+            .len()
+            .checked_mul(x_tiles_per_stripe)
+            .ok_or_else(|| ShellError::Adapter("stripe tile count overflow".to_string()))?;
+        let bytes = (tile_slots as u64)
             .checked_mul(TILE_ORIGIN_STRIDE)
-            .ok_or_else(|| ShellError::Adapter("tile-origin allocation overflow".to_string()))?;
+            .ok_or_else(|| ShellError::Adapter("stripe-origin allocation overflow".to_string()))?;
         let buffer = self
             .context
             .buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)
             .map_err(shell_error)?;
-        let mut views = Vec::with_capacity(self.tiles.len());
-        for (index, tile) in self.tiles.iter().enumerate() {
-            let origin = [
-                u32::try_from(tile.x0).map_err(|_| {
-                    ShellError::Adapter("tile X origin exceeds u32 indexing".to_string())
-                })?,
-                u32::try_from(tile.y0).map_err(|_| {
-                    ShellError::Adapter("tile Y origin exceeds u32 indexing".to_string())
-                })?,
-            ];
-            let view = buffer
-                .subview(index as u64 * TILE_ORIGIN_STRIDE, 8)
-                .map_err(shell_error)?;
-            view.write_raw(&origin).map_err(shell_error)?;
-            views.push(view);
+        let mut stripe_tiles = Vec::with_capacity(self.stripes.len());
+        let mut stripe_views = Vec::with_capacity(self.stripes.len());
+        let mut slot = 0usize;
+        for stripe in &self.stripes {
+            let mut tiles = Vec::with_capacity(x_tiles_per_stripe);
+            let mut views = Vec::with_capacity(x_tiles_per_stripe);
+            for (x_index, x0) in (0..self.geometry.width())
+                .step_by(crate::execution::TILE_WIDTH)
+                .enumerate()
+            {
+                let tile = Tile {
+                    x0,
+                    y0: stripe.y0,
+                    x1: (x0 + crate::execution::TILE_WIDTH).min(self.geometry.width()),
+                    y1: stripe.y1,
+                };
+                let mut origin = encode_origin(&tile, stripe.y0)?;
+                if x_index == 0 {
+                    // `0` in extent_x1 means full frame width so `views[0]`
+                    // covers the entire stripe width in single-dispatch mode.
+                    origin[4] = 0;
+                }
+                let view = buffer
+                    .subview(slot as u64 * TILE_ORIGIN_STRIDE, 24)
+                    .map_err(shell_error)?;
+                view.write_raw(&origin).map_err(shell_error)?;
+                tiles.push(tile);
+                views.push(view);
+                slot += 1;
+            }
+            stripe_tiles.push(tiles);
+            stripe_views.push(views);
         }
         let (buffer, actual) = self.own(buffer)?;
         self.tile_origin_buffer = Some(buffer);
-        self.tile_origin_views = views;
+        self.tile_origin_views = stripe_views.first().cloned().unwrap_or_default();
+        self.full_frame_origin = None;
+        self.stripe_tiles = stripe_tiles;
+        self.stripe_origin_views = stripe_views;
+        self.stripe_full_origins.clear();
+        if self.geometry.width() < 2 {
+            let mid = self
+                .context
+                .buffer(24, vk::BufferUsageFlags::STORAGE_BUFFER)
+                .map_err(shell_error)?;
+            mid.write_raw(&[0u32, 0, 0, 0, 2, 1]).map_err(shell_error)?;
+            let (mid, _) = self.own(mid)?;
+            self.midgray_origin = Some(mid);
+        }
         Ok(actual)
     }
 
@@ -2482,7 +2648,11 @@ impl VulkanAdapter {
         let raw = required(self.mid_raw.clone(), "midgray raw")?;
         let table = required(self.table.clone(), "profile table")?;
         let density = required(self.mid_density.clone(), "midgray density")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let graph = self.batch_graph(2)?;
         graph
             .dispatch(&base_kernel, &[&base, &input, &table, &raw, &origin], 2, 1)
@@ -2590,7 +2760,11 @@ impl VulkanAdapter {
         }
         let upload = required(self.input.clone(), "halation upload scratch")?;
         let taps = required(self.halation_taps.clone(), "halation taps")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let halation_kernel = self.kernels["halation"].clone();
         let resample_kernel = self.kernels["halation_resample"].clone();
         let width = self.geometry.width();
@@ -2673,7 +2847,11 @@ impl VulkanAdapter {
         };
         let input = self.input_canvas(stage.epoch)?;
         let weights = required(prepared.weights.clone(), "diffusion fitted weights")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let kernel = self.kernels[name].clone();
         let diffusion_scratch = self.diffusion_scratch.clone();
         let diffusion_dst_slab = self.diffusion_dst_slab.clone();
@@ -2859,7 +3037,11 @@ impl VulkanAdapter {
         }
         let source = self.input_canvas(stage.epoch)?;
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let kernel = self
             .kernels
             .get(name)
@@ -2889,7 +3071,11 @@ impl VulkanAdapter {
         // component overwrites it with weight (1 - tail_weight).
         let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let kernel = self
             .kernels
             .get("dir_gaussian")
@@ -2912,7 +3098,11 @@ impl VulkanAdapter {
     fn execute_dir_tail(&mut self, source: Arc<GpuBuffer>) -> std::result::Result<(), ShellError> {
         let destination = required(self.persistent_frame.clone(), "DIR correction plane")?;
         let scratch = required(self.input.clone(), "spatial filter scratch")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         if self.dir_tail_filters.is_empty() {
             return Err(ShellError::Adapter(
                 "DIR tail stage has no fitted filters".to_string(),
@@ -2956,7 +3146,11 @@ impl VulkanAdapter {
         // The uploaded frame is free after exposure/development; use it as the
         // summed layer accumulation plane instead of a second full-frame plane.
         let accumulated = required(self.input.clone(), "layered grain accumulation plane")?;
-        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
         let grain_kernel = self
             .kernels
             .get("grain")
@@ -3123,6 +3317,51 @@ impl VulkanAdapter {
             self.context.invalidate_device();
         }
         result
+    }
+    fn active_dispatch_window(
+        &self,
+    ) -> std::result::Result<
+        (
+            usize,
+            usize,
+            Vec<Tile>,
+            Vec<Arc<GpuBuffer>>,
+            Option<Arc<GpuBuffer>>,
+            bool,
+        ),
+        ShellError,
+    > {
+        if let Some(stripe) = self.current_stripe {
+            let tiles = self
+                .stripe_tiles
+                .get(stripe.index)
+                .cloned()
+                .ok_or_else(|| ShellError::Adapter("missing stripe tiles".to_string()))?;
+            let origins = self
+                .stripe_origin_views
+                .get(stripe.index)
+                .cloned()
+                .ok_or_else(|| ShellError::Adapter("missing stripe origin views".to_string()))?;
+            let full_origin = origins.first().cloned();
+            Ok((
+                self.geometry.width(),
+                stripe.height(),
+                tiles,
+                origins,
+                full_origin,
+                true,
+            ))
+        } else {
+            let full_origin = self.tile_origin_views.first().cloned();
+            Ok((
+                self.geometry.width(),
+                self.geometry.height(),
+                self.tiles.clone(),
+                self.tile_origin_views.clone(),
+                full_origin,
+                false,
+            ))
+        }
     }
 }
 
@@ -3506,6 +3745,36 @@ impl ExecutionAdapter for VulkanAdapter {
         }
     }
 
+    fn begin_striped_execution(&mut self) -> std::result::Result<(), ShellError> {
+        let dest = required(self.readback_rgb.clone(), "packed RGB output")?;
+        let status = required(self.readback_status.clone(), "output status")?;
+        status.write_raw(&[0u32; 4]).map_err(shell_error)?;
+        let graph = self.batch_graph(1)?;
+        graph.fill_nan(&dest).map_err(shell_error)?;
+        Ok(())
+    }
+
+    fn begin_stripe(
+        &mut self,
+        stripe: crate::execution::Stripe,
+    ) -> std::result::Result<(), ShellError> {
+        self.flush_batch()?;
+        self.current_stripe = Some(stripe);
+        let input = required(self.input.clone(), "frame input")?;
+        let row_floats = self.geometry.width() * 3;
+        let start = stripe.y0 * row_floats;
+        let end = stripe.y1 * row_floats;
+        let slice = self
+            .image
+            .get(start..end)
+            .ok_or_else(|| ShellError::Adapter("stripe input slice out of bounds".to_string()))?;
+        let view = input
+            .subview(0, (slice.len() * std::mem::size_of::<f32>()) as u64)
+            .map_err(shell_error)?;
+        view.write_raw(slice).map_err(shell_error)?;
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         stage: &PlannedStage,
@@ -3602,19 +3871,21 @@ impl ExecutionAdapter for VulkanAdapter {
                 let table = required(self.table.clone(), "profile table")?;
                 let kernel = self.kernels[name].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window()?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
                     &[&params, &input, &table, &destination],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "boost" => {
@@ -3806,19 +4077,21 @@ impl ExecutionAdapter for VulkanAdapter {
                     let input = self.input_canvas(stage.epoch)?;
                     let kernel = self.kernels["grain"].clone();
                     let context = self.context.clone();
-                    let geometry = self.geometry;
-                    let tiles = self.tiles.clone();
-                    let origins = self.tile_origin_views.clone();
+                    let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                        self.active_dispatch_window()?;
                     let graph = self.batch_graph(1)?;
-                    dispatch_planned_tiles(
+                    dispatch_window_tiles(
                         graph,
                         &context,
                         &kernel,
                         &[&params, &input, &destination],
-                        geometry,
+                        dispatch_width,
+                        dispatch_height,
                         stage,
                         &tiles,
                         &origins,
+                        full_origin.as_ref(),
+                        striped,
                     )
                 }
             }
@@ -3951,19 +4224,21 @@ impl ExecutionAdapter for VulkanAdapter {
                 let status = required(self.readback_status.clone(), "print status")?;
                 let kernel = self.kernels[name].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window()?;
                 let graph = self.batch_graph(1)?;
-                dispatch_planned_tiles(
+                dispatch_window_tiles(
                     graph,
                     &context,
                     &kernel,
                     &[&params, &input, &table, &midgray, &destination, &status],
-                    geometry,
+                    dispatch_width,
+                    dispatch_height,
                     stage,
                     &tiles,
                     &origins,
+                    full_origin.as_ref(),
+                    striped,
                 )
             }
             "scan" => {
@@ -3979,11 +4254,10 @@ impl ExecutionAdapter for VulkanAdapter {
                     let response = required(self.scan_response.clone(), "scanner responses")?;
                     let kernel = self.kernels["scan"].clone();
                     let context = self.context.clone();
-                    let geometry = self.geometry;
-                    let tiles = self.tiles.clone();
-                    let origins = self.tile_origin_views.clone();
+                    let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                        self.active_dispatch_window()?;
                     let graph = self.batch_graph(1)?;
-                    dispatch_planned_tiles(
+                    dispatch_window_tiles(
                         graph,
                         &context,
                         &kernel,
@@ -3996,10 +4270,13 @@ impl ExecutionAdapter for VulkanAdapter {
                             &response,
                             &destination,
                         ],
-                        geometry,
+                        dispatch_width,
+                        dispatch_height,
                         stage,
                         &tiles,
                         &origins,
+                        full_origin.as_ref(),
+                        striped,
                     )
                 }
             }
@@ -4015,19 +4292,21 @@ impl ExecutionAdapter for VulkanAdapter {
                     let cmax = required(self.cmax.clone(), "output transform placeholder")?;
                     let kernel = self.kernels["transform"].clone();
                     let context = self.context.clone();
-                    let geometry = self.geometry;
-                    let tiles = self.tiles.clone();
-                    let origins = self.tile_origin_views.clone();
+                    let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                        self.active_dispatch_window()?;
                     let graph = self.batch_graph(1)?;
-                    dispatch_planned_tiles(
+                    dispatch_window_tiles(
                         graph,
                         &context,
                         &kernel,
                         &[&params, &input, &destination, &cmax],
-                        geometry,
+                        dispatch_width,
+                        dispatch_height,
                         stage,
                         &tiles,
                         &origins,
+                        full_origin.as_ref(),
+                        striped,
                     )
                 }
             },
@@ -4035,9 +4314,9 @@ impl ExecutionAdapter for VulkanAdapter {
                 let status = required(self.readback_status.clone(), "output status")?;
                 let kernel = self.kernels["output"].clone();
                 let context = self.context.clone();
-                let geometry = self.geometry;
-                let tiles = self.tiles.clone();
-                let origins = self.tile_origin_views.clone();
+                let (dispatch_width, dispatch_height, tiles, origins, full_origin, striped) =
+                    self.active_dispatch_window()?;
+                let sentinel_fill = !striped;
                 match self.tail_fusion {
                     TailFusion::ScanTransformPack => {
                         let params = required(self.scan_pack.clone(), "fused scan-pack params")?;
@@ -4047,9 +4326,11 @@ impl ExecutionAdapter for VulkanAdapter {
                         let illuminant =
                             required(self.scan_illuminant.clone(), "scanner illuminant")?;
                         let response = required(self.scan_response.clone(), "scanner responses")?;
-                        let graph = self.batch_graph(2)?;
-                        graph.fill_nan(&destination).map_err(shell_error)?;
-                        dispatch_planned_tiles(
+                        let graph = self.batch_graph(1 + usize::from(sentinel_fill))?;
+                        if sentinel_fill {
+                            graph.fill_nan(&destination).map_err(shell_error)?;
+                        }
+                        dispatch_window_tiles(
                             graph,
                             &context,
                             &kernel,
@@ -4063,10 +4344,13 @@ impl ExecutionAdapter for VulkanAdapter {
                                 &destination,
                                 &status,
                             ],
-                            geometry,
+                            dispatch_width,
+                            dispatch_height,
                             stage,
                             &tiles,
                             &origins,
+                            full_origin.as_ref(),
+                            striped,
                         )
                     }
                     TailFusion::TransformPack => {
@@ -4074,33 +4358,43 @@ impl ExecutionAdapter for VulkanAdapter {
                             required(self.transform_pack.clone(), "fused transform-pack params")?;
                         let input =
                             required(self.fused_tail_input.take(), "fused transform input")?;
-                        let graph = self.batch_graph(2)?;
-                        graph.fill_nan(&destination).map_err(shell_error)?;
-                        dispatch_planned_tiles(
+                        let graph = self.batch_graph(1 + usize::from(sentinel_fill))?;
+                        if sentinel_fill {
+                            graph.fill_nan(&destination).map_err(shell_error)?;
+                        }
+                        dispatch_window_tiles(
                             graph,
                             &context,
                             &kernel,
                             &[&params, &input, &destination, &status],
-                            geometry,
+                            dispatch_width,
+                            dispatch_height,
                             stage,
                             &tiles,
                             &origins,
+                            full_origin.as_ref(),
+                            striped,
                         )
                     }
                     TailFusion::None => {
                         let params = required(self.pack.clone(), "pack params")?;
                         let input = self.input_canvas(stage.epoch)?;
-                        let graph = self.batch_graph(2)?;
-                        graph.fill_nan(&destination).map_err(shell_error)?;
-                        dispatch_planned_tiles(
+                        let graph = self.batch_graph(1 + usize::from(sentinel_fill))?;
+                        if sentinel_fill {
+                            graph.fill_nan(&destination).map_err(shell_error)?;
+                        }
+                        dispatch_window_tiles(
                             graph,
                             &context,
                             &kernel,
                             &[&params, &input, &destination, &status],
-                            geometry,
+                            dispatch_width,
+                            dispatch_height,
                             stage,
                             &tiles,
                             &origins,
+                            full_origin.as_ref(),
+                            striped,
                         )
                     }
                 }
@@ -4176,6 +4470,13 @@ impl ExecutionAdapter for VulkanAdapter {
         self.canvases = [None, None];
         self.tile_origin_buffer = None;
         self.tile_origin_views = Vec::new();
+        self.full_frame_origin = None;
+        self.midgray_origin = None;
+        self.current_stripe = None;
+        self.stripe_tiles.clear();
+        self.stripe_origin_views.clear();
+        self.stripe_full_origins.clear();
+        self.image = Vec::new();
         self.readback = None;
         self.readback_rgb = None;
         self.readback_status = None;
@@ -8352,5 +8653,239 @@ mod tests {
             .expect_err("undersized maxStorageBufferRange must reject before submission");
         assert!(err.to_string().contains("maxStorageBufferRange"), "{err}");
         assert_eq!(GpuContext::allocation_stats().live_bytes, before);
+    }
+
+    fn simulate_with_schedule_override(
+        context: Arc<GpuContext>,
+        image: &RgbImage,
+        parameters: &spektrafilm::RuntimePhotoParams,
+        seed: u64,
+        schedule_override: crate::execution::ScheduleOverride,
+        unfused_tail: bool,
+    ) -> Result<BalancedOutput> {
+        let recipe = super::super::BalancedRecipe::new(parameters)?;
+        let geometry = input_geometry(image.width, image.height, image.data.len())?;
+        let facts = DeviceFacts::from_context(&context);
+        let budget = super::super::adaptive_budget(&context);
+        let f32_data: Vec<f32> = image.data.iter().map(|v| *v as f32).collect();
+        let plan = recipe.plan_for_input_with_override(
+            geometry,
+            facts,
+            budget,
+            seed,
+            crate::execution::FrameInputMemory::DirectF32 {
+                bytes: (f32_data.capacity() * std::mem::size_of::<f32>()) as u64,
+            },
+            schedule_override,
+        )?;
+        let mut adapter = VulkanAdapter::new_f32(context, recipe, f32_data, &plan, seed)?;
+        if unfused_tail {
+            adapter.tail_fusion = TailFusion::None;
+        }
+        let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan)
+            .map_err(|error| Error::Unsupported(format!("bind failed: {error:?}")))?;
+        shell
+            .prepare_stages()
+            .map_err(|error| Error::Internal(format!("prepare failed: {error:?}")))?;
+        let report = shell
+            .execute_stages()
+            .map_err(|error| Error::Internal(format!("execute failed: {error:?}")))?;
+        let adapter_name = shell.adapter().context.info().name.clone();
+        let rgb8 = shell.adapter_mut().read_output()?;
+        Ok(BalancedOutput {
+            rgb8,
+            width: geometry.width(),
+            height: geometry.height(),
+            report,
+            adapter_name,
+            model_revision: MODEL_REVISION,
+        })
+    }
+
+    #[test]
+    fn striped_pointwise_matches_full_frame_across_stripe_heights_odd_crops_positive_grain_and_tails(
+    ) {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let negative_grain = super::super::vertical_fixture();
+        let mut negative_no_grain = negative_grain.clone();
+        negative_no_grain.film_render.grain.active = false;
+        let mut positive_grain = super::super::positive_halation_fixture();
+        positive_grain.film_render.halation.active = false;
+        positive_grain.film_render.halation.boost_ev = 0.0;
+
+        let geometries = [(19usize, 13usize), (13, 17), (257, 129)];
+        let stripe_heights = [1usize, 4, 7, 8, 16];
+
+        for (label, params) in [
+            ("negative_grain", &negative_grain),
+            ("negative_no_grain", &negative_no_grain),
+            ("positive_grain", &positive_grain),
+        ] {
+            for &(w, h) in &geometries {
+                let image = RgbImage::from_fn(w, h, |x, y| {
+                    [
+                        0.04 + 0.6 * ((x * 7 + y * 3) % 29) as f64 / 29.0,
+                        0.05 + 0.5 * ((x * 5 + y * 11) % 31) as f64 / 31.0,
+                        0.03 + 0.4 * ((x * 3 + y * 13) % 23) as f64 / 23.0,
+                    ]
+                });
+                let full_fused = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    params,
+                    42,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
+                    false,
+                )
+                .unwrap_or_else(|e| panic!("{label} {w}x{h} full fused failed: {e}"));
+                let full_unfused = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    params,
+                    42,
+                    crate::execution::ScheduleOverride::ForceFullFrame,
+                    true,
+                )
+                .unwrap_or_else(|e| panic!("{label} {w}x{h} full unfused failed: {e}"));
+                assert_eq!(
+                    full_fused.report.schedule,
+                    crate::execution::ExecutionScheduleKind::FullFrame
+                );
+
+                for &stripe_height in &stripe_heights {
+                    for &unfused_tail in &[false, true] {
+                        let expected_full = if unfused_tail {
+                            &full_unfused
+                        } else {
+                            &full_fused
+                        };
+                        let striped = simulate_with_schedule_override(
+                            context.clone(),
+                            &image,
+                            params,
+                            42,
+                            crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+                            unfused_tail,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("{label} {w}x{h} sh={stripe_height} unfused={unfused_tail} failed: {e}")
+                        });
+                        assert_eq!(
+                            striped.rgb8, expected_full.rgb8,
+                            "{label} {w}x{h} sh={stripe_height} unfused={unfused_tail} pixel mismatch"
+                        );
+                        let expected_sh = stripe_height.min(h);
+                        assert_eq!(
+                            striped.report.schedule,
+                            crate::execution::ExecutionScheduleKind::StripedPointwise {
+                                stripe_height: expected_sh
+                            }
+                        );
+                        assert_eq!(striped.report.stripe_count, h.div_ceil(expected_sh));
+                        let expected_staging = ((expected_sh * w * 12) as u64).div_ceil(256) * 256;
+                        assert!(
+                            striped.report.resources.actual_bytes["host_staging"]
+                                <= expected_staging,
+                            "host_staging {} > {expected_staging}",
+                            striped.report.resources.actual_bytes["host_staging"]
+                        );
+                    }
+                }
+                // Warm repeat determinism check.
+                let warm = simulate_with_schedule_override(
+                    context.clone(),
+                    &image,
+                    params,
+                    42,
+                    crate::execution::ScheduleOverride::ForceStriped { stripe_height: 7 },
+                    false,
+                )
+                .unwrap();
+                assert_eq!(warm.rgb8, full_fused.rgb8);
+            }
+        }
+    }
+
+    #[test]
+    fn striped_pointwise_auto_selects_under_storage_limit_and_rolls_back_on_cancellation() {
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let params = super::super::vertical_fixture();
+        let recipe = super::super::BalancedRecipe::new(&params).unwrap();
+        let w = 256usize;
+        let h = 193usize;
+        let image = RgbImage::from_fn(w, h, |x, y| {
+            [
+                0.08 + 0.5 * (x as f64 / w as f64),
+                0.06 + 0.4 * (y as f64 / h as f64),
+                0.05 + 0.3 * (((x + y) % 17) as f64 / 17.0),
+            ]
+        });
+        let full = simulate(context.clone(), image.clone(), &params, 9).unwrap();
+
+        let geometry = FrameGeometry::new(w, h).unwrap();
+        let mut facts = DeviceFacts::from_context(&context);
+        // Full frame f32 RGB = 256 * 193 * 12 = 592_896 bytes.
+        // Packed readback = 256 * 193 * 4 + 256 = 197_888 bytes.
+        // Limit storage buffer range to 300_000 bytes so full-frame fails and
+        // StripedPointwise is deterministically selected.
+        facts.max_storage_buffer_range = 300_000;
+        let f32_data: Vec<f32> = image.data.iter().map(|v| *v as f32).collect();
+        let auto_plan = recipe
+            .plan_for_input(
+                geometry,
+                facts,
+                super::super::adaptive_budget(&context),
+                9,
+                crate::execution::FrameInputMemory::DirectF32 {
+                    bytes: (f32_data.capacity() * std::mem::size_of::<f32>()) as u64,
+                },
+            )
+            .expect("auto schedule should select StripedPointwise");
+        let crate::execution::ExecutionScheduleKind::StripedPointwise { stripe_height } =
+            auto_plan.schedule()
+        else {
+            panic!("expected StripedPointwise, got {:?}", auto_plan.schedule());
+        };
+
+        let plan = recipe
+            .plan_for_input_with_override(
+                geometry,
+                DeviceFacts::from_context(&context),
+                super::super::adaptive_budget(&context),
+                9,
+                crate::execution::FrameInputMemory::DirectF32 {
+                    bytes: (f32_data.capacity() * std::mem::size_of::<f32>()) as u64,
+                },
+                crate::execution::ScheduleOverride::ForceStriped { stripe_height },
+            )
+            .unwrap();
+
+        let before_live = GpuContext::allocation_stats().live_bytes;
+        let adapter =
+            VulkanAdapter::new_f32(context.clone(), recipe.clone(), f32_data.clone(), &plan, 9)
+                .unwrap();
+        let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+        shell.prepare_stages().unwrap();
+        let report = shell.execute_stages().unwrap();
+        assert_eq!(report.schedule, plan.schedule());
+        assert!(report.execution_reserved_bytes <= report.predicted_phases.execution_bytes);
+        let rgb8 = shell.adapter_mut().read_output().unwrap();
+        assert_eq!(rgb8, full.rgb8);
+        drop(shell);
+        assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
+
+        // Cancellation / mid-stripe drop before read_output leaves no leaked GPU buffers.
+        let adapter = VulkanAdapter::new_f32(context, recipe, f32_data, &plan, 9).unwrap();
+        let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+        shell.prepare_stages().unwrap();
+        let stripe0 = plan.stripes()[0];
+        shell.adapter_mut().begin_striped_execution().unwrap();
+        shell.adapter_mut().begin_stripe(stripe0).unwrap();
+        drop(shell);
+        assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
     }
 }

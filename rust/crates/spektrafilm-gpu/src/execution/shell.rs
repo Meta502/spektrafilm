@@ -66,6 +66,8 @@ pub struct ExecutionReport {
     /// allocated. The gate uses this to distinguish a shared plan from a
     /// genuinely missing canvas.
     pub shared_input_canvas: bool,
+    pub schedule: super::ExecutionScheduleKind,
+    pub stripe_count: usize,
     pub budget_bytes: u64,
     pub predicted_phases: super::ResourcePhases,
     pub conversion_payload_bytes: u64,
@@ -78,6 +80,12 @@ pub trait ExecutionAdapter {
     fn facts(&self) -> DeviceFacts;
     fn reserve(&mut self, owner: &'static str, bytes: u64) -> Result<u64, ShellError>;
     fn prepare(&mut self, stage: &StageContract) -> Result<(), ShellError>;
+    fn begin_striped_execution(&mut self) -> Result<(), ShellError> {
+        Ok(())
+    }
+    fn begin_stripe(&mut self, _stripe: super::Stripe) -> Result<(), ShellError> {
+        Ok(())
+    }
     fn execute(
         &mut self,
         stage: &super::PlannedStage,
@@ -142,7 +150,7 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
                         actual,
                     });
                 }
-                if owner == "decoded_input" {
+                if owner == "decoded_input" && !self.plan.retains_decoded_input() {
                     // The decoded host image is released during the upload and
                     // is not part of the execution peak. Record it after the
                     // budgeted owners so it does not enter their running sum;
@@ -221,33 +229,77 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
                 "stage and epoch-result counts differ".to_string(),
             ));
         }
-        for (index, (stage, result)) in self
-            .plan
-            .stages
-            .iter()
-            .zip(&self.plan.cross_epoch_results)
-            .enumerate()
-        {
-            self.validate_generation()?;
-            let expected_consumer = if index + 1 < self.plan.stages.len() {
-                super::ResultConsumer::Stage(index + 1)
+        let result = (|| {
+            if self.plan.stripes().is_empty() {
+                for (index, (stage, result)) in self
+                    .plan
+                    .stages
+                    .iter()
+                    .zip(&self.plan.cross_epoch_results)
+                    .enumerate()
+                {
+                    self.validate_generation()?;
+                    let expected_consumer = if index + 1 < self.plan.stages.len() {
+                        super::ResultConsumer::Stage(index + 1)
+                    } else {
+                        super::ResultConsumer::FinalReadback
+                    };
+                    if result.name != format!("{}.out", stage.contract.name)
+                        || result.domain != stage.contract.output_domain
+                        || result.producer_epoch != stage.epoch
+                        || result.consumer != expected_consumer
+                        || stage.tiles.is_empty()
+                    {
+                        return Err(ShellError::InvalidPlanResult(format!(
+                            "epoch {} does not match its producer, consumer, domain or tile schedule",
+                            stage.epoch
+                        )));
+                    }
+                    self.adapter.execute(stage, result)?;
+                }
             } else {
-                super::ResultConsumer::FinalReadback
-            };
-            if result.name != format!("{}.out", stage.contract.name)
-                || result.domain != stage.contract.output_domain
-                || result.producer_epoch != stage.epoch
-                || result.consumer != expected_consumer
-                || stage.tiles.is_empty()
-            {
-                return Err(ShellError::InvalidPlanResult(format!(
-                    "epoch {} does not match its producer, consumer, domain or tile schedule",
-                    stage.epoch
-                )));
+                self.validate_generation()?;
+                self.adapter.begin_striped_execution()?;
+                let stripes = self.plan.stripes().to_vec();
+                for stripe in stripes {
+                    self.validate_generation()?;
+                    self.adapter.begin_stripe(stripe)?;
+                    for (index, (stage, result)) in self
+                        .plan
+                        .stages
+                        .iter()
+                        .zip(&self.plan.cross_epoch_results)
+                        .enumerate()
+                    {
+                        self.validate_generation()?;
+                        let expected_consumer = if index + 1 < self.plan.stages.len() {
+                            super::ResultConsumer::Stage(index + 1)
+                        } else {
+                            super::ResultConsumer::FinalReadback
+                        };
+                        if result.name != format!("{}.out", stage.contract.name)
+                            || result.domain != stage.contract.output_domain
+                            || result.producer_epoch != stage.epoch
+                            || result.consumer != expected_consumer
+                            || stage.tiles.is_empty()
+                        {
+                            return Err(ShellError::InvalidPlanResult(format!(
+                                "epoch {} does not match its producer, consumer, domain or tile schedule",
+                                stage.epoch
+                            )));
+                        }
+                        self.adapter.execute(stage, result)?;
+                    }
+                }
             }
-            self.adapter.execute(stage, result)?;
+            self.validate_generation()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.adapter.rollback();
+            self.reservation_active = false;
+            return Err(error);
         }
-        self.validate_generation()?;
         Ok(self.report(resources, self.plan.stages.len()))
     }
 
@@ -270,10 +322,11 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
                 .get("host_staging")
                 .copied()
                 .unwrap_or(0);
+        let retains_decoded_input = self.plan.retains_decoded_input();
         let execution_reserved_bytes = resources
             .actual_bytes
             .iter()
-            .filter(|(owner, _)| **owner != "decoded_input")
+            .filter(|(owner, _)| retains_decoded_input || **owner != "decoded_input")
             .map(|(_, bytes)| bytes)
             .sum();
         ExecutionReport {
@@ -293,6 +346,8 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
                 .map(|stage| stage.contract.name)
                 .collect(),
             shared_input_canvas: self.plan.shared_input_canvas(),
+            schedule: self.plan.schedule(),
+            stripe_count: self.plan.stripes().len(),
         }
     }
 
@@ -504,5 +559,70 @@ mod tests {
             })
         );
         assert_eq!(shell.adapter_mut_for_test().preparations, 0);
+    }
+
+    #[test]
+    fn striped_execution_initializes_output_once_and_rolls_back_on_epoch_loss_mid_stripe() {
+        use crate::execution::{
+            ExecutionScheduleKind, ImageDomain, PreparationLifetime, ScheduleOverride,
+        };
+        let mut base = StageContract::spectral("base");
+        base.output_domain = ImageDomain::FilmDensity;
+        let mut scan = StageContract::pointwise("scan");
+        scan.input_domain = ImageDomain::FilmDensity;
+        scan.output_domain = ImageDomain::LinearXyz;
+        scan.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut transform = StageContract::pointwise("transform");
+        transform.input_domain = ImageDomain::LinearXyz;
+        transform.output_domain = ImageDomain::EncodedRgb;
+        transform.preparation_lifetime = PreparationLifetime::RecipeLocal;
+        let mut output = StageContract::pointwise("output");
+        output.input_domain = ImageDomain::EncodedRgb;
+        output.output_domain = ImageDomain::EncodedRgb;
+
+        let plan = ExecutionPlanner::plan_with_override(
+            PlanRequest {
+                geometry: FrameGeometry::new(19, 13).unwrap(),
+                profile: PipelineProfile::MobileBalanced,
+                model_revision: 1,
+                recipe_sha256: "a".repeat(64),
+                device: facts(),
+                budget: ResourceBudget::native_working_set(32 * 1024 * 1024),
+                shared_input_canvas: true,
+                stages: vec![base, scan, transform, output],
+            },
+            crate::execution::FrameInputMemory::UnspecifiedSource,
+            ScheduleOverride::ForceStriped { stripe_height: 8 },
+        )
+        .unwrap();
+        assert_eq!(
+            plan.schedule(),
+            ExecutionScheduleKind::StripedPointwise { stripe_height: 8 }
+        );
+        assert_eq!(plan.stripes().len(), 2);
+
+        let adapter = FakeAdapter::default();
+        let mut shell = ExecutionShell::bind(adapter, &plan).unwrap();
+        shell.prepare_stages().unwrap();
+        let report = shell.execute_stages().unwrap();
+        assert_eq!(
+            report.schedule,
+            ExecutionScheduleKind::StripedPointwise { stripe_height: 8 }
+        );
+        assert_eq!(report.stripe_count, 2);
+        assert_eq!(
+            report.execution_reserved_bytes,
+            plan.certificate().phases.execution_bytes
+        );
+
+        // Now simulate device epoch loss mid-execution: must roll back cleanly.
+        let mut losing_shell = ExecutionShell::bind(FakeAdapter::default(), &plan).unwrap();
+        losing_shell.prepare_stages().unwrap();
+        losing_shell.adapter_mut_for_test().generation = 1;
+        assert!(matches!(
+            losing_shell.execute_stages(),
+            Err(ShellError::DeviceGenerationChanged { .. })
+        ));
+        assert_eq!(losing_shell.adapter_mut_for_test().rollbacks, 1);
     }
 }
