@@ -768,7 +768,8 @@ impl ExecutionPlanner {
                         cert,
                     ),
                     Err(full_error) => {
-                        let permits_budget_fallback = request.stages.iter().any(|stage| {
+                        let permits_budget_fallback = is_striped_pointwise_eligible(&request)
+                            || request.stages.iter().any(|stage| {
                             is_diffusion_stage(stage.name)
                                 || stage.name == "halation"
                                 || (stage.name == "grain"
