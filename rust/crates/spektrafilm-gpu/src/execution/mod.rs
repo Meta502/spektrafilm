@@ -377,6 +377,8 @@ pub struct PlanRequest {
     /// Internal finite-support halo for `print_glare` when `blur < 3.0` (FIR).
     /// `None` when `print_glare` is absent or uses the IIR recurrence.
     pub print_glare_finite_support_halo: Option<u32>,
+    /// Retained device grid for canonical halation, independent of stripe height.
+    pub halation_canonical: Option<FrameGeometry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -766,15 +768,16 @@ impl ExecutionPlanner {
                         cert,
                     ),
                     Err(full_error) => {
-                        let layered_grain = request.stages.iter().any(|stage| {
-                            stage.name == "grain"
-                                && stage.persistent_plane == PersistentPlane::Scalar
+                        let stripe_on_budget = request.stages.iter().any(|stage| {
+                            stage.name == "halation"
+                                || (stage.name == "grain"
+                                    && stage.persistent_plane == PersistentPlane::Scalar)
                         });
                         let permits_fallback = |error: &PlanError| {
                             matches!(
                                 error,
                                 PlanError::DeviceLimit { .. } | PlanError::PlanTooLarge
-                            ) || (layered_grain
+                            ) || (stripe_on_budget
                                 && matches!(error, PlanError::BudgetExceeded { .. }))
                         };
                         let can_fallback_to_striped = match &full_error {
@@ -1334,6 +1337,7 @@ fn is_striped_finite_support_eligible(request: &PlanRequest) -> bool {
                         | "develop_final"
                         | "base"
                         | "camera_lens_blur"
+                        | "halation"
                         | "grain"
                         | "grain_blur"
                         | "print_expose"
@@ -1551,7 +1555,12 @@ fn resource_certificate(
             [upload_bytes, halo_single, packed_readback_bytes]
         }
     };
-    for largest_single_allocation in range_candidates {
+    let canonical_range = request
+        .halation_canonical
+        .map(|geometry| PersistentPlane::Rgb.certified_bytes(geometry))
+        .transpose()?
+        .unwrap_or(0);
+    for largest_single_allocation in range_candidates.into_iter().chain([canonical_range]) {
         if largest_single_allocation > request.device.max_storage_buffer_range {
             append_plan_error(
                 &mut violations,
@@ -1605,7 +1614,7 @@ fn resource_certificate(
                     | "dir_gaussian"
                     | "dir_tail"
             );
-            let groups = match schedule {
+            let mut groups = match schedule {
                 ExecutionScheduleKind::FullFrame => {
                     if uses_full_frame_dispatch {
                         [
@@ -1627,7 +1636,11 @@ fn resource_certificate(
                     stripe_height,
                     cumulative_halo,
                 } => [
-                    TILE_WIDTH.min(request.geometry.width()).div_ceil(8),
+                    if stage.name == "halation" {
+                        request.geometry.width().div_ceil(8)
+                    } else {
+                        TILE_WIDTH.min(request.geometry.width()).div_ceil(8)
+                    },
                     stripe_height
                         .saturating_add(cumulative_halo.saturating_mul(2))
                         .min(request.geometry.height())
@@ -1635,6 +1648,12 @@ fn resource_certificate(
                     1,
                 ][axis] as u64,
             };
+            if stage.name == "halation" {
+                if let Some(grid) = request.halation_canonical {
+                    groups = groups
+                        .max([grid.width().div_ceil(8), grid.height().div_ceil(8), 1][axis] as u64);
+                }
+            }
             let maximum_groups = request.device.max_workgroup_count[axis];
             if groups > maximum_groups as u64 {
                 append_plan_error(
@@ -1848,6 +1867,7 @@ mod tests {
             shared_input_canvas: false,
             sensor_denoise_global_estimate: false,
             print_glare_finite_support_halo: None,
+            halation_canonical: None,
             stages,
         }
     }

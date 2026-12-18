@@ -206,7 +206,7 @@ struct HalationPassParams {
     compose: u32,
     pad0: u32,
     kernel_offset: u32,
-    pad2: u32,
+    windowed: u32,
     scatter_radii: [u32; 4],
     weights: [f32; 4],
     amount: [f32; 4],
@@ -222,9 +222,9 @@ struct HalationResampleParams {
     source_width: u32,
     source_height: u32,
     mode: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
+    destination_y0: u32,
+    destination_y1: u32,
+    source_y0: u32,
 }
 
 #[repr(C)]
@@ -1434,6 +1434,7 @@ impl VulkanAdapter {
                 canonical.width as u32,
                 canonical.height as u32,
                 0,
+                false,
                 &mut taps,
                 &mut actual,
             )?;
@@ -1443,6 +1444,7 @@ impl VulkanAdapter {
                 self.geometry.width() as u32,
                 self.geometry.height() as u32,
                 residual_offset,
+                !self.stripes.is_empty(),
                 &mut taps,
                 &mut actual,
             )?;
@@ -1769,6 +1771,7 @@ impl VulkanAdapter {
         width: u32,
         height: u32,
         kernel_offset: u32,
+        windowed: bool,
         taps: &mut Vec<[f32; 4]>,
         actual: &mut u64,
     ) -> std::result::Result<Vec<Arc<GpuBuffer>>, ShellError> {
@@ -1802,7 +1805,7 @@ impl VulkanAdapter {
                     } else {
                         1
                     };
-                    let (pass, bytes) = self.uniform(&halation_pass_params(
+                    let mut params = halation_pass_params(
                         fit,
                         component,
                         component_index,
@@ -1812,7 +1815,9 @@ impl VulkanAdapter {
                         axis,
                         compose,
                         second,
-                    ))?;
+                    );
+                    params.windowed = u32::from(windowed);
+                    let (pass, bytes) = self.uniform(&params)?;
                     *actual += bytes;
                     passes.push(pass);
                 }
@@ -1940,6 +1945,7 @@ impl VulkanAdapter {
                 self.geometry.width() as u32,
                 self.geometry.height() as u32,
                 0,
+                !self.stripes.is_empty(),
                 &mut taps,
                 &mut actual,
             )?;
@@ -2863,49 +2869,93 @@ impl VulkanAdapter {
         Ok(())
     }
 
-    fn execute_canonical_halation(
+    fn copy_halation_input(
         &mut self,
-        stage: &PlannedStage,
-        destination: Arc<GpuBuffer>,
+        input: &Arc<GpuBuffer>,
+        destination: &Arc<GpuBuffer>,
     ) -> std::result::Result<(), ShellError> {
-        let canonical = required(
-            self.halation_canonical_prepared.clone(),
-            "canonical halation preparation",
-        )?;
-        let input = self.input_canvas(stage.epoch)?;
+        let rows = self
+            .current_stripe
+            .map_or(self.geometry.height(), |stripe| {
+                stripe.input_y1 - stripe.input_y0
+            });
+        let bytes = (self.geometry.width() * rows * 12) as u64;
+        self.batch_graph(1)?
+            .copy(input, destination, bytes)
+            .map_err(shell_error)
+    }
+
+    fn run_striped_canonical_halation(
+        &mut self,
+        plan: &ExecutionPlan,
+    ) -> std::result::Result<(), ShellError> {
+        let Some(canonical) = self.halation_canonical_prepared.clone() else {
+            return Ok(());
+        };
         if canonical.full_passes.is_empty() && canonical.residual_passes.is_empty() {
-            let bytes = (self.geometry.pixels() * 12) as u64;
-            let graph = self.batch_graph(1)?;
-            graph
-                .copy(&input, &destination, bytes)
-                .map_err(shell_error)?;
             return Ok(());
         }
-        let upload = required(self.input.clone(), "halation upload scratch")?;
-        let taps = required(self.halation_taps.clone(), "halation taps")?;
-        let origin = if let Some(mid) = self.midgray_origin.clone() {
-            mid
-        } else {
-            required(self.tile_origin_views.first().cloned(), "first tile origin")?
-        };
-        let halation_kernel = self.kernels["halation"].clone();
-        let resample_kernel = self.kernels["halation_resample"].clone();
+        let halation = plan
+            .stages()
+            .iter()
+            .find(|stage| stage.contract.name == "halation")
+            .expect("canonical halation stage");
+        let prefix = plan
+            .stages()
+            .iter()
+            .zip(plan.cross_epoch_results())
+            .take(halation.epoch);
+        let input = self.input_canvas(halation.epoch)?;
         let width = self.geometry.width();
         let height = self.geometry.height();
-        let needed = canonical.full_passes.len() + canonical.residual_passes.len() + 3;
-        let graph = self.batch_graph(needed)?;
-        // 1. Minify the native input onto the canonical grid.
-        graph
-            .dispatch(
-                &resample_kernel,
-                &[&canonical.minify, &input, &canonical.source, &input],
-                canonical.width,
-                canonical.height,
-            )
-            .map_err(shell_error)?;
-        // 2. Complete scatter/bounce response on the canonical grid.
+        let resample = self.kernels["halation_resample"].clone();
+        let origin = required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+        for &stripe in plan.stripes() {
+            // The row's leading edge assigns the whole area integral to one stripe.
+            // Each invocation keeps the original order of all its source samples.
+            let y0 = (stripe.y0 * canonical.height).div_ceil(height);
+            let y1 = (stripe.y1 * canonical.height).div_ceil(height);
+            if y0 == y1 {
+                continue;
+            }
+            self.begin_stripe(stripe)?;
+            for (stage, result) in prefix.clone() {
+                self.execute(stage, result)?;
+            }
+            // begin_stripe waited for the previous use of this uniform.
+            canonical
+                .minify
+                .write_raw(&[HalationResampleParams {
+                    width: canonical.width as u32,
+                    height: canonical.height as u32,
+                    source_width: width as u32,
+                    source_height: height as u32,
+                    destination_y0: y0 as u32,
+                    destination_y1: y1 as u32,
+                    source_y0: stripe.input_y0 as u32,
+                    ..HalationResampleParams::default()
+                }])
+                .map_err(shell_error)?;
+            self.batch_graph(1)?
+                .dispatch(
+                    &resample,
+                    &[
+                        &canonical.minify,
+                        &input,
+                        &canonical.source,
+                        &input,
+                        &origin,
+                    ],
+                    canonical.width,
+                    y1 - y0,
+                )
+                .map_err(shell_error)?;
+        }
+        let kernel = self.kernels["halation"].clone();
+        let taps = required(self.halation_taps.clone(), "halation taps")?;
+        let graph = self.batch_graph(canonical.full_passes.len())?;
         Self::dispatch_halation_sequence(
-            &halation_kernel,
+            &kernel,
             graph,
             &canonical.full,
             &canonical.full_passes,
@@ -2917,13 +2967,91 @@ impl VulkanAdapter {
             canonical.height,
             &origin,
         )?;
+        self.flush_batch()?;
+        self.current_stripe = None;
+        Ok(())
+    }
+
+    fn execute_canonical_halation(
+        &mut self,
+        stage: &PlannedStage,
+        destination: Arc<GpuBuffer>,
+    ) -> std::result::Result<(), ShellError> {
+        let canonical = required(
+            self.halation_canonical_prepared.clone(),
+            "canonical halation preparation",
+        )?;
+        let input = self.input_canvas(stage.epoch)?;
+        if canonical.full_passes.is_empty() && canonical.residual_passes.is_empty() {
+            return self.copy_halation_input(&input, &destination);
+        }
+        let upload = required(self.input.clone(), "halation upload scratch")?;
+        let taps = required(self.halation_taps.clone(), "halation taps")?;
+        let origin = if let Some(mid) = self.midgray_origin.clone() {
+            mid
+        } else {
+            required(self.tile_origin_views.first().cloned(), "first tile origin")?
+        };
+        let halation_kernel = self.kernels["halation"].clone();
+        let resample_kernel = self.kernels["halation_resample"].clone();
+        let width = self.geometry.width();
+        let (_, source_rows, _, _, source_origin, striped) =
+            self.active_dispatch_window_for_slot(stage.epoch - 1)?;
+        let (_, output_rows, _, _, output_origin, _) =
+            self.active_dispatch_window_for_slot(stage.epoch)?;
+        let source_origin = source_origin.unwrap_or_else(|| origin.clone());
+        let output_origin = output_origin.unwrap_or_else(|| origin.clone());
+        let needed = canonical.residual_passes.len()
+            + 2
+            + if striped {
+                0
+            } else {
+                canonical.full_passes.len() + 1
+            };
+        let graph = self.batch_graph(needed)?;
+        if !striped {
+            // Minify the native input and complete the response on the canonical grid.
+            graph
+                .dispatch(
+                    &resample_kernel,
+                    &[
+                        &canonical.minify,
+                        &input,
+                        &canonical.source,
+                        &input,
+                        &origin,
+                    ],
+                    canonical.width,
+                    canonical.height,
+                )
+                .map_err(shell_error)?;
+            Self::dispatch_halation_sequence(
+                &halation_kernel,
+                graph,
+                &canonical.full,
+                &canonical.full_passes,
+                &taps,
+                &canonical.source,
+                &canonical.scratch,
+                &canonical.result,
+                canonical.width,
+                canonical.height,
+                &origin,
+            )?;
+        }
         // 3. Fused native high-pass residual: upload = input - upsample(canonical.source).
         graph
             .dispatch(
                 &resample_kernel,
-                &[&canonical.highpass, &canonical.source, &upload, &input],
+                &[
+                    &canonical.highpass,
+                    &canonical.source,
+                    &upload,
+                    &input,
+                    &source_origin,
+                ],
                 width,
-                height,
+                source_rows,
             )
             .map_err(shell_error)?;
         // 4. Bounded native residual on the high-pass.
@@ -2937,8 +3065,8 @@ impl VulkanAdapter {
             &input,
             &destination,
             width,
-            height,
-            &origin,
+            source_rows,
+            &source_origin,
         )?;
         // 5. Fused base + native detail: destination = destination + upsample(canonical.result).
         graph
@@ -2949,9 +3077,10 @@ impl VulkanAdapter {
                     &canonical.result,
                     &destination,
                     &destination,
+                    &output_origin,
                 ],
                 width,
-                height,
+                output_rows,
             )
             .map_err(shell_error)?;
         Ok(())
@@ -3749,7 +3878,7 @@ impl ExecutionAdapter for VulkanAdapter {
                             .balanced_kernel(
                                 "balanced-halation-resample",
                                 balanced_spirv::HALATION_RESAMPLE_SPV,
-                                4,
+                                5,
                                 [8, 8],
                             )
                             .map_err(shell_error)?,
@@ -3941,8 +4070,12 @@ impl ExecutionAdapter for VulkanAdapter {
         }
     }
 
-    fn begin_striped_execution(&mut self) -> std::result::Result<(), ShellError> {
+    fn begin_striped_execution(
+        &mut self,
+        plan: &ExecutionPlan,
+    ) -> std::result::Result<(), ShellError> {
         self.run_striped_global_stats()?;
+        self.run_striped_canonical_halation(plan)?;
         let dest = required(self.readback_rgb.clone(), "packed RGB output")?;
         let status = required(self.readback_status.clone(), "output status")?;
         status.write_raw(&[0u32; 4]).map_err(shell_error)?;
@@ -4288,18 +4421,15 @@ impl ExecutionAdapter for VulkanAdapter {
                     let fit = required(self.halation_fit.clone(), "halation fit")?;
                     let input = self.input_canvas(stage.epoch)?;
                     if self.halation_passes.is_empty() {
-                        let bytes = (self.geometry.pixels() * 12) as u64;
-                        let graph = self.batch_graph(1)?;
-                        graph.copy(&input, &destination, bytes).map_err(shell_error)
+                        self.copy_halation_input(&input, &destination)
                     } else {
                         let scratch = required(self.input.clone(), "halation axis scratch")?;
                         let taps = required(self.halation_taps.clone(), "halation taps")?;
-                        let origin =
-                            required(self.tile_origin_views.first().cloned(), "first tile origin")?;
+                        let (width, height, _, _, origin, _) =
+                            self.active_dispatch_window_for_slot(stage.epoch - 1)?;
+                        let origin = required(origin, "halation source origin")?;
                         let kernel = self.kernels["halation"].clone();
                         let passes = self.halation_passes.clone();
-                        let width = self.geometry.width();
-                        let height = self.geometry.height();
                         let graph = self.batch_graph(passes.len())?;
                         Self::dispatch_halation_sequence(
                             &kernel,
@@ -9227,7 +9357,7 @@ mod tests {
         let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
         shell.prepare_stages().unwrap();
         let stripe0 = plan.stripes()[0];
-        shell.adapter_mut().begin_striped_execution().unwrap();
+        shell.adapter_mut().begin_striped_execution(&plan).unwrap();
         shell.adapter_mut().begin_stripe(stripe0).unwrap();
         drop(shell);
         assert_eq!(GpuContext::allocation_stats().live_bytes, before_live);
@@ -9409,6 +9539,117 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn striped_halation_matches_full_frame_at_native_and_canonical_resolutions() {
+        use crate::execution::{FrameInputMemory, ResourceBudget, ScheduleOverride};
+
+        let Some(context) = GpuContext::new().map(Arc::new) else {
+            return;
+        };
+        let stripe_height = 127;
+        for (width, height) in [(2048, 1536), (2303, 3072), (1535, 2048), (3072, 2304)] {
+            let geometry = FrameGeometry::new(width, height).unwrap();
+            let mut params = super::super::grain_only_fixture();
+            params.film_render.grain.active = false;
+            params.film_render.dir_couplers.active = false;
+            if width == 2303 {
+                // Exercise preceding and following native filter support as well.
+                params.camera.lens_blur_um = 12.0;
+                params.scanner.lens_blur = 0.85;
+            }
+            let halation = &mut params.film_render.halation;
+            halation.active = true;
+            halation.scatter_amount = 0.35;
+            halation.scatter_core_um = [0.0, 26.0, 13.0];
+            halation.scatter_tail_um = [0.0, 8.0, 9.0];
+            halation.scatter_tail_weight = [0.25; 3];
+            halation.halation_first_sigma_um = [90.0, 0.0, 36.0];
+            halation.halation_amount = 1.0;
+            halation.halation_strength = [1.0, 0.25, 0.5];
+            halation.halation_n_bounces = 2;
+            let recipe = BalancedRecipe::new(&params).unwrap();
+            let mut input = [0.12f32, 0.09, 0.08].repeat(geometry.pixels());
+            for (x, y) in [
+                (0, 0),
+                (width - 1, height - 1),
+                (width / 3, stripe_height - 1),
+                (2 * width / 3, stripe_height),
+                (0, 2 * stripe_height),
+                (width - 1, height / 2),
+            ] {
+                input[(y * width + x) * 3..][..3].copy_from_slice(&[3.0, 2.0, 1.0]);
+            }
+            let render = |schedule_override| {
+                let budget_mib =
+                    if matches!(schedule_override, ScheduleOverride::ForceStriped { .. }) {
+                        320
+                    } else {
+                        512
+                    };
+                let plan = recipe
+                    .plan_for_input_with_override(
+                        geometry,
+                        DeviceFacts::from_context(&context),
+                        ResourceBudget::native_working_set(budget_mib * 1024 * 1024),
+                        42,
+                        FrameInputMemory::DirectF32 {
+                            bytes: (input.len() * 4) as u64,
+                        },
+                        schedule_override,
+                    )
+                    .unwrap();
+                let before = GpuContext::allocation_stats();
+                let adapter = VulkanAdapter::new_f32(
+                    context.clone(),
+                    recipe.clone(),
+                    input.clone(),
+                    &plan,
+                    42,
+                )
+                .unwrap();
+                let mut shell = crate::execution::ExecutionShell::bind(adapter, &plan).unwrap();
+                shell.prepare_stages().unwrap();
+                let prepared = GpuContext::allocation_stats();
+                let buffers = prepared.live_bytes - before.live_bytes;
+                assert_eq!(
+                    prepared.total_allocated_bytes - before.total_allocated_bytes,
+                    buffers
+                );
+                let report = shell.execute_stages().unwrap();
+                let rgb8 = shell.adapter_mut().read_output().unwrap();
+                let mut status = [0u32; 4];
+                shell
+                    .adapter()
+                    .readback_status
+                    .as_ref()
+                    .unwrap()
+                    .read_raw(&mut status)
+                    .unwrap();
+                assert!(report.stage_names.contains(&"halation"));
+                let finished = GpuContext::allocation_stats();
+                assert_eq!(finished.live_bytes, prepared.live_bytes);
+                assert_eq!(
+                    finished.total_allocated_bytes,
+                    prepared.total_allocated_bytes
+                );
+                let scratch = report.resources.actual_bytes["finite_support_scratch"];
+                let certified_scratch = report.resources.predicted_bytes["finite_support_scratch"];
+                eprintln!(
+                    "{} {width}x{height} {:?}: certified peak {} B, execution reservation {} B, Vulkan buffer peak {buffers} B, scratch {scratch}/{certified_scratch} B",
+                    context.info().name, plan.schedule(), plan.certificate().total_predicted_bytes,
+                    report.execution_reserved_bytes,
+                );
+                (rgb8, status, buffers)
+            };
+            let (striped, striped_status, stripe_buffers) =
+                render(ScheduleOverride::ForceStriped { stripe_height });
+            let (full, full_status, full_buffers) = render(ScheduleOverride::ForceFullFrame);
+            assert_eq!(striped_status, full_status, "{width}x{height}");
+            assert!(striped == full, "{width}x{height} RGB8 mismatch");
+            assert!(stripe_buffers < full_buffers, "{width}x{height}");
         }
     }
 

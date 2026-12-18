@@ -192,11 +192,14 @@ impl BalancedRecipe {
                 stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(stage);
             }
-            if let Some(radius) = fitted.halation_radius() {
+            if let Some(radius) = fitted.halation_halo(geometry.height()) {
                 let mut stage = StageContract::finite_support("halation", radius);
                 stage.input_domain = crate::execution::ImageDomain::FilmExposure;
                 stage.output_domain = crate::execution::ImageDomain::FilmExposure;
                 stage.finite_support_scratch_bytes = Some(fitted.halation_scratch_bytes());
+                // One vec4 tap per radius entry, shared by the workgroup.
+                stage.shared_memory_bytes =
+                    ((halation::MAX_RADIUS + 1) * size_of::<[f32; 4]>()) as u32;
                 stage.preparation_lifetime = super::PreparationLifetime::RecipeLocal;
                 stages.push(stage);
             }
@@ -386,6 +389,13 @@ impl BalancedRecipe {
             } else {
                 None
             };
+        let halation_canonical = fitted
+            .halation_canonical
+            .as_ref()
+            .map(|fit| FrameGeometry::new(fit.width, fit.height))
+            .transpose()
+            .map_err(|error| plan_error_message(geometry, &error))
+            .map_err(Error::Unsupported)?;
         Ok(PlanRequest {
             geometry,
             profile: PipelineProfile::MobileBalanced,
@@ -396,6 +406,7 @@ impl BalancedRecipe {
             shared_input_canvas: self.can_share_input_canvas(&stages),
             sensor_denoise_global_estimate,
             print_glare_finite_support_halo,
+            halation_canonical,
             stages,
         })
     }
@@ -2158,6 +2169,94 @@ mod tests {
     }
 
     #[test]
+    fn striped_canonical_halation_certifies_grid_and_dispatch_limits() {
+        use crate::execution::{FrameInputMemory, ScheduleOverride};
+
+        let mut parameters = grain_only_fixture();
+        parameters.film_render.grain.active = false;
+        parameters.film_render.dir_couplers.active = false;
+        parameters.film_render.halation.active = true;
+        let recipe = BalancedRecipe::new(&parameters).unwrap();
+        let geometry = FrameGeometry::new(3072, 2304).unwrap();
+        let device = DeviceFacts {
+            max_shared_memory_bytes: 16 * 1024,
+            max_workgroup_invocations: 64,
+            max_workgroup_count: [384, 192, 1],
+            max_workgroup_size: [8, 8, 1],
+            max_storage_buffer_range: 2048 * 1536 * 12,
+        };
+        let plan = |device| {
+            recipe.plan_for_input_with_override(
+                geometry,
+                device,
+                ResourceBudget::native_working_set(320 * 1024 * 1024),
+                0,
+                FrameInputMemory::DirectF32 {
+                    bytes: (geometry.pixels() * 12) as u64,
+                },
+                ScheduleOverride::ForceStriped { stripe_height: 127 },
+            )
+        };
+        let admitted = plan(device).unwrap();
+        assert!(
+            admitted.certificate().owner_bytes["finite_support_scratch"]
+                >= device.max_storage_buffer_range * 3
+        );
+        let automatic = recipe
+            .plan_for_input(
+                geometry,
+                DeviceFacts {
+                    max_workgroup_count: [384, 288, 1],
+                    max_storage_buffer_range: (geometry.pixels() * 12) as u64,
+                    ..device
+                },
+                ResourceBudget::native_working_set(320 * 1024 * 1024),
+                0,
+                FrameInputMemory::DirectF32 {
+                    bytes: (geometry.pixels() * 12) as u64,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            automatic.schedule(),
+            crate::execution::ExecutionScheduleKind::StripedFiniteSupport { .. }
+        ));
+        for (device, limit) in [
+            (
+                DeviceFacts {
+                    max_storage_buffer_range: device.max_storage_buffer_range - 1,
+                    ..device
+                },
+                "maxStorageBufferRange",
+            ),
+            (
+                DeviceFacts {
+                    max_workgroup_count: [384, 191, 1],
+                    ..device
+                },
+                "maxComputeWorkGroupCountY",
+            ),
+            (
+                DeviceFacts {
+                    max_workgroup_count: [383, 192, 1],
+                    ..device
+                },
+                "maxComputeWorkGroupCountX",
+            ),
+            (
+                DeviceFacts {
+                    max_shared_memory_bytes: 2063,
+                    ..device
+                },
+                "maxComputeSharedMemorySize",
+            ),
+        ] {
+            let error = plan(device).unwrap_err().to_string();
+            assert!(error.contains(limit), "{error}");
+        }
+    }
+
+    #[test]
     fn canonical_halation_plan_admits_strong_4608_and_bounds_6144_by_resources() {
         let mut parameters = halation_fixture();
         parameters.film_render.grain.active = false;
@@ -2190,9 +2289,8 @@ mod tests {
             halation.contract.finite_support_scratch_bytes.unwrap() > 0,
             "canonical halation must declare its scratch"
         );
-        // The canonical fit admits 6144 when the complete plan has budget; the
-        // production 1 GiB ceiling then rejects it for resources, never for the
-        // obsolete native 128-pixel tap cap.
+        // The full-frame fit can run at 6144 with enough memory. A budget
+        // below the decoded input conversion peak rules out either schedule.
         let large = recipe
             .plan_with_budget(
                 FrameGeometry::new(6144, 4096).unwrap(),
@@ -2214,13 +2312,13 @@ mod tests {
             .plan_with_budget(
                 FrameGeometry::new(6144, 4096).unwrap(),
                 device,
-                ResourceBudget::native_working_set(ADAPTIVE_CEILING),
+                ResourceBudget::native_working_set(768 * 1024 * 1024),
                 1,
             )
-            .expect_err("6144 must exceed the production 1 GiB ceiling");
+            .expect_err("6144 conversion must exceed 768 MiB");
         let message = format!("{error:?}");
         assert!(
-            message.contains("1024 MiB") || message.contains("MiB"),
+            message.contains("768 MiB"),
             "unexpected 6144 rejection: {message}"
         );
         assert!(

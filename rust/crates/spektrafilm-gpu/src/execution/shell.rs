@@ -80,7 +80,7 @@ pub trait ExecutionAdapter {
     fn facts(&self) -> DeviceFacts;
     fn reserve(&mut self, owner: &'static str, bytes: u64) -> Result<u64, ShellError>;
     fn prepare(&mut self, stage: &StageContract) -> Result<(), ShellError>;
-    fn begin_striped_execution(&mut self) -> Result<(), ShellError> {
+    fn begin_striped_execution(&mut self, _plan: &ExecutionPlan) -> Result<(), ShellError> {
         Ok(())
     }
     fn begin_stripe(&mut self, _stripe: super::Stripe) -> Result<(), ShellError> {
@@ -259,7 +259,7 @@ impl<A: ExecutionAdapter> ExecutionShell<A> {
                 }
             } else {
                 self.validate_generation()?;
-                self.adapter.begin_striped_execution()?;
+                self.adapter.begin_striped_execution(&self.plan)?;
                 let stripes = self.plan.stripes().to_vec();
                 for stripe in stripes {
                     self.validate_generation()?;
@@ -397,6 +397,7 @@ mod tests {
             shared_input_canvas: false,
             sensor_denoise_global_estimate: false,
             print_glare_finite_support_halo: None,
+            halation_canonical: None,
             stages: vec![
                 StageContract::spectral("base"),
                 StageContract::absolute_stochastic("grain"),
@@ -593,6 +594,7 @@ mod tests {
                 shared_input_canvas: true,
                 sensor_denoise_global_estimate: false,
                 print_glare_finite_support_halo: None,
+                halation_canonical: None,
                 stages: vec![base, scan, transform, output],
             },
             crate::execution::FrameInputMemory::UnspecifiedSource,

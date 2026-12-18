@@ -18,7 +18,6 @@ const FIT_REVISION: u32 = 2;
 pub(super) struct CanonicalHalation {
     pub full: Arc<HalationFit>,
     pub residual: Arc<HalationFit>,
-    pub scale: f64,
     pub width: usize,
     pub height: usize,
 }
@@ -28,7 +27,7 @@ impl CanonicalHalation {
         // Source, axis scratch and result on the canonical grid, plus the
         // combined fitted tap table and resample uniforms.
         const CANONICAL_BUFFERS: u64 = 3; // source, axis scratch, result
-        const RESAMPLE_UNIFORMS: u64 = 4; // minify, lowpass, highpass, add
+        const RESAMPLE_UNIFORMS: u64 = 3; // minify, highpass, add
         const ALIGN: u64 = 256;
         let components = self.full.scatter_components.len()
             + self.full.bounce_components.len()
@@ -58,16 +57,18 @@ impl SpatialPreparation {
         self.halation.is_some() || self.halation_canonical.is_some()
     }
 
-    pub fn halation_radius(&self) -> Option<u32> {
+    pub fn halation_halo(&self, native_height: usize) -> Option<u32> {
         self.halation_canonical
             .as_ref()
             .map(|canonical| {
-                // Native-equivalent support: the canonical long-range radius
-                // reconstructed onto the native grid plus the bounded residual.
-                canonical.residual.maximum_radius()
-                    + (canonical.full.maximum_radius() as f64 * canonical.scale).ceil() as u32
+                // Assign a canonical row by its leading edge. An area footprint
+                // can cross the stripe end, and the shader's f32 edges can round
+                // across an integer native row at either end.
+                canonical.residual.vertical_halo()
+                    + native_height.div_ceil(canonical.height.max(1)) as u32
+                    + 1
             })
-            .or_else(|| self.halation.as_ref().map(|fit| fit.maximum_radius()))
+            .or_else(|| self.halation.as_ref().map(|fit| fit.vertical_halo()))
     }
 
     pub fn halation_scratch_bytes(&self) -> u64 {
@@ -157,7 +158,6 @@ fn build(
                 Some(CanonicalHalation {
                     full: Arc::new(full),
                     residual: Arc::new(residual),
-                    scale,
                     width: (width as f64 / scale).round() as usize,
                     height: (height as f64 / scale).round() as usize,
                 }),
