@@ -41,7 +41,7 @@ fn main(
             let raw_y = tile_base.y + ty;
             if (raw_y >= i32(origin.y) - radius && raw_y < i32(limit.y) + radius) {
                 let x = reflect_index(tile_base.x + tx, w);
-                let y = reflect_index(raw_y, h) - storage_origin.y;
+                let y = reflect_index(raw_y, h);
                 let sample = load_rgb(x, y);
                 if (finite_rgb(sample)) {
                     let sample_luma = luma(sample);
@@ -70,7 +70,7 @@ fn main(
     }
     let local_pos = local_pixel(absolute, storage_origin);
     let base = (local_pos.y * params.width + local_pos.x) * 3u;
-    let center = load_rgb(local_pos.x, local_pos.y);
+    let center = load_rgb(absolute.x, absolute.y);
     if (!finite_rgb(center)) {
         store_rgb(base, center);
         return;
@@ -108,7 +108,7 @@ fn main(
         for (var dy = -radius; dy <= radius; dy += 1) {
             for (var dx = -radius; dx <= radius; dx += 1) {
                 let x = reflect_index(i32(absolute.x) + dx, i32(params.width));
-                let y = reflect_index(i32(absolute.y) + dy, i32(params.height)) - storage_origin.y;
+                let y = reflect_index(i32(absolute.y) + dy, i32(params.height));
                 let sample = load_rgb(x, y);
                 if (!finite_rgb(sample)) {
                     continue;
