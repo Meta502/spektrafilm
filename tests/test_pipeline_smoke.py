@@ -5,6 +5,7 @@ import pytest
 
 from .conftest import make_fast_test_params
 
+from spektrafilm.runtime.params_builder import init_params
 from spektrafilm.runtime.process import simulate
 
 
@@ -28,6 +29,27 @@ def _assert_valid_output(
 
 def _tile_rgb(rgb: tuple[float, float, float], size: int) -> np.ndarray:
     return np.ones((size, size, 3), dtype=np.float64) * np.asarray(rgb, dtype=np.float64)
+
+
+@pytest.mark.parametrize('paper', [
+    'kodak_portra_endura',
+    'ilford_multigrade_rc_deluxe',
+    'ilford_multigrade_iv_rc_deluxe',
+    'ilford_multigrade_rc_warmtone',
+    'ilford_multigrade_rc_cooltone',
+])
+def test_hp5_plus_renders_with_default_spectral_recovery(paper: str) -> None:
+    params = init_params('ilford_hp5_plus', paper)
+    params.camera.auto_exposure = False
+    params.debug.deactivate_spatial_effects = True
+    params.debug.deactivate_stochastic_effects = True
+    image = np.broadcast_to(np.geomspace(0.015, 0.9, 16)[None, :, None], (8, 16, 3)).copy()
+
+    result = simulate(image, params)
+
+    _assert_valid_output(result, shape=image.shape)
+    assert np.all(np.diff(result[0, :, 1]) >= 0)
+    assert result[0, -1, 1] > result[0, 0, 1]
 
 
 def test_pipeline_returns_valid_outputs_for_edge_cases(default_params) -> None:

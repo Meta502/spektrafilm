@@ -8225,7 +8225,7 @@ pub static RGB_SPACES: [RgbSpace; 68] = [
     },
 ];
 
-pub static PROFILE_JSON: [(&str, &str); 31] = [
+pub static PROFILE_JSON: [(&str, &str); 36] = [
     (
         "fujifilm_c200",
         include_str!("../data/profiles/fujifilm_c200.json"),
@@ -8249,6 +8249,26 @@ pub static PROFILE_JSON: [(&str, &str); 31] = [
     (
         "fujifilm_xtra_400",
         include_str!("../data/profiles/fujifilm_xtra_400.json"),
+    ),
+    (
+        "ilford_hp5_plus",
+        include_str!("../data/profiles/ilford_hp5_plus.json"),
+    ),
+    (
+        "ilford_multigrade_iv_rc_deluxe",
+        include_str!("../data/profiles/ilford_multigrade_iv_rc_deluxe.json"),
+    ),
+    (
+        "ilford_multigrade_rc_cooltone",
+        include_str!("../data/profiles/ilford_multigrade_rc_cooltone.json"),
+    ),
+    (
+        "ilford_multigrade_rc_deluxe",
+        include_str!("../data/profiles/ilford_multigrade_rc_deluxe.json"),
+    ),
+    (
+        "ilford_multigrade_rc_warmtone",
+        include_str!("../data/profiles/ilford_multigrade_rc_warmtone.json"),
     ),
     (
         "kodak_2302",

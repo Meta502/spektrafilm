@@ -26,6 +26,7 @@ class TestLoadProfile:
     @pytest.mark.parametrize(
         'stock',
         [
+            'ilford_hp5_plus',
             'kodak_portra_400',
             'fujifilm_c200',
             'kodak_portra_endura',

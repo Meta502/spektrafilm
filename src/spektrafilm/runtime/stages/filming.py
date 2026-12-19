@@ -32,8 +32,14 @@ class FilmingStage:
         
         # send info for hanatos2025 sensitivity adaptation to LUT service
         hanatos2025_adaptation = self._film.hanatos2025_adaptation()
-        hanatos2025_adaptation.apply_window = self._settings.apply_hanatos2025_adaptation_window
-        hanatos2025_adaptation.apply_surface = self._settings.apply_hanatos2025_adaptation_surface
+        hanatos2025_adaptation.apply_window = (
+            self._settings.apply_hanatos2025_adaptation_window
+            and hanatos2025_adaptation.window_params.size > 0
+        )
+        hanatos2025_adaptation.apply_surface = (
+            self._settings.apply_hanatos2025_adaptation_surface
+            and hanatos2025_adaptation.surface_params.size > 0
+        )
         hanatos2025_adaptation.spectral_gaussian_blur = self._settings.spectral_gaussian_blur
         self._lut_service.set_hanatos2025_adaptation(hanatos2025_adaptation)
         # Input gamut compression is per-bundle config (lives on params.io
@@ -174,4 +180,3 @@ class FilmingStage:
             base_density=self._film.data.base_density,
         )
         return density_spectral
-    

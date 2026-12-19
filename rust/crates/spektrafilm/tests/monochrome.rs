@@ -135,6 +135,45 @@ fn monochrome_development_smoke_stays_neutral_for_colour_input() {
 }
 
 #[test]
+fn hp5_plus_print_preserves_tone_order_and_neutrality() {
+    let exposures = [0.023, 0.046, 0.092, 0.184, 0.368, 0.736];
+    let image = RgbImage::from_fn(exposures.len(), 1, |x, _| [exposures[x]; 3]);
+    for paper in [
+        "kodak_2302",
+        "ilford_multigrade_rc_deluxe",
+        "ilford_multigrade_iv_rc_deluxe",
+        "ilford_multigrade_rc_warmtone",
+        "ilford_multigrade_rc_cooltone",
+    ] {
+        let mut params = init_params("ilford_hp5_plus", paper).expect("HP5 Plus print pairing");
+        assert!(params.film.is_bw());
+        assert!(params.film.is_negative());
+        assert!(!params.io.scan_film);
+        if paper.starts_with("ilford_") {
+            assert!(params.print.is_bw());
+            assert!(params.print.is_printing());
+        }
+        params.camera.auto_exposure = false;
+        params.debug.deactivate_spatial_effects = true;
+        params.debug.deactivate_stochastic_effects = true;
+
+        let output = simulate(&image, &params).expect("HP5 Plus print");
+        let mut previous = f64::NEG_INFINITY;
+        for pixel in output.data.chunks_exact(3) {
+            assert!(pixel.iter().all(|value| value.is_finite()));
+            assert!((pixel[0] - pixel[1]).abs() < 1e-3, "{paper}: {pixel:?}");
+            assert!((pixel[1] - pixel[2]).abs() < 1e-3, "{paper}: {pixel:?}");
+            assert!(
+                pixel[1] > previous,
+                "{paper} HP5 Plus tones: {:?}",
+                output.data
+            );
+            previous = pixel[1];
+        }
+    }
+}
+
+#[test]
 fn monochrome_density_expansion_is_idempotent_after_serialization() {
     for stock in ["kodak_doublex", "kodak_trix", "kodak_2302"] {
         let original = load_profile(stock).expect("original normalized profile");

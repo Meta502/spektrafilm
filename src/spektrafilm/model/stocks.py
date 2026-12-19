@@ -1,6 +1,8 @@
 from enum import Enum
 
 class FilmStocks(Enum):
+    # ilford
+    ilford_hp5_plus = 'ilford_hp5_plus'
     # kodak pro
     kodak_ektar_100 = 'kodak_ektar_100'
     kodak_portra_160 = 'kodak_portra_160'
@@ -29,6 +31,10 @@ class FilmStocks(Enum):
     fujifilm_provia_100f = 'fujifilm_provia_100f'
 
 class PrintPapers(Enum):
+    ilford_multigrade_rc_deluxe = 'ilford_multigrade_rc_deluxe'
+    ilford_multigrade_iv_rc_deluxe = 'ilford_multigrade_iv_rc_deluxe'
+    ilford_multigrade_rc_warmtone = 'ilford_multigrade_rc_warmtone'
+    ilford_multigrade_rc_cooltone = 'ilford_multigrade_rc_cooltone'
     kodak_ultra_endura = 'kodak_ultra_endura' # problematic
     kodak_endura_premier = 'kodak_endura_premier'
     kodak_ektacolor_edge = 'kodak_ektacolor_edge'

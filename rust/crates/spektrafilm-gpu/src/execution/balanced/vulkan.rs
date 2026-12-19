@@ -6453,7 +6453,11 @@ mod tests {
             let v = y as f64 / 24.0;
             [0.06 + 0.72 * u, 0.05 + 0.68 * v, 0.04 + 0.6 * (u + v) / 2.0]
         });
-        for (film, positive) in [("kodak_doublex", false), ("kodak_trix", true)] {
+        for (film, positive) in [
+            ("ilford_hp5_plus", false),
+            ("kodak_doublex", false),
+            ("kodak_trix", true),
+        ] {
             let parameters = super::super::monochrome_fixture(film);
             assert_eq!(parameters.io.scan_film, positive, "{film}");
             let expected = crate::reference::unified::simulate(

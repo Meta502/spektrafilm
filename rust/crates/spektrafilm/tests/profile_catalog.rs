@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use spektrafilm::{list_profiles, load_profile, profiles_catalog, ProfileCatalog};
 
-/// Golden JSON captured from the pre-move JNI `profiles` entry point.
+/// Golden JSON for the JNI catalog contract, updated as stocks are added.
 const GOLDEN: &str = include_str!("../../../tests/fixtures/profiles/profile_catalog.json");
 
 fn slugs(catalog: &ProfileCatalog) -> Vec<&str> {
